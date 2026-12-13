@@ -17,8 +17,10 @@ test('version agrees everywhere it is pinned', () => {
   assert.ok(read('docs/cli-reference.md').includes(`\`suiforge\` ${pkg.version}`));
   const changelog = read('CHANGELOG.md');
   const headings = [...changelog.matchAll(/^## \[([^\]]+)\]/gm)].map((m) => m[1]);
-  assert.equal(headings[0], 'Unreleased');
-  assert.equal(headings[1], pkg.version, 'newest changelog release is the package version');
+  // [Unreleased] is folded away at release time; when present it leads.
+  const releases = headings.filter((h) => h !== 'Unreleased');
+  assert.ok(headings[0] === 'Unreleased' || headings[0] === pkg.version);
+  assert.equal(releases[0], pkg.version, 'newest changelog release is the package version');
 });
 
 test('description is one short sentence; engines and dep pin are current', () => {

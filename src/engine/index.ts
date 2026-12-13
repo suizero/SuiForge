@@ -1149,7 +1149,15 @@ export async function execVerifiedBinary(
       });
     } catch (err) {
       if (prepared.fd !== null) closeSync(prepared.fd);
-      throw err;
+      // Windows spawn of an invalid .exe throws synchronously
+      // (UNKNOWN) instead of emitting 'error'; surface it with the
+      // same shape as an async spawn failure, never raw.
+      const wrapped = new Error(
+        `SuiForge: failed to spawn engine binary ${binary.path}: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      ) as Error & Record<string, unknown>;
+      wrapped.code = (err as NodeJS.ErrnoException)?.code;
+      throw wrapped;
     }
     closePreparedFd(prepared, child);
     const outChunks: Buffer[] = [];
@@ -1274,7 +1282,15 @@ export function spawnVerifiedBinary(
     });
   } catch (err) {
     if (prepared.fd !== null) closeSync(prepared.fd);
-    throw err;
+    if (err instanceof EngineTrustError) throw err;
+    // Synchronous spawn throw (Windows invalid .exe: UNKNOWN) gets
+    // the same descriptive shape as the async 'error' event path.
+    const wrapped = new Error(
+      `SuiForge: failed to spawn engine binary ${binary.path}: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    ) as Error & Record<string, unknown>;
+    wrapped.code = (err as NodeJS.ErrnoException)?.code;
+    throw wrapped;
   }
   closePreparedFd(prepared, child);
   return child;

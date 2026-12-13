@@ -1,5 +1,5 @@
 /**
- * SuiForge security evidence bundles (Wave 11, unreleased). By SuiZero.
+ * SuiForge security evidence bundles (Wave 11, shipped in 0.1.6). By SuiZero.
  * Content-addressed, Ed25519-signed, offline-verifiable execution records.
  * Verification is tamper-evidence against a pinned bundle id / signer
  * fingerprint — not proof the run happened. Labels alone never GREEN.

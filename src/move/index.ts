@@ -287,6 +287,11 @@ export const CLOCK_OBJECT_ID =
 function isExecutable(path: string): boolean {
   try {
     accessSync(path, fsConstants.X_OK);
+    // Windows X_OK succeeds for any existing file; executability there
+    // is by extension. A native compiler is sui.exe.
+    if (process.platform === 'win32' && !/\.(?:exe|com|bat|cmd)$/i.test(path)) {
+      return false;
+    }
     return true;
   } catch {
     return false;
@@ -311,16 +316,27 @@ function onPath(
  *  parent secrets/keys never reach the compiler process. */
 export function sanitizedCompilerEnv(
   env: Record<string, string | undefined> = process.env,
+  platform: string = process.platform,
 ): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const key of ['HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME']) {
+  const keys =
+    platform === 'win32'
+      ? // A native sui.exe needs SystemRoot/TEMP/profile dirs to run at
+        // all; still an allowlist — no secrets, no wholesale parent env.
+        ['SystemRoot', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PATHEXT']
+      : ['HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME'];
+  for (const key of keys) {
     if (env[key]) out[key] = env[key] as string;
   }
   const path = (env.PATH ?? '')
     .split(delimiter)
     .filter((d) => d && isAbsolute(d) && !d.split(sep).includes('node_modules'))
     .join(delimiter);
-  out.PATH = path || '/usr/bin:/bin';
+  out.PATH =
+    path ||
+    (platform === 'win32'
+      ? `${env.SystemRoot ?? 'C:\\Windows'}\\System32;${env.SystemRoot ?? 'C:\\Windows'}`
+      : '/usr/bin:/bin');
   return out;
 }
 
@@ -392,7 +408,7 @@ export function findSuiBinaryWithSource(
   const env = opts.env ?? process.env;
   if (explicit) return { path: explicit, source: 'explicit' };
   if (env.SUIFORGE_SUI) return { path: env.SUIFORGE_SUI, source: 'env' };
-  const pathHit = onPath('sui', env);
+  const pathHit = onPath(process.platform === 'win32' ? 'sui.exe' : 'sui', env);
   if (pathHit) return { path: pathHit, source: 'path' };
   return null;
 }

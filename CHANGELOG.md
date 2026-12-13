@@ -6,7 +6,45 @@ All notable changes to SuiForge are documented here. The format follows
 
 ## [Unreleased]
 
-By SuiZero.
+<!-- Coordinator: append the 0.1.6 audit-fix entries here before publish;
+     they fold into the 0.1.6 section below at release time. -->
+
+## [0.1.6] - 2026-12-13
+
+<!-- Publish-date note: 2026-12-13 is the release-prep date; confirm
+     against the actual npm publish date and adjust if it slips. -->
+
+By SuiZero. First published release of the 0.1.5 line plus the Wave
+12/12B fence closures and SDK timeouts below: 0.1.5 was prepared but
+never published to npm, so everything under [0.1.5] first ships here.
+
+### Packaging / breaking
+- npm `0.1.4` shipped without a README (and with a truncated
+  description) — a staging-artifact publish defect, not a code change;
+  0.1.4 had no functional changes vs 0.1.3. `0.1.4` and the
+  `0.0.0-stage` name-reservation placeholder are deprecated-to-be in
+  favour of 0.1.6 (deprecation lands with this publish).
+- Node floor is now >=22 (24 recommended) and `@mysten/sui` is pinned
+  exactly at 3.1.2 (from 1.45.2): environments on Node 20 or
+  `@mysten/sui` 1.x must upgrade. Landed in the unpublished 0.1.5
+  line; first published here. Note the transitive `graphql@17`
+  engine range (`^22 || ^24 || >=26`): Node 23/25 are outside the
+  supported transitive range even though suiforge itself runs there.
+- Tarball hygiene: `dist/` is cleaned before every build (no stale
+  modules can ship), `files` is an explicit per-file allowlist, and
+  the internal `docs/wave11-*.md` process docs no longer ship (they
+  remain in the repository). CI now asserts the tarball positively
+  contains README/LICENSE/bin/dist entry points and that
+  `suiforge --version` equals `package.json` version.
+- Supply chain: GitHub Actions are pinned to commit SHAs, `publint`
+  is an exact-pinned devDependency (no fresh `npx` fetch in CI), and
+  devDependencies are exact-pinned. Publishing moves to the manual
+  release workflow with npm provenance via trusted publishing (see
+  CONTRIBUTING.md); no provenance flag is set for local publishes.
+- `suiforge doctor` now enforces the documented Node floor: warn on
+  Node 22-23, fail below 22 (previously warned at >=20).
+- `suiforge test` / `suiforge run` print a one-line stderr notice
+  that test/run files execute in-process, unsandboxed.
 
 ### Added
 - SDK timeouts (Wave 12B): `createFork({startTimeoutMs})` threads to

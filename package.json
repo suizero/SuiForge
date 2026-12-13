@@ -13,10 +13,11 @@
   "dependencies": {
     "@mysten/sui": "3.1.2"
   },
-  "description": "SuiForge \u2014 The Sui Mainnet & Testnet Fork Testing Framework. Fork. Execute. Simulate. Verify. Exact state and exact execution at a pinned checkpoint: persistent local writes, impersonation, warp, Move publish-on-fork, and submission-ready PoC reports. Not exact network, time, randomness, or economics. ESM-only, Node >=22 (24 recommended).",
+  "description": "SuiForge — Sui mainnet/testnet fork testing framework: fork at a pinned checkpoint, execute, simulate, verify, with stamped PoC reports. ESM-only, Node >=22.",
   "devDependencies": {
-    "@types/node": "^26",
-    "typescript": "^7"
+    "@types/node": "26.6.12",
+    "publint": "0.3.25",
+    "typescript": "7.0.2"
   },
   "engines": {
     "node": ">=22"
@@ -68,18 +69,42 @@
   },
   "files": [
     "assets/logo.png",
-    "bin",
+    "bin/suiforge",
     "dist",
     "examples/basic.fork.js",
     "examples/impersonate-warp.fork.js",
     "examples/cetus-swap.fork.js",
+    "examples/wave11-scenario.example.mjs",
     "examples/move-counter/Move.toml",
     "examples/move-counter/Move.lock",
     "examples/move-counter/README.md",
     "examples/move-counter/counter.fork.js",
-    "examples/move-counter/sources",
-    "templates",
-    "docs",
+    "examples/move-counter/sources/counter.move",
+    "templates/attacker-package/Move.toml",
+    "templates/attacker-package/README.md",
+    "templates/attacker-package/sources/attacker.move",
+    "templates/fake-coin/Move.toml",
+    "templates/fake-coin/README.md",
+    "templates/fake-coin/sources/fake_coin.move",
+    "templates/flash-loan/Move.toml",
+    "templates/flash-loan/README.md",
+    "templates/flash-loan/sources/receiver.move",
+    "docs/architecture.md",
+    "docs/cheatcodes.md",
+    "docs/cli-reference.md",
+    "docs/configuration.md",
+    "docs/exploit-reproduction.md",
+    "docs/fidelity.md",
+    "docs/index.md",
+    "docs/limitations.md",
+    "docs/performance.md",
+    "docs/protocol-fidelity.md",
+    "docs/quickstart.md",
+    "docs/roadmap.md",
+    "docs/sdk-reference.md",
+    "docs/security-evidence.md",
+    "docs/security.md",
+    "docs/troubleshooting.md",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
@@ -116,11 +141,13 @@
     "url": "git+https://github.com/suizero/SuiForge.git"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc",
     "prepack": "npm run build",
     "prepare": "npm run build",
     "start": "node bin/suiforge start",
     "test": "npm run build && node --test test/*.test.mjs",
+    "test:coverage": "npm run build && node --experimental-test-coverage --test test/*.test.mjs",
+    "check:tests": "node scripts/check-syntax.mjs",
     "prepublishOnly": "npm test"
   },
   "sideEffects": [
@@ -129,5 +156,5 @@
   ],
   "type": "module",
   "types": "./dist/sdk/index.d.ts",
-  "version": "0.1.5"
+  "version": "0.1.6"
 }

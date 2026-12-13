@@ -194,7 +194,7 @@ test('verifyObjectAtCheckpoint queries the fork network GraphQL, refuses cross-n
   const seen = [];
   const fetchFn = async (url) => {
     seen.push(url);
-    return { json: async () => ({ data: { object: { version: '7', digest: 'D' } } }) };
+    return { json: async () => ({ data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: null, type: { repr: '0x2::clock::Clock' } } } }) };
   };
   const mkFork = (network) => ({
     network,
@@ -202,7 +202,7 @@ test('verifyObjectAtCheckpoint queries the fork network GraphQL, refuses cross-n
     client: {
       core: {
         getObjects: async () => ({
-          objects: [{ id: '0x6', version: '7', digest: 'D', type: '0x2::clock::Clock', owner: { Shared: { initial_shared_version: '1' } } }],
+          objects: [{ id: '0x6', version: '7', digest: '11111111111111111111111111111111', type: '0x2::clock::Clock', owner: { Shared: { initial_shared_version: '1' } } }],
         }),
       },
     },

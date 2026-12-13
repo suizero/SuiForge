@@ -139,6 +139,7 @@ test('runPublishCommand: attaches via config port, publishes as actor (human)', 
     {
       rpcUrl: 'http://127.0.0.1:9123',
       network: 'mainnet',
+      attachIdentityVerified: true,
       whale: '0xabc123',
     },
   ]);

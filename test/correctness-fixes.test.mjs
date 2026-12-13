@@ -52,12 +52,12 @@ test('verifyObjectAtCheckpoint: rejects non-pin checkpoint unless explicit', asy
   const fork = {
     status: async () => ({ forkedAtCheckpoint: 100 }),
     client: { core: { getObjects: async () => ({ objects: [{
-      id: '0x6', version: '7', digest: 'D', type: '0x2::clock::Clock',
+      id: '0x6', version: '7', digest: '11111111111111111111111111111111', type: '0x2::clock::Clock',
       owner: { Shared: { initial_shared_version: '1' } },
     }] }) } },
   };
   const fetchFn = async () => ({ json: async () => ({
-    data: { object: { version: '7', digest: 'D' } },
+    data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: null, type: { repr: '0x2::clock::Clock' } } },
   }) });
   await assert.rejects(
     verifyObjectAtCheckpoint(fork, '0x6', 99, { fetchFn }),

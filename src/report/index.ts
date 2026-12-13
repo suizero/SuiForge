@@ -24,6 +24,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensureSafeDir, safeWriteFileSync } from '../fs/safe-write.js';
 import {
+  escapeMarkdownBlock,
+  escapeMarkdownCell,
+  escapeMarkdownInline,
+  markdownCodeSpan,
+  markdownFencedBlock,
+} from '../markdown.js';
+import { assertStrictJsonText } from '../strict-json.js';
+import {
   classifyExecutionTier,
   computeStamp,
   EXECUTION_TIERS,
@@ -1398,13 +1406,25 @@ export function writeRunRecord(
   // Resolve/validate the signing key first: a broken key config
   // must fail before a record file exists, not downgrade to unsigned.
   const signingKey = resolveRecordSigningKey(opts);
+  // Snapshot through JSON first (04 L6): integrity/signature must
+  // compute over exactly the bytes JSON.stringify persists — a
+  // getter-flipping object must not show validation one record and
+  // the file another. Non-JSON values (BigInt/cycles) throw here,
+  // before any file exists.
+  let snapshot: RunRecord;
+  try {
+    snapshot = JSON.parse(JSON.stringify(rec)) as RunRecord;
+  } catch (err) {
+    throw new Error(
+      `writeRunRecord: record is not JSON-serializable (${(err as Error).message})`,
+    );
+  }
   const { signature: _callerSig, integrity: _callerIg, ...unsignedRec } =
-    rec as RunRecord & Record<string, unknown>;
+    snapshot as RunRecord & Record<string, unknown>;
   rec = validateRunRecord(
     { ...unsignedRec, schemaVersion: RUN_RECORD_SCHEMA_VERSION },
     'writeRunRecord',
   );
-  rec = validateRunRecord({ ...rec, schemaVersion: RUN_RECORD_SCHEMA_VERSION }, 'writeRunRecord');
   // STATE_COMPLETENESS in every record: derive/merge from manifest +
   // seedVerification + journal + any caller fork snapshot, so the
   // indicator is covered by the integrity digest below.
@@ -1495,7 +1515,7 @@ export function validateRunRecord(parsed: unknown, where: string): RunRecord {
     rec.pinTimestampMs !== undefined &&
     rec.pinTimestampMs !== null &&
     (typeof rec.pinTimestampMs !== 'number' ||
-      !Number.isFinite(rec.pinTimestampMs) ||
+      !Number.isSafeInteger(rec.pinTimestampMs) ||
       rec.pinTimestampMs < 0 ||
       rec.pinTimestampMs > 8.64e15)
   ) {
@@ -1606,6 +1626,118 @@ export function validateRunRecord(parsed: unknown, where: string): RunRecord {
   for (const b of (rec.balances as BalanceChange[] | undefined) ?? []) {
     if ([b.address, b.coinType, b.before, b.after].some((x) => typeof x !== 'string')) {
       throw new Error(`${where}: each balance needs string address/coinType/before/after`);
+    }
+    if (b.address === '' || b.coinType === '' ||
+        !/^-?\d+$/.test(b.before) || !/^-?\d+$/.test(b.after)) {
+      throw new Error(
+        `${where}: each balance needs a non-empty address/coinType and ` +
+          'integer decimal-string before/after (raw base units)',
+      );
+    }
+  }
+  // Deep entry-shape validation (04 M8): journal/taint/test fields
+  // that render into the report are type-checked here, not trusted.
+  // Unknown fields are NOT rejected (forward compatibility; the
+  // digest covers them) — generateReport discloses them by name.
+  {
+    const bad = (what: string): never => {
+      throw new Error(`${where}: ${what}`);
+    };
+    const optString = (v: unknown, what: string): void => {
+      if (v !== undefined && typeof v !== 'string') bad(`${what} must be a string`);
+    };
+    const optBool = (v: unknown, what: string): void => {
+      if (v !== undefined && typeof v !== 'boolean') bad(`${what} must be a boolean`);
+    };
+    const optSeq = (v: unknown, what: string): void => {
+      if (v !== undefined && !isSafeCp(v)) bad(`${what} must be a non-negative safe integer`);
+    };
+    const optPhase = (v: unknown, what: string): void => {
+      if (v !== undefined && v !== 'setup' && v !== 'exploit') {
+        bad(`${what} must be 'setup' | 'exploit'`);
+      }
+    };
+    const stringFields = (
+      obj: Record<string, unknown>, fields: string[], what: string,
+    ): void => {
+      for (const f of fields) optString(obj[f], `${what}.${f}`);
+    };
+    ((rec.journal as JournalEntry[] | undefined) ?? []).forEach((j, i) => {
+      const e = j as unknown as Record<string, unknown>;
+      const what = `journal[${i}]`;
+      if (typeof e.kind !== 'string' || e.kind === '') bad(`${what}.kind must be a non-empty string`);
+      stringFields(e, [
+        'digest', 'detail', 'at', 'gasUsed', 'sender', 'executionTier',
+        'signatureScheme', 'signer', 'status', 'strategy', 'txBytesHash',
+      ], what);
+      optPhase(e.phase, `${what}.phase`);
+      optPhase(e.phaseFrom, `${what}.phaseFrom`);
+      optPhase(e.phaseTo, `${what}.phaseTo`);
+      optBool(e.impersonated, `${what}.impersonated`);
+      optBool(e.signed, `${what}.signed`);
+      optBool(e.customClient, `${what}.customClient`);
+      optSeq(e.seq, `${what}.seq`);
+      optSeq(e.phaseSeq, `${what}.phaseSeq`);
+      optSeq(e.checkpointBefore, `${what}.checkpointBefore`);
+      optSeq(e.checkpointAfter, `${what}.checkpointAfter`);
+      if (e.targets !== undefined &&
+          (!Array.isArray(e.targets) || e.targets.some((x) => typeof x !== 'string'))) {
+        bad(`${what}.targets must be an array of strings`);
+      }
+      for (const f of ['objectInputs', 'objectChanges', 'balanceChanges', 'events'] as const) {
+        const v = e[f];
+        if (v === undefined) continue;
+        if (!Array.isArray(v) || v.some((x) => !isRecordObj(x))) {
+          bad(`${what}.${f} must be an array of objects`);
+        }
+        (v as Record<string, unknown>[]).forEach((o, k) => {
+          stringFields(o, [
+            'id', 'versionBefore', 'versionAfter', 'digestBefore',
+            'digestAfter', 'change', 'address', 'coinType', 'amount', 'type',
+          ], `${what}.${f}[${k}]`);
+        });
+      }
+    });
+    ((rec.taint as TaintEntry[] | undefined) ?? []).forEach((t, i) => {
+      const e = t as unknown as Record<string, unknown>;
+      const what = `taint[${i}]`;
+      if (typeof e.kind !== 'string' || e.kind === '') bad(`${what}.kind must be a non-empty string`);
+      stringFields(e, ['detail', 'at', 'strategy'], what);
+      optPhase(e.phase, `${what}.phase`);
+      optSeq(e.seq, `${what}.seq`);
+      optSeq(e.phaseSeq, `${what}.phaseSeq`);
+    });
+    ((rec.tests as TestResult[] | undefined) ?? []).forEach((t, i) => {
+      const e = t as unknown as Record<string, unknown>;
+      const what = `tests[${i}]`;
+      stringFields(e, ['detail', 'warning'], what);
+      if (e.gasUsed !== undefined &&
+          typeof e.gasUsed !== 'string' &&
+          !(typeof e.gasUsed === 'number' && Number.isFinite(e.gasUsed))) {
+        bad(`${what}.gasUsed must be a string or finite number`);
+      }
+      if (e.durationMs !== undefined &&
+          !(typeof e.durationMs === 'number' && Number.isFinite(e.durationMs) && e.durationMs >= 0)) {
+        bad(`${what}.durationMs must be a non-negative finite number`);
+      }
+      if (e.stamp !== undefined && !isRecordObj(e.stamp)) bad(`${what}.stamp must be an object`);
+    });
+    if (rec.seedVerification !== undefined && rec.seedVerification !== null) {
+      if (!Array.isArray(rec.seedVerification)) {
+        bad('"seedVerification" must be an array or null');
+      }
+      rec.seedVerification.forEach((c, i) => {
+        if (!isRecordObj(c) || typeof c.address !== 'string' ||
+            typeof c.empty !== 'boolean' || typeof c.unverifiable !== 'boolean') {
+          bad(`seedVerification[${i}] needs string address and boolean empty/unverifiable`);
+        }
+      });
+    }
+    if (rec.phaseProvenance !== undefined && !isRecordObj(rec.phaseProvenance)) {
+      bad('"phaseProvenance" must be an object');
+    }
+    if (rec.stamp !== undefined && !isRecordObj(rec.stamp)) {
+      bad('"stamp" must be an object');
     }
   }
   for (const field of ['attached', 'isolationEnabled'] as const) {
@@ -1754,7 +1886,13 @@ export function readRunRecord(
 ): RunRecord {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
+    const text = readFileSync(path, 'utf8');
+    // Strict gate before JSON.parse (04 M7), same as evidence
+    // bundles: duplicate keys and unsafe-integer literals are
+    // rejected so no reader sees a different record than the one
+    // whose digest verifies.
+    assertStrictJsonText(text, `readRunRecord: ${path}`);
+    parsed = JSON.parse(text);
   } catch (err) {
     throw new Error(`readRunRecord: ${path} is not valid JSON (${(err as Error).message})`);
   }
@@ -1783,25 +1921,22 @@ export function readRunRecord(
 // Markdown rendering
 // ---------------------------------------------------------------------------
 
+// One shared escaper (src/markdown.ts) for every untrusted string:
+// links/images/emphasis/entities/HTML/ANSI/bidi cannot survive into
+// the rendered report, values are length-capped, and any sanitisation
+// of a quoted code-span value is disclosed, never silent (04 M1/M2/M9,
+// L4/L5).
 function cell(value: unknown): string {
-  return String(value ?? '')
-    .replace(/\\/g, '\\\\')
-    .replace(/\|/g, '\\|')
-    .replace(/</g, '&lt;')
-    .replace(/\r?\n/g, '<br>');
+  return escapeMarkdownCell(value);
 }
 
 function code(value: unknown): string {
-  // One line, no table break: a forged seed/sender/digest containing
-  // a newline or pipe must not inject a fake heading/stamp line.
-  return '`' + String(value ?? '').replace(/[`|]/g, "'").replace(/\s+/g, ' ') + '`';
+  return markdownCodeSpan(value);
 }
 
 /** Inline prose value: single line, markdown/HTML neutralised. */
 function inline(value: unknown): string {
-  return String(value ?? '')
-    .replace(/\s+/g, ' ')
-    .replace(/([\\`*_\[\]<>#|])/g, '\\$1');
+  return escapeMarkdownInline(value);
 }
 
 /** Display a checkpoint-ish field only if it really is one. */
@@ -1820,13 +1955,29 @@ function delta(before: string, after: string): string {
   }
 }
 
+const MAX_RENDERED_ROWS = 500;
+
 function taintTable(entries: TaintEntry[]): string {
   if (entries.length === 0) return '_None recorded._';
-  const rows = entries.map(
+  const shown = entries.slice(0, MAX_RENDERED_ROWS);
+  const rows = shown.map(
     (t, i) =>
-      `| ${i + 1} | ${cell(t.at)} | ${cell(t.kind)} | ${cell(t.detail)} |`,
+      `| ${i + 1} | ${cell(t.at)} | ${cell(t.kind)} | ` +
+      `${typeof t.seq === 'number' && Number.isSafeInteger(t.seq) ? t.seq : '—'} | ` +
+      `${cell(t.strategy ?? '—')} | ${cell(t.detail)} |`,
   );
-  return ['| # | At | Kind | Detail |', '|---|---|---|---|', ...rows].join('\n');
+  if (entries.length > shown.length) {
+    rows.push(
+      `| … | ${entries.length - shown.length} more taint entr` +
+        `${entries.length - shown.length === 1 ? 'y' : 'ies'} not rendered ` +
+        '(rendering cap; the record and its digest carry all of them) | | | | |',
+    );
+  }
+  return [
+    '| # | At | Kind | Seq | Strategy | Detail |',
+    '|---|---|---|---|---|---|',
+    ...rows,
+  ].join('\n');
 }
 
 function watermark(
@@ -1836,8 +1987,9 @@ function watermark(
   signatureFailed = false,
 ): string {
   const kinds =
-    [...new Set([...steps.map((s) => normalizeKind(s?.kind) || 'malformed'), ...extraKinds])].join(', ') ||
-    'unverifiable provenance';
+    [...new Set([...steps.map((s) => normalizeKind(s?.kind) || 'malformed'), ...extraKinds])]
+      .map((k) => inline(k))
+      .join(', ') || 'unverifiable provenance';
   const lines: string[] = [];
   if (integrityFailed) {
     lines.push(
@@ -1886,7 +2038,7 @@ function integrityLine(v: RecordIntegrityVerification): string {
   if (v.status === 'verified') {
     return (
       `Record integrity: **verified** against the sha256 hash-chain + ` +
-      `record digest stored in the record (digest \`${v.recordDigest}\`). ` +
+      `record digest stored in the record (digest ${code(v.recordDigest)}). ` +
       'This detects edits made after that digest was computed only if ' +
       'the digest is trusted out-of-band (quoted in the original ' +
       'report/commit/submission): unsigned (no signing key was ' +
@@ -1907,7 +2059,7 @@ function integrityLine(v: RecordIntegrityVerification): string {
   }
   return (
     'Record integrity: **FAILED** — ' +
-    `${v.reasons.map((x) => x.replace(/\s+/g, ' ')).join('; ')}. ` +
+    `${v.reasons.map((x) => inline(x)).join('; ')}. ` +
     'The stamp is forced RED and this record must not be filed from.'
   );
 }
@@ -1917,7 +2069,7 @@ function signatureLine(v: RecordSignatureVerification): string {
   if (v.status === 'signed-verified') {
     return (
       `Record signature: **signed (Ed25519, verified)** — signer ` +
-      `fingerprint \`${v.fingerprint}\`, signed at ${v.signedAt} ` +
+      `fingerprint ${code(v.fingerprint)}, signed at ${inline(v.signedAt)} ` +
       '(signer-asserted time). The holder of the private key for ' +
       'that fingerprint signed this exact record (integrity chain ' +
       'included); compare the fingerprint against a value pinned ' +
@@ -1937,7 +2089,7 @@ function signatureLine(v: RecordSignatureVerification): string {
   }
   return (
     'Record signature: **FAILED** — ' +
-    `${v.reasons.map((x) => x.replace(/\s+/g, ' ')).join('; ')}. ` +
+    `${v.reasons.map((x) => inline(x)).join('; ')}. ` +
     'The stamp is forced RED and this record must not be filed from.'
   );
 }
@@ -2058,12 +2210,93 @@ export function generateReport(rec: RunRecord): string {
   const digests = new Set(
     journal.map((j) => j.digest).filter((d) => typeof d === 'string' && d !== ''),
   ).size;
-  const changedBalances = balances.filter((b) => delta(b.before, b.after) !== '0' && delta(b.before, b.after) !== 'n/a');
+  // Digests that can substantiate an execution claim (04 M6):
+  // exploit-phase execute/publish/upgrade entries that did not
+  // record a failure status. Setup-phase, aborted and non-execute
+  // digests prove no exploit transaction happened.
+  const exploitDigests = new Set(
+    journal
+      .filter(
+        (j) =>
+          j.phase === 'exploit' &&
+          (normalizeKind(j.kind) === 'execute' ||
+            normalizeKind(j.kind) === 'move-publish' ||
+            normalizeKind(j.kind) === 'move-upgrade') &&
+          !/fail|abort|error/i.test(typeof j.status === 'string' ? j.status : '') &&
+          typeof j.digest === 'string' &&
+          j.digest !== '',
+      )
+      .map((j) => j.digest as string),
+  ).size;
+  // Aggregate duplicate balance rows per address+coin (04 L6): rows
+  // with non-numeric before/after cannot aggregate and are kept
+  // separate + disclosed, never silently dropped from proves.
+  const aggregatedBalances: BalanceChange[] = [];
+  const nonNumericBalances: BalanceChange[] = [];
+  {
+    const byKey = new Map<string, { address: string; coinType: string; before: bigint; after: bigint }>();
+    for (const b of balances) {
+      try {
+        const before = BigInt(b.before);
+        const after = BigInt(b.after);
+        const key = `${b.address}\0${b.coinType}`;
+        const cur = byKey.get(key);
+        if (cur) { cur.before += before; cur.after += after; }
+        else byKey.set(key, { address: b.address, coinType: b.coinType, before, after });
+      } catch {
+        nonNumericBalances.push(b);
+      }
+    }
+    for (const v of byKey.values()) {
+      aggregatedBalances.push({
+        address: v.address, coinType: v.coinType,
+        before: v.before.toString(), after: v.after.toString(),
+      });
+    }
+  }
+  const changedBalances = aggregatedBalances.filter(
+    (b) => delta(b.before, b.after) !== '0',
+  );
+  // Journal-derived net balance movement (04 M4): when the record
+  // carries no tracked before/after balances (the historical CLI
+  // path), the impact table is derived from journal balanceChanges
+  // and labelled as net movement — never dressed up as absolute
+  // before/after balances the record does not contain.
+  const journalBalanceMovements: {
+    address: string; coinType: string; net: bigint; entries: number;
+    phases: Set<string>;
+  }[] = [];
+  {
+    const byKey = new Map<string, (typeof journalBalanceMovements)[number]>();
+    for (const j of journal) {
+      for (const bc of Array.isArray(j.balanceChanges) ? j.balanceChanges : []) {
+        if (!bc || typeof bc.address !== 'string' || typeof bc.coinType !== 'string') continue;
+        let amount: bigint;
+        try { amount = BigInt(bc.amount as string); } catch { continue; }
+        const key = `${bc.address}\0${bc.coinType}`;
+        const cur = byKey.get(key);
+        if (cur) {
+          cur.net += amount; cur.entries++;
+          cur.phases.add(typeof j.phase === 'string' ? j.phase : 'unlabelled');
+        } else {
+          byKey.set(key, {
+            address: bc.address, coinType: bc.coinType, net: amount,
+            entries: 1,
+            phases: new Set([typeof j.phase === 'string' ? j.phase : 'unlabelled']),
+          });
+        }
+      }
+    }
+    journalBalanceMovements.push(
+      ...[...byKey.values()].sort((a, b) =>
+        `${a.address}${a.coinType}` < `${b.address}${b.coinType}` ? -1 : 1),
+    );
+  }
 
   const out: string[] = [];
 
   // Title + watermark first: a reviewer must see the caveat before the claim.
-  out.push(`# SuiForge PoC Report — ${String(titleRaw ?? idRaw ?? '(unknown run)').replace(/\s+/g, ' ')}`);
+  out.push(`# SuiForge PoC Report — ${escapeMarkdownInline(titleRaw ?? idRaw ?? '(unknown run)', 300)}`);
   out.push('');
   // Never trust a stored stamp: recompute from journal + pin age (GAP 4).
   // Age is judged at the run's startedAt, not regeneration time, so this
@@ -2170,7 +2403,10 @@ export function generateReport(rec: RunRecord): string {
     out.push('| Test | Stamp | Isolation requested | Isolation achieved | Reverted | Snapshot | Journal seq | Taint seq |');
     out.push('|---|---|---|---|---|---|---|---|');
     const seqText = (r: unknown) =>
-      Array.isArray(r) && r.length === 2 ? `${r[0]}–${r[1]}` : '—';
+      Array.isArray(r) && r.length === 2 &&
+      r.every((x) => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0)
+        ? `${r[0]}–${r[1]}`
+        : '—';
     for (const pt of stamp.perTest) {
       const prov = (pt.provenance ?? {}) as Partial<TestProvenance>;
       const iso = (prov.isolation ?? {}) as Partial<TestProvenance['isolation']>;
@@ -2260,13 +2496,29 @@ export function generateReport(rec: RunRecord): string {
     out.push('');
   }
 
-  // Summary
+  // Summary. Author-supplied text is rendered as escaped plain text
+  // under an unverified label: it can never hide the sections after
+  // it (HTML comment), inject a fake stamp, or carry links/images
+  // (04 M1). The auto-draft names the ACTUAL forked-at checkpoint
+  // and the requested pin separately when they differ (04 L6).
   out.push('## Summary');
   out.push('');
-  out.push(
-    (typeof summaryRaw === 'string' ? summaryRaw : undefined) ??
-      `Fork PoC executed against ${String(networkRaw ?? 'unknown')} state pinned at checkpoint ` +
-        `${checkpoint}. ${passed}/${tests.length} test(s) passed, ` +
+  if (typeof summaryRaw === 'string' && summaryRaw.trim() !== '') {
+    out.push('_Author-supplied summary (unverified; rendered as plain text):_');
+    out.push('');
+    out.push(escapeMarkdownBlock(summaryRaw));
+  } else {
+    out.push(
+      `Fork PoC executed against ${inline(networkRaw ?? 'unknown')} state ` +
+        (forkedAt !== null
+          ? `forked at checkpoint ${cpText(forkedAt)}` +
+            (checkpoint > 0 && checkpoint !== forkedAt
+              ? ` (pinned/requested checkpoint ${checkpoint})`
+              : '')
+          : checkpoint > 0
+            ? `pinned at checkpoint ${checkpoint} (actual forked-at checkpoint not recorded)`
+            : 'at an unrecorded checkpoint') +
+        `. ${passed}/${tests.length} test(s) passed, ` +
         `${journal.length} journal entr${journal.length === 1 ? 'y' : 'ies'} ` +
         `(${digests} with transaction digests), ` +
         `${setupCheatcodes} setup cheatcode(s), ` +
@@ -2279,8 +2531,11 @@ export function generateReport(rec: RunRecord): string {
             : ', none privileged.') +
         (balances.length > 0
           ? ` ${changedBalances.length}/${balances.length} tracked balance(s) changed.`
-          : ''),
-  );
+          : journalBalanceMovements.length > 0
+            ? ` ${journalBalanceMovements.length} journal-derived balance movement(s) recorded (see Balance changes).`
+            : ''),
+    );
+  }
   out.push('');
   // Wave 10 SFR-02: phase/setup disclosure is part of the summary
   // even when the author supplied their own summary text — setup-
@@ -2369,8 +2624,18 @@ export function generateReport(rec: RunRecord): string {
     out.push(`| Requested checkpoint (config) | ${cpText(rec.requestedCheckpoint)} |`);
   if (rec.configSnapshot?.whale)
     out.push(`| Whale (config) | ${code(rec.configSnapshot.whale)} |`);
-  if (rec.configSnapshot?.port)
-    out.push(`| Port (config) | ${rec.configSnapshot.port} |`);
+  if (rec.configSnapshot?.port !== undefined)
+    out.push(
+      `| Port (config) | ${
+        typeof rec.configSnapshot.port === 'number' &&
+        Number.isInteger(rec.configSnapshot.port) &&
+        rec.configSnapshot.port >= 0 && rec.configSnapshot.port <= 65535
+          ? rec.configSnapshot.port
+          : 'unknown (invalid in record)'
+      } |`,
+    );
+  if (typeof rec.engineBinaryPath === 'string' && rec.engineBinaryPath !== '')
+    out.push(`| Engine binary path (as recorded) | ${code(rec.engineBinaryPath)} |`);
   out.push(`| Started at | ${cell(startedAtRaw)} |`);
   out.push(
     `| Attached fork | ${attachedRaw === true
@@ -2404,7 +2669,7 @@ export function generateReport(rec: RunRecord): string {
   if (Array.isArray(rec.seedVerification)) {
     const bad = rec.seedVerification.filter((c) => c?.empty || c?.unverifiable);
     out.push(
-      `| Seeded-address check | ${bad.length === 0 ? `${rec.seedVerification.length} enumerated non-empty` : `⚠️ ${bad.map((c) => `${c.address} ${c.unverifiable ? 'UNVERIFIABLE' : 'EMPTY'}`).join(', ')} — seed-bounded reads of these prove nothing`} |`,
+      `| Seeded-address check | ${bad.length === 0 ? `${rec.seedVerification.length} enumerated non-empty` : `⚠️ ${bad.map((c) => `${code(c?.address)} ${c?.unverifiable ? 'UNVERIFIABLE' : 'EMPTY'}`).join(', ')} — seed-bounded reads of these prove nothing`} |`,
     );
   }
   out.push(
@@ -2446,9 +2711,9 @@ export function generateReport(rec: RunRecord): string {
   out.push(`| Seeded addresses enumerated non-empty | ${completeness.seededAddressesEnumeratedNonEmpty === null ? 'unknown (manifest unknown)' : completeness.seededAddressesEnumeratedNonEmpty ? `yes (${completeness.seedAddresses?.length ?? 0} seeded)` : 'NO — empty/unverifiable/unchecked (see warnings)'} |`);
   out.push(`| Seeded objects verified present | ${completeness.seededObjectsVerified === null ? 'unknown (manifest unknown)' : completeness.seededObjectsVerified ? `yes (${completeness.seedObjects?.length ?? 0} seeded)` : 'NO — seeded but not verified present'} |`);
   out.push(`| Seed verification | ${completeness.seedVerification ? completeness.seedVerification.map((c) => `${code(c.address)} ${c.unverifiable ? 'UNVERIFIABLE' : c.empty ? 'EMPTY' : 'non-empty'}`).join(', ') || '_none checked_' : '_not recorded_'} |`);
-  out.push(`| Unseeded-read warnings tracked | ${completeness.unseededReads.length === 0 ? 'none recorded' : completeness.unseededReads.map((w) => `${cell(w.kind)} ${code(w.address ?? w.objectId ?? '?')} (${w.seedStatus}) x${w.count}`).join('; ')} |`);
-  out.push(`| Dynamic-field limits hit | ${completeness.dynamicFieldLimits.length === 0 ? 'none recorded' : completeness.dynamicFieldLimits.map((l) => `${cell(l.kind)}${l.parentId ? ` parent=${code(l.parentId)}` : ''} x${l.count}`).join('; ')} |`);
-  out.push(`| Unknown-seed-status reads | ${completeness.unknownSeedStatusReads.length === 0 ? 'none' : completeness.unknownSeedStatusReads.map((w) => `${cell(w.kind)} ${code(w.address ?? w.objectId ?? '?')} x${w.count}`).join('; ')} |`);
+  out.push(`| Unseeded-read warnings tracked | ${completeness.unseededReads.length === 0 ? 'none recorded' : completeness.unseededReads.map((w) => `${cell(w.kind)} ${code(w.address ?? w.objectId ?? '?')} (${cell(w.seedStatus)}) x${typeof w.count === 'number' && Number.isSafeInteger(w.count) && w.count >= 0 ? w.count : 'unknown'}`).join('; ')} |`);
+  out.push(`| Dynamic-field limits hit | ${completeness.dynamicFieldLimits.length === 0 ? 'none recorded' : completeness.dynamicFieldLimits.map((l) => `${cell(l.kind)}${l.parentId ? ` parent=${code(l.parentId)}` : ''} x${typeof l.count === 'number' && Number.isSafeInteger(l.count) && l.count >= 0 ? l.count : 'unknown'}`).join('; ')} |`);
+  out.push(`| Unknown-seed-status reads | ${completeness.unknownSeedStatusReads.length === 0 ? 'none' : completeness.unknownSeedStatusReads.map((w) => `${cell(w.kind)} ${code(w.address ?? w.objectId ?? '?')} x${typeof w.count === 'number' && Number.isSafeInteger(w.count) && w.count >= 0 ? w.count : 'unknown'}`).join('; ')} |`);
   out.push('');
   if (completeness.warnings.length > 0) {
     out.push('Warnings:');
@@ -2462,9 +2727,12 @@ export function generateReport(rec: RunRecord): string {
   out.push('');
   out.push('Rerun command (from the project root, engine pulled, suiforge.toml matching the pinned environment above):');
   out.push('');
-  out.push('```bash');
-  out.push((typeof commandRaw === 'string' && commandRaw ? commandRaw : 'suiforge test').replace(/```/g, "'''"));
-  out.push('```');
+  out.push(
+    markdownFencedBlock(
+      typeof commandRaw === 'string' && commandRaw ? commandRaw : 'suiforge test',
+      'bash',
+    ),
+  );
   out.push('');
   out.push(
     'Deterministic replay requires the same pinned checkpoint, seed ' +
@@ -2472,17 +2740,26 @@ export function generateReport(rec: RunRecord): string {
   );
   out.push('');
 
-  // Test results
+  // Test results (warning/gas/duration rendered, not omitted: 04 L3)
   out.push('## Test results');
   out.push('');
   if (tests.length === 0) {
     out.push('_No tests recorded in this run._');
   } else {
-    out.push('| Test | Result | Detail |');
-    out.push('|---|---|---|');
-    for (const t of tests) {
+    out.push('| Test | Result | Gas | Duration | Warning | Detail |');
+    out.push('|---|---|---|---|---|---|');
+    for (const t of tests.slice(0, MAX_RENDERED_ROWS)) {
       out.push(
-        `| ${cell(t.name)} | ${t.ok === true ? '✅ pass' : '❌ fail'} | ${cell(t.detail ?? '')} |`,
+        `| ${cell(t.name)} | ${t.ok === true ? '✅ pass' : '❌ fail'} | ` +
+          `${cell(t.gasUsed ?? '—')} | ` +
+          `${typeof t.durationMs === 'number' && Number.isFinite(t.durationMs) && t.durationMs >= 0 ? `${Math.round(t.durationMs)}ms` : '—'} | ` +
+          `${cell(t.warning ?? '—')} | ${cell(t.detail ?? '')} |`,
+      );
+    }
+    if (tests.length > MAX_RENDERED_ROWS) {
+      out.push(
+        `| … | ${tests.length - MAX_RENDERED_ROWS} more test(s) not rendered ` +
+          '(rendering cap; the record and its digest carry all of them) | | | | |',
       );
     }
   }
@@ -2501,7 +2778,7 @@ export function generateReport(rec: RunRecord): string {
   } else {
     out.push('| # | Phase | Kind | Sender | Tier | Digest | Targets | Gas | Detail |');
     out.push('|---|---|---|---|---|---|---|---|---|');
-    journal.forEach((j, i) => {
+    journal.slice(0, MAX_RENDERED_ROWS).forEach((j, i) => {
       const tier =
         j.kind === 'execute' || j.kind === 'execute-error'
           ? classifyExecutionTier(j).tier
@@ -2514,9 +2791,32 @@ export function generateReport(rec: RunRecord): string {
           `${cell(j.gasUsed ?? '—')} | ${cell(j.detail)} |`,
       );
       const changes = [
-        ...(Array.isArray(j.objectInputs) ? j.objectInputs : []).map((o) => `input ${o?.id}@${o?.versionBefore ?? '?'}`),
+        // Recorded evidence fields are rendered, not silently
+        // omitted (04 L3): seq/at/status/signing/events/checkpoints.
+        ...(typeof j.seq === 'number' ? [`seq ${j.seq}`] : []),
+        ...(j.at ? [`at ${j.at}`] : []),
+        ...(j.status ? [`status ${j.status}`] : []),
+        ...(j.signed !== undefined
+          ? [`signed ${j.signed}${j.signatureScheme ? ` (${j.signatureScheme})` : ''}${j.signer ? ` by ${j.signer}` : ''}`]
+          : []),
+        ...(Array.isArray(j.events) && j.events.length > 0
+          ? [`events ${j.events.map((e) => e?.type ?? '?').join(', ')}`]
+          : []),
+        ...(j.checkpointBefore !== undefined || j.checkpointAfter !== undefined
+          ? [`checkpoint ${j.checkpointBefore ?? '?'}->${j.checkpointAfter ?? '?'}`]
+          : []),
+        ...(j.strategy ? [`strategy ${j.strategy}`] : []),
+        ...(j.customClient === true ? ['custom-client'] : []),
+        ...(j.dependencyProvenance !== undefined
+          ? ['dependencyProvenance recorded (see record JSON)']
+          : []),
+        ...(Array.isArray(j.objectInputs) ? j.objectInputs : []).map(
+          (o) => `input ${o?.id}@${o?.versionBefore ?? '?'}${o?.digestBefore ? ` digest ${o.digestBefore}` : ''}`,
+        ),
         ...(Array.isArray(j.objectChanges) ? j.objectChanges : []).map(
-          (o) => `${o?.change ?? 'change'} ${o?.id} v${o?.versionBefore ?? '?'}->v${o?.versionAfter ?? '?'}`,
+          (o) =>
+            `${o?.change ?? 'change'} ${o?.id} v${o?.versionBefore ?? '?'}->v${o?.versionAfter ?? '?'}` +
+            `${o?.digestBefore || o?.digestAfter ? ` digest ${o?.digestBefore ?? '?'}->${o?.digestAfter ?? '?'}` : ''}`,
         ),
         ...(Array.isArray(j.balanceChanges) ? j.balanceChanges : []).map(
           (b) => `balance ${b?.address ?? '?'} ${b?.coinType ?? ''} ${b?.amount ?? ''}`,
@@ -2526,6 +2826,13 @@ export function generateReport(rec: RunRecord): string {
         out.push(`| | | | | | | ${cell(changes.join('; '))} | | |`);
       }
     });
+    if (journal.length > MAX_RENDERED_ROWS) {
+      out.push(
+        `| … | ${journal.length - MAX_RENDERED_ROWS} more journal entr` +
+          `${journal.length - MAX_RENDERED_ROWS === 1 ? 'y' : 'ies'} not rendered ` +
+          '(rendering cap; the record and its digest carry all of them) | | | | | | | |',
+      );
+    }
   }
   out.push('');
 
@@ -2584,7 +2891,7 @@ export function generateReport(rec: RunRecord): string {
       out.push('| Seq | Transition | At |');
       out.push('|---|---|---|');
       for (const t of pp.transitions) {
-        out.push(`| ${t.seq ?? '—'} | ${cell(`${t.from ?? '?'}→${t.to}`)} | ${cell(t.at ?? '—')} |`);
+        out.push(`| ${typeof t.seq === 'number' && Number.isSafeInteger(t.seq) ? t.seq : '—'} | ${cell(`${t.from ?? '?'}→${t.to}`)} | ${cell(t.at ?? '—')} |`);
       }
       out.push('');
     }
@@ -2605,7 +2912,7 @@ export function generateReport(rec: RunRecord): string {
       out.push('|---|---|---|---|---|---|---|---|');
       for (const a of pp.privilegedActions) {
         out.push(
-          `| ${a.seq ?? '—'} | ${cell(a.source)} | ${cell(a.kind)} | ${cell(a.phase)} | ` +
+          `| ${typeof a.seq === 'number' && Number.isSafeInteger(a.seq) ? a.seq : '—'} | ${cell(a.source)} | ${cell(a.kind)} | ${cell(a.phase)} | ` +
             `${cell(a.timelinePhase ?? '—')} | ${cell(a.grade)} | ` +
             `${a.digest ? code(a.digest) : '—'} | ${cell(a.detail)} |`,
         );
@@ -2617,25 +2924,64 @@ export function generateReport(rec: RunRecord): string {
     }
   }
 
-  // Balances
+  // Balances. Tracked before/after rows are aggregated per
+  // address+coin; with none tracked, journal balanceChanges are
+  // shown as labelled net movement so the impact section is never
+  // empty on the CLI path (04 M4/L6).
   out.push('## Balance changes');
   out.push('');
-  if (balances.length === 0) {
+  if (aggregatedBalances.length > 0 || nonNumericBalances.length > 0) {
     out.push(
-      '_No balances tracked in this run. Track attacker/victim balances ' +
-        'before and after the exploit so impact is demonstrated, not asserted._',
+      'Raw base units (not decimal-adjusted)' +
+        (balances.length !== aggregatedBalances.length + nonNumericBalances.length
+          ? `; ${balances.length} recorded row(s) aggregated per address+coin`
+          : '') +
+        '.',
     );
-  } else {
-    out.push('Raw base units (not decimal-adjusted).');
     out.push('');
     out.push('| Address | Coin type | Before | After | Delta |');
     out.push('|---|---|---|---|---|');
-    for (const b of [...balances].sort((x, y) => (`${x.address}${x.coinType}` < `${y.address}${y.coinType}` ? -1 : `${x.address}${x.coinType}` > `${y.address}${y.coinType}` ? 1 : 0))) {
+    const rows = [...aggregatedBalances, ...nonNumericBalances]
+      .sort((x, y) => (`${x.address}${x.coinType}` < `${y.address}${y.coinType}` ? -1 : 1))
+      .slice(0, MAX_RENDERED_ROWS);
+    for (const b of rows) {
       out.push(
         `| ${code(b.address)} | ${code(b.coinType)} | ${cell(b.before)} | ` +
           `${cell(b.after)} | ${delta(b.before, b.after)} |`,
       );
     }
+    if (nonNumericBalances.length > 0) {
+      out.push('');
+      out.push(
+        `⚠️ ${nonNumericBalances.length} balance row(s) carry non-numeric ` +
+          'before/after values: shown above with delta n/a and NOT ' +
+          'counted as proven balance movement below.',
+      );
+    }
+  } else if (journalBalanceMovements.length > 0) {
+    out.push(
+      'No before/after balances were tracked in this run; the table ' +
+        'below is **journal-derived net movement** (sum of recorded ' +
+        'journal `balanceChanges` per address+coin, raw base units). ' +
+        'It demonstrates recorded movement, not absolute balances, ' +
+        'and includes setup-phase movement where labelled.',
+    );
+    out.push('');
+    out.push('| Address | Coin type | Net movement | Journal entries | Phases |');
+    out.push('|---|---|---|---|---|');
+    for (const m of journalBalanceMovements.slice(0, MAX_RENDERED_ROWS)) {
+      out.push(
+        `| ${code(m.address)} | ${code(m.coinType)} | ` +
+          `${m.net > 0n ? '+' : ''}${m.net.toString()} | ${m.entries} | ` +
+          `${cell([...m.phases].join(', '))} |`,
+      );
+    }
+  } else {
+    out.push(
+      '_No balances tracked in this run, and the journal records no ' +
+        'balance changes. Track attacker/victim balances before and ' +
+        'after the exploit so impact is demonstrated, not asserted._',
+    );
   }
   out.push('');
 
@@ -2654,7 +3000,7 @@ export function generateReport(rec: RunRecord): string {
   } else if (signature.status === 'signed-verified') {
     proves.push(
       'Authenticity relative to the pinned signer: the holder of the ' +
-        `Ed25519 private key for fingerprint \`${signature.fingerprint}\` ` +
+        `Ed25519 private key for fingerprint ${code(signature.fingerprint)} ` +
         'signed this exact record (hash-chain included). This holds ' +
         'only if that fingerprint is the expected signer, pinned ' +
         'out-of-band — not merely read from this record.',
@@ -2666,16 +3012,36 @@ export function generateReport(rec: RunRecord): string {
         'record was not edited after the run.',
     );
   }
+  // Execution claims are gated on the evidence that can carry them
+  // (04 M6): a custom client makes digests/balances client-asserted,
+  // an attached fork leaves pre-attach state unrecorded, and passing
+  // tests with no successful exploit-phase execution substantiate no
+  // VM-execution claim at all.
+  const evidenceQualifier = customClientUsed
+    ? 'as recorded through a CUSTOM RPC CLIENT — client-asserted evidence, ' +
+      'not engine-verified; rerun with the stock client before filing'
+    : attachedRaw === true
+      ? 'on an attached fork (pre-attach state is not in this journal)'
+      : 'on the locally forked state';
   if (tests.length > 0 && passed === tests.length) {
     proves.push(
       `All ${tests.length} recorded test(s) passed against locally forked ` +
         `${inline(rec.network)} state (forked at checkpoint ${cpText(forkedAt ?? rec.checkpoint)}), ` +
-        'executed by the real Mysten Move VM on the fork — not a mock, ' +
-        `not devInspect/simulation, and not ${net ?? 'mainnet'} execution.`,    );
+        (exploitDigests > 0 && !customClientUsed
+          ? 'executed by the real Mysten Move VM on the fork — not a mock, ' +
+            `not devInspect/simulation, and not ${net ?? 'mainnet'} execution.`
+          : exploitDigests > 0
+            ? `${evidenceQualifier}; no real-VM execution claim is made ` +
+              'from client-asserted digests.'
+            : 'but no successful exploit-phase execution is recorded in ' +
+              'the journal, so this line substantiates no VM execution ' +
+              'or impact claim by itself.'),
+    );
   } else if (passed > 0) {
     proves.push(
       `${passed}/${tests.length} recorded test(s) passed against locally forked ` +
-        `${inline(rec.network)} state (forked at checkpoint ${cpText(forkedAt ?? rec.checkpoint)}); failing tests ` +        'are listed above and bound what can be claimed.',
+        `${inline(rec.network)} state (forked at checkpoint ${cpText(forkedAt ?? rec.checkpoint)}); ` +
+        'failing tests are listed above and bound what can be claimed.',
     );
   } else {
     proves.push(
@@ -2683,16 +3049,52 @@ export function generateReport(rec: RunRecord): string {
         'Do not submit on the basis of this record alone.',
     );
   }
-  if (digests > 0) {
+  if (exploitDigests > 0) {
     proves.push(
-      `The sequence executed as ${digests} real fork transaction(s) with ` +
-        'persistent local writes (multi-transaction state carried across steps).',
+      customClientUsed
+        ? `${exploitDigests} exploit-phase transaction digest(s) were ` +
+            'recorded through a custom RPC client; whether they executed ' +
+            'on the fork engine is client-asserted, not proven here.'
+        : `The exploit sequence executed as ${exploitDigests} successful ` +
+            'exploit-phase fork transaction(s) with persistent local ' +
+            'writes (multi-transaction state carried across steps)' +
+            (attachedRaw === true
+              ? ', on an attached fork whose pre-attach state is not in this journal.'
+              : '.'),
+    );
+  } else if (digests > 0) {
+    proves.push(
+      `The journal carries ${digests} transaction digest(s), but none is a ` +
+        'successful exploit-phase execution, so no exploit-transaction ' +
+        'claim is made from them.',
     );
   }
-  for (const b of changedBalances) {
+  for (const b of changedBalances.slice(0, 50)) {
     proves.push(
       `Balance of ${code(b.address)} in ${code(b.coinType)} moved ` +
-        `${b.before} → ${b.after} (delta ${delta(b.before, b.after)} base units) on the fork.`,
+        `${inline(b.before)} → ${inline(b.after)} (delta ${delta(b.before, b.after)} base units) ` +
+        `${evidenceQualifier}.`,
+    );
+  }
+  if (changedBalances.length > 50) {
+    proves.push(
+      `…and ${changedBalances.length - 50} further tracked balance(s) changed ` +
+        '(see the Balance changes table).',
+    );
+  }
+  if (aggregatedBalances.length === 0 && nonNumericBalances.length === 0) {
+    for (const m of journalBalanceMovements.filter((x) => x.net !== 0n).slice(0, 50)) {
+      proves.push(
+        `Journal-recorded net balance movement for ${code(m.address)} in ` +
+          `${code(m.coinType)}: ${m.net > 0n ? '+' : ''}${m.net.toString()} base units ` +
+          `(${evidenceQualifier}; net movement, not absolute before/after balances).`,
+      );
+    }
+  }
+  if (nonNumericBalances.length > 0) {
+    proves.push(
+      `${nonNumericBalances.length} balance row(s) with non-numeric values ` +
+        'prove no balance movement and are excluded above.',
     );
   }
   if (!watermarked && exploitExecutions > 0) {
@@ -2704,11 +3106,15 @@ export function generateReport(rec: RunRecord): string {
   const tiers = stamp.executionTiers;
   if (tiers && tiers.exploit['real-signed-tx'] > 0) {
     proves.push(
-      `${tiers.exploit['real-signed-tx']} exploit step(s) were real-signed-tx tier: ` +
-        'a real Ed25519 keypair signed the exact tx bytes (verified ' +
-        'before submission) and the signature was submitted to the fork ' +
-        'RPC — empty-signature impersonation was not used for those ' +
-        'steps. This is the highest sender-consent evidence.',
+      `${tiers.exploit['real-signed-tx']} exploit step(s) were recorded as ` +
+        'real-signed-tx tier: a real Ed25519 keypair signed the exact tx ' +
+        'bytes (verified before submission) and the signature was ' +
+        'submitted to the fork RPC — empty-signature impersonation was ' +
+        'not used for those steps. This is the highest sender-consent ' +
+        'evidence' +
+        (customClientUsed
+          ? ', as recorded through a custom RPC client (client-asserted).'
+          : '.'),
     );
   }
   if (tiers && (tiers.exploit['fresh-attacker-controlled'] > 0 ||
@@ -2758,10 +3164,10 @@ export function generateReport(rec: RunRecord): string {
       '**Permissionless mainnet exploitability** — ' +
         (privileged.length > 0 || journalPrivilegedKinds.length > 0
           ? 'the exploit phase used privileged cheatcodes (' +
-            `${[...new Set([...privileged.map((s) => normalizeKind(s.kind) || 'malformed'), ...journalPrivilegedKinds])].join(', ')}); `
+            `${[...new Set([...privileged.map((s) => normalizeKind(s.kind) || 'malformed'), ...journalPrivilegedKinds])].map((k) => inline(k)).join(', ')}); `
           : 'the record cannot be trusted as written; ') +
       `**Permissionless ${net ?? 'mainnet'} exploitability** — the exploit phase used ` +
-        `privileged cheatcodes (${[...new Set([...privileged.map((s) => normalizeKind(s.kind) || 'malformed'), ...journalPrivilegedKinds])].join(', ') || 'unverifiable provenance'}); ` +
+        `privileged cheatcodes (${[...new Set([...privileged.map((s) => normalizeKind(s.kind) || 'malformed'), ...journalPrivilegedKinds])].map((k) => inline(k)).join(', ') || 'unverifiable provenance'}); ` +
         'see the watermark at the top.',
     );
   }
@@ -2818,6 +3224,96 @@ export function generateReport(rec: RunRecord): string {
   );
   for (const p of notProves) out.push(`- ${p}`);
   out.push('');
+
+  // Record disclosure (04 M8/L3): fields present in the record but
+  // not rendered above — unknown top-level/entry fields a future or
+  // forged record may carry — are named here instead of being
+  // silently omitted. They are covered by the record digest, but a
+  // reviewer must know they exist and read the record JSON for them.
+  {
+    const knownTop = new Set([
+      'schemaVersion', 'suiforgeVersion', 'id', 'startedAt', 'network',
+      'checkpoint', 'forkedAtCheckpoint', 'requestedCheckpoint',
+      'configSnapshot', 'pinTimestampMs', 'engineVersion',
+      'engineBinaryPath', 'engineBinarySource', 'engineBinarySha256',
+      'engineBinaryPinned', 'engineBinaryTrust', 'seedAddresses',
+      'seedObjects', 'seedManifestVerified', 'customClientUsed',
+      'seedVerification', 'stateCompleteness', 'requestedSeedAddresses',
+      'requestedSeedObjects', 'journal', 'taint', 'tests', 'attached',
+      'isolationEnabled', 'testProvenance', 'balances', 'command',
+      'phaseProvenance', 'stamp', 'title', 'summary', 'integrity',
+      'signature',
+    ]);
+    const knownEntry: Record<string, Set<string>> = {
+      journal: new Set([
+        'kind', 'digest', 'detail', 'at', 'gasUsed', 'phase', 'sender',
+        'impersonated', 'executionTier', 'signed', 'signatureScheme',
+        'signer', 'status', 'targets', 'objectInputs', 'objectChanges',
+        'balanceChanges', 'events', 'dependencyProvenance',
+        'checkpointBefore', 'checkpointAfter', 'strategy',
+        'customClient', 'seq', 'phaseSeq', 'phaseFrom', 'phaseTo',
+        'txBytesHash',
+      ]),
+      taint: new Set(['kind', 'phase', 'detail', 'at', 'strategy', 'seq', 'phaseSeq']),
+      tests: new Set(['name', 'ok', 'detail', 'warning', 'gasUsed', 'durationMs', 'provenance', 'stamp']),
+      balances: new Set(['address', 'coinType', 'before', 'after']),
+    };
+    const unknownTop = Object.keys(r).filter((k) => !knownTop.has(k));
+    const unknownEntry: string[] = [];
+    const collect = (label: string, entries: unknown[]) => {
+      const seen = new Set<string>();
+      for (const e of entries) {
+        if (e === null || typeof e !== 'object') continue;
+        for (const k of Object.keys(e as Record<string, unknown>)) {
+          if (!knownEntry[label]?.has(k)) seen.add(k);
+        }
+      }
+      if (seen.size > 0) {
+        unknownEntry.push(
+          `${label} entr${entries.length === 1 ? 'y' : 'ies'}: ` +
+            [...seen].sort().slice(0, 50).map((k) => code(k)).join(', '),
+        );
+      }
+    };
+    collect('journal', journal);
+    collect('taint', taint);
+    collect('tests', tests);
+    collect('balances', balances);
+    out.push('## Record disclosure');
+    out.push('');
+    if (unknownTop.length === 0 && unknownEntry.length === 0) {
+      out.push(
+        'No unknown record fields: every field in the record is either ' +
+          'rendered above or named in this section. Recorded fields ' +
+          'summarised rather than reproduced in full: per-entry ' +
+          '`dependencyProvenance` (presence noted in the journal), the ' +
+          'stored `stamp`/`phaseProvenance` copies (recomputed above, ' +
+          'never trusted), and config beyond whale/port/network.',
+      );
+    } else {
+      out.push(
+        '⚠️ This record carries fields this report does not render. ' +
+          'They are covered by the record digest/signature, but their ' +
+          'contents are NOT shown above — read the record JSON before ' +
+          'relying on this report:',
+      );
+      out.push('');
+      if (unknownTop.length > 0) {
+        out.push(
+          `- unknown top-level field(s): ${unknownTop.sort().slice(0, 50).map((k) => code(k)).join(', ')}`,
+        );
+      }
+      for (const line of unknownEntry) {
+        out.push(`- unknown field(s) on ${line}`);
+      }
+      out.push(
+        '- also summarised, not reproduced in full: per-entry ' +
+          '`dependencyProvenance`, stored `stamp`/`phaseProvenance` ' +
+          'copies (recomputed above), config beyond whale/port/network.',
+      );
+    }
+    out.push('');
+  }
 
   // Angles-tried scaffold
   out.push('## Angles tried');

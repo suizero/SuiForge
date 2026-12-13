@@ -42,7 +42,8 @@
  * before; each read is a snapshot, so a retained view does not grow.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { cp, lstat, rename, rm } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { cp, lstat, readdir, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import {
@@ -162,6 +163,7 @@ export { deriveStateCompleteness, stateCompletenessFromRecord } from './state-co
 import {
   Engine,
   EngineTrustError,
+  allocateFreePort,
   assertLoopbackRpc,
   execVerifiedBinary,
   normalizeLoopbackRpcUrl,
@@ -377,8 +379,16 @@ export interface CreateForkOptions {
    *  journal records the declared network). */
   network?: Network;
   checkpoint?: number;
-  port?: number;
+  /** Owned mode: loopback port. Default 9000; 0/'auto' allocates a
+   *  free port (parallel lanes). $SUIFORGE_PORT applies when unset.
+   *  When stateDir is set and port is not, defaults to 'auto' so
+   *  lanes never collide. Refused in attach mode. */
+  port?: number | 'auto';
   dataDir?: string;
+  /** Owned mode: isolated state dir (state.json/engine.log/lock);
+   *  dataDir defaults to <stateDir>/data. $SUIFORGE_STATE_DIR
+   *  applies when unset. Refused in attach mode. */
+  stateDir?: string;
   seedAddresses?: string[];
   seedObjects?: string[];
   /**
@@ -1250,16 +1260,42 @@ function nextPageCursor(res: any, owner: string, label: string): string | null {
  * getCoins/getBalance are broken against the fork — Gate0 evidence),
  * decoding each balance from BCS content. Exact normalized type match
  * only: a same-symbol coin from another package never satisfies a
- * deal. Sorted largest-first. Enumeration is seed-bounded and capped
- * at 20 pages x 50 = 1000 objects: empty/short means "not seeded (or
- * capped)", not "holds nothing".
+ * deal. Sorted largest-first. Enumeration is seed-bounded, type-
+ * filtered server-side, and capped at 200 pages x 50 = 10,000
+ * matching coins (opts.maxPages): empty/short means "not seeded
+ * (or capped)", not "holds nothing".
  */
+export interface SelectCoinObjectsOptions {
+  limit?: number;
+  fork?: any;
+  /** Stop paging once cumulative coin balance >= this (gas path:
+   *  covering the budget needs no full enumeration). Result may be
+   *  partial — totals computed from it are lower bounds. */
+  targetBalance?: bigint;
+  /** Stop paging once every listed object id has been found. */
+  objectIds?: string[];
+  /** Page cap (50/page). Default 200 = 10,000 matching coins. */
+  maxPages?: number;
+}
+
 export async function selectCoinObjects(
   forkOrClient: any,
   address: string,
   coinType: string,
-  opts?: { limit?: number; fork?: any },
+  opts?: SelectCoinObjectsOptions,
 ): Promise<GasCoin[]> {
+  return (await selectCoinObjectsDetailed(forkOrClient, address, coinType, opts)).coins;
+}
+
+/** selectCoinObjects + completeness: `complete=false` means paging
+ *  stopped early (targetBalance/objectIds met) and coin totals are
+ *  lower bounds, never exact totals. */
+export async function selectCoinObjectsDetailed(
+  forkOrClient: any,
+  address: string,
+  coinType: string,
+  opts?: SelectCoinObjectsOptions,
+): Promise<{ coins: GasCoin[]; complete: boolean; totalBalance: bigint }> {
   const owner = normalizeAddress(address);
   if (
     opts?.limit !== undefined &&
@@ -1288,14 +1324,27 @@ export async function selectCoinObjects(
       'SuiForge: client.core.listOwnedObjects/getOwnedObjects is unavailable',
     );
   }
+  const maxPages = opts?.maxPages ?? 200;
+  if (!Number.isSafeInteger(maxPages) || maxPages <= 0) {
+    throw new Error(`SuiForge: selectCoinObjects maxPages must be a positive integer, got ${JSON.stringify(opts?.maxPages)}`);
+  }
+  const wantedIds = opts?.objectIds
+    ? new Set(opts.objectIds.map((id) => normalizeAddress(id)))
+    : null;
   const coins: GasCoin[] = [];
+  let totalBalance = 0n;
+  let complete = true;
   const seenById = new Map<string, string>();  const seenCursors = new Set<string>();
   let cursor: string | null = null;
   let truncated = false;
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const res: any = await ownedObjectsPage(core, owner, {
       limit: 50,
       cursor,
+      // Server-side type filter (P-3): a whale's 5,000 NFTs no
+      // longer bury its SUI coins. Client-side exact-type check
+      // below still runs (mocks/servers may ignore the filter).
+      type: wanted,
     });
     const objects = pageEntriesStrict(res, ['objects', 'data'], 'owned-object', owner);
     for (const rawObj of objects) {
@@ -1379,9 +1428,22 @@ export async function selectCoinObjects(
         digest: obj.digest,
         balance: BigInt(decodedBalance as string),
       });
+      totalBalance += BigInt(decodedBalance as string);
     }
     cursor = nextPageCursor(res, owner, 'owned-object');
     if (!cursor) break;
+    // Early stop (P-3): gas coverage / wanted ids found — remaining
+    // pages cannot change the decision. Marked incomplete so no
+    // caller mistakes the partial total for an exact total.
+    const targetMet =
+      opts?.targetBalance !== undefined && totalBalance >= opts.targetBalance && coins.length > 0;
+    const idsMet =
+      wantedIds !== null &&
+      [...wantedIds].every((id) => coins.some((c) => normalizeAddress(c.objectId) === id));
+    if (targetMet || idsMet) {
+      complete = false;
+      break;
+    }
     if (seenCursors.has(cursor)) {
       throw new Error(
         `SuiForge: owned-object pagination cursor loop for ${owner}; ` +
@@ -1389,15 +1451,17 @@ export async function selectCoinObjects(
       );
     }
     seenCursors.add(cursor);
-    if (page === 19) truncated = true;
+    if (page === maxPages - 1) truncated = true;
   }
   if (truncated) {
-    // Wave 7 Track 3: never silently return a partial coin list — deal/
-    // gas totals computed from it would be wrong for >1000-object owners.
+    // Never silently return a partial coin list as exact — deal/gas
+    // totals computed from it would be wrong. (Type-filtered now:
+    // the cap counts matching coins, not all owned objects.)
     throw new Error(
-      `SuiForge: ${owner} owns more than 1000 objects; coin enumeration ` +
-        'truncated at the 20-page cap and totals would be wrong. Seed ' +
-        'specific coin objects via seed_objects or use a less fragmented whale.',
+      `SuiForge: ${owner} owns more than ${maxPages * 50} ${coinType} coin ` +
+        `objects; coin enumeration truncated at the ${maxPages}-page cap ` +
+        'and totals would be wrong. Pass { maxPages } to raise it, seed ' +
+        'specific coin objects via seed_objects, or use a less fragmented whale.',
     );
   }
   // STATE_COMPLETENESS: owned-object enumeration of an unseeded
@@ -1414,7 +1478,8 @@ export async function selectCoinObjects(
         ? -1
         : 1,
   );
-  return opts?.limit !== undefined ? coins.slice(0, opts.limit) : coins;
+  const limited = opts?.limit !== undefined ? coins.slice(0, opts.limit) : coins;
+  return { coins: limited, complete, totalBalance };
 }
 
 /**
@@ -1424,7 +1489,7 @@ export async function selectCoinObjects(
 export async function selectGasCoins(
   forkOrClient: any,
   address: string,
-  opts?: { limit?: number; fork?: any },
+  opts?: SelectCoinObjectsOptions,
 ): Promise<GasCoin[]> {
   return selectCoinObjects(forkOrClient, address, SUI_COIN_TYPE, opts);
 }
@@ -3511,16 +3576,45 @@ export class Actor {
       // _taintExecute/_phase. User-forged _gasCoins naming someone
       // else's coins are ignored and the actor's own coins enumerated
       // instead (Wave 8 Track 2).
-      const allCoins =
+      // P-3: enumerate only until the gas target is covered (budget
+      // or split-from-gas minimum), not the actor's whole coin set.
+      const enumTarget = (() => {
+        let t = hasPresetBudget
+          ? BigInt(presetBudget)
+          : opts?.gasBudget !== undefined
+            ? toMist(opts.gasBudget, 'gasBudget')
+            : DEFAULT_GAS_BUDGET;
+        if (opts?.minGasCoinTotal !== undefined) {
+          const m = toMist(opts.minGasCoinTotal, 'minGasCoinTotal');
+          if (m > t) t = m;
+        }
+        return t;
+      })();
+      const detailed =
         internalToken === INTERNAL && opts?._gasCoins
-          ? opts._gasCoins
-          : await selectGasCoins(this.#fork, this.address);
+          ? { coins: opts._gasCoins as GasCoin[], complete: true }
+          : await selectCoinObjectsDetailed(this.#fork, this.address, SUI_COIN_TYPE, {
+              targetBalance: enumTarget,
+            });
+      let allCoins = detailed.coins;
       // Gas-coin/input collision: an object already used as a PTB input
       // (resolved or bare tx.object(id)) cannot also be gas payment.
       const usedAsInput = inputObjectIds(data);
-      const coins = allCoins.filter(
+      let coins = allCoins.filter(
         (c) => !usedAsInput.has(normalizeObjectId(c.objectId)),
       );
+      if (
+        !detailed.complete &&
+        coins.reduce((sum, c) => sum + c.balance, 0n) < enumTarget
+      ) {
+        // Input-excluded coins ate the early-stop coverage: fall back
+        // to the full enumeration rather than under-selecting gas.
+        allCoins = await selectGasCoins(this.#fork, this.address);
+        coins = allCoins.filter(
+          (c) => !usedAsInput.has(normalizeObjectId(c.objectId)),
+        );
+        detailed.complete = true;
+      }
       if (coins.length === 0) {
         throw new Error(
           `SuiForge: actor ${this.address} has no SUI coin objects to pay gas ` +
@@ -3538,7 +3632,12 @@ export class Actor {
       let addressBalance = 0n;
       let totalFunds = coinTotal;
       try {
-        const total = await fetchBalance(this.#fork, this.address, SUI_COIN_TYPE);
+        // Partial enumeration: coinTotal is a lower bound, so
+        // total-allCoinTotal would overstate address balance. The
+        // enumerated coins already cover enumTarget; skip top-up.
+        const total = detailed.complete
+          ? await fetchBalance(this.#fork, this.address, SUI_COIN_TYPE)
+          : allCoinTotal;
         if (total > allCoinTotal) {
           addressBalance = total - allCoinTotal;
           totalFunds = coinTotal + addressBalance;
@@ -3611,7 +3710,9 @@ export class Actor {
         // when we can price the preset coins, else use the default.
         let budget = DEFAULT_GAS_BUDGET;
         try {
-          const coins = await selectGasCoins(this.#fork, this.address);
+          const coins = await selectGasCoins(this.#fork, this.address, {
+            objectIds: presetPayment.map((p: any) => String(p.objectId)),
+          });
           const byId = new Map(coins.map((c) => [c.objectId, c.balance]));
           let total = 0n;
           let priced = 0;
@@ -3785,6 +3886,8 @@ export class Fork {
   declare readonly currentPhase: Phase;
   #taint: TaintEntry[] = [];
   #journal: JournalEntry[] = [];
+  /** O(1) impersonate dedupe (P-8): `${phase}:${address}`. */
+  #impersonatedKeys = new Set<string>();
   #currentPhase: Phase = 'setup';
   /** Seq of the most recent transition INTO each phase (-1 = initial
    *  setup; null = never entered). Stamped as phaseSeq on entries. */
@@ -4098,6 +4201,19 @@ export class Fork {
     return this.engine?.resolvedBinary ?? this.lastResolved;
   }
 
+  /** Journal length without copying the journal (P-8). The journal
+   *  itself is append-only and uncapped by design (evidence); use
+   *  journalSlice for bounded/incremental reads. */
+  get journalLength(): number { return this.#journal.length; }
+  get taintLength(): number { return this.#taint.length; }
+  /** Frozen copy of journal[from..to] only — O(slice), not O(n). */
+  journalSlice(from = 0, to?: number): readonly JournalEntry[] {
+    return Object.freeze(this.#journal.slice(from, to));
+  }
+  taintSlice(from = 0, to?: number): readonly TaintEntry[] {
+    return Object.freeze(this.#taint.slice(from, to));
+  }
+
   /**
    * Append a journal entry. SDK-internal entries (token-gated) are
    * stamped provenance:'sdk'. Public calls are author-asserted
@@ -4297,6 +4413,9 @@ export class Fork {
     if (taintPhaseSeq !== null) entry.phaseSeq = taintPhaseSeq;
     if (strategyOpt) entry.strategy = strategyOpt;
     this.#taint.push(Object.freeze(entry));
+    if (kind === 'impersonate') {
+      this.#impersonatedKeys.add(`${entryPhase}:${detail}`);
+    }
   }
 
   /**
@@ -4346,11 +4465,8 @@ export class Fork {
           'account address instead.',
       );
     }
-    const already = this.#taint.some(
-      (t) =>
-        t.kind === 'impersonate' &&
-        t.phase === this.#currentPhase &&
-        t.detail === `impersonate ${normalized}`,
+    const already = this.#impersonatedKeys.has(
+      `${this.#currentPhase}:impersonate ${normalized}`,
     );
     if (!already) this.logTaint('impersonate', `impersonate ${normalized}`, { _internal: INTERNAL });
     return new Actor(this, normalized, true);
@@ -5543,8 +5659,12 @@ export class Fork {
     opts?: { strict?: boolean },
   ): Promise<SeedAddressCheck[]> {
     const core = coreOf(clientOfFork(this));
-    const checks: SeedAddressCheck[] = [];
-    for (const raw of seedAddresses) {
+    // Bounded concurrency (P-3): 2 RPCs/address strictly serially
+    // made large seed manifests a boot-time round-trip storm.
+    // Order preserved; per-address failure still captured, not thrown.
+    const checks: SeedAddressCheck[] = new Array(seedAddresses.length);
+    let nextCheck = 0;
+    const checkOne = async (raw: string): Promise<SeedAddressCheck> => {
       const address = normalizeAddress(raw);
       let objects: number | null = null;
       let balances: number | null = null;
@@ -5578,8 +5698,16 @@ export class Fork {
       const empty = error === undefined && (objects ?? 0) === 0 && (balances ?? 0) === 0 &&
         (objects !== null || balances !== null);
       const unverifiable = error !== undefined || (objects === null && balances === null);
-      checks.push({ address, empty, unverifiable, objects, balances, countVerified: false, ...(error ? { error } : {}) });
-    }
+      return { address, empty, unverifiable, objects, balances, countVerified: false, ...(error ? { error } : {}) };
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(8, seedAddresses.length) }, async () => {
+        while (nextCheck < seedAddresses.length) {
+          const i = nextCheck++;
+          checks[i] = await checkOne(seedAddresses[i] as string);
+        }
+      }),
+    );
     this.#seedVerification = checks;
     for (const c of checks) this.#knownSeededAddresses.add(c.address);
     const bad = checks.filter((c) => c.empty || c.unverifiable);
@@ -5885,6 +6013,7 @@ export class Fork {
           dereference: false,
           errorOnExist: true,
           force: false,
+          mode: fsConstants.COPYFILE_FICLONE,
         }),
         600_000,
         () => new ReadTimeoutError('snapshot copy', 600_000),
@@ -6011,6 +6140,7 @@ export class Fork {
           dereference: false,
           errorOnExist: true,
           force: false,
+          mode: fsConstants.COPYFILE_FICLONE,
         }),
         600_000,
         () => new ReadTimeoutError('revert copy', 600_000),
@@ -6076,6 +6206,61 @@ export class Fork {
     this.logTaint('revert', `revert ${id}`, { phase, _internal: INTERNAL });
     this.logJournal('revert', `revert ${id} dataDir=${dataDir}`, undefined, undefined, { phase, _internal: INTERNAL });
     await this.restartEngine();
+  }
+
+  /** Snapshot ids currently retained (oldest first), [] when none.
+   *  Staging dirs are never listed. Owned engine only. */
+  async listSnapshots(): Promise<string[]> {
+    const { snapRoot } = this.snapshotPaths();
+    let entries: string[];
+    try {
+      entries = await readdir(snapRoot);
+    } catch {
+      return [];
+    }
+    const out: { id: string; mtimeMs: number }[] = [];
+    for (const id of entries) {
+      if (id.startsWith('.staging-')) continue;
+      try {
+        const st = await lstat(join(snapRoot, id));
+        if (st.isDirectory() && !st.isSymbolicLink()) out.push({ id, mtimeMs: st.mtimeMs });
+      } catch { /* vanished mid-list */ }
+    }
+    return out.sort((a, b) => a.mtimeMs - b.mtimeMs).map((e) => e.id);
+  }
+
+  /** Delete one retained snapshot. Refuses symlinked/planted entries
+   *  and invalid ids; missing id is an error (never silent). */
+  async deleteSnapshot(id: string): Promise<void> {
+    const { snapRoot } = this.snapshotPaths();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) {
+      throw new Error(`SuiForge: invalid snapshot id ${JSON.stringify(id)}`);
+    }
+    const target = join(snapRoot, id);
+    if (dirname(target) !== snapRoot) {
+      throw new Error(`SuiForge: invalid snapshot id ${JSON.stringify(id)}`);
+    }
+    const st = await lstat(target).catch(() => null);
+    if (!st) throw new Error(`SuiForge: snapshot ${JSON.stringify(id)} not found under ${snapRoot}`);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`SuiForge: refusing to delete snapshot ${JSON.stringify(id)}: ${target} is not a real snapshot directory`);
+    }
+    assertSafeDir(snapRoot);
+    await rm(target, { recursive: true, force: false });
+    this.logJournal('snapshot-delete', `snapshot-delete ${id}`, undefined, undefined, { _internal: INTERNAL });
+  }
+
+  /** Bounded retention: delete all but the newest `keep` snapshots.
+   *  Returns the deleted ids. Default keep=0 deletes all. */
+  async pruneSnapshots(opts?: { keep?: number }): Promise<string[]> {
+    const keep = opts?.keep ?? 0;
+    if (!Number.isSafeInteger(keep) || keep < 0) {
+      throw new Error(`SuiForge: pruneSnapshots keep must be a non-negative integer, got ${JSON.stringify(opts?.keep)}`);
+    }
+    const ids = await this.listSnapshots();
+    const doomed = ids.slice(0, Math.max(0, ids.length - keep));
+    for (const id of doomed) await this.deleteSnapshot(id);
+    return doomed;
   }
 
   /**
@@ -6563,6 +6748,13 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     // Attach cannot change a running fork's seed manifest (seeds are a
     // boot-time property). Silently ignoring requested seeds made
     // reports claim a manifest the fork never had — refuse loudly.
+    if (opts.port !== undefined || opts.stateDir !== undefined) {
+      throw new Error(
+        'SuiForge: port/stateDir cannot be applied when attaching to ' +
+          'a running fork (rpcUrl set) — the running fork already has ' +
+          'both. Omit them to attach, or drop rpcUrl for owned mode.',
+      );
+    }
     const requestedSeeds =
       (opts.seedAddresses?.length ?? 0) +
       (opts.seedObjects?.length ?? 0) +
@@ -6684,11 +6876,25 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     }
   }
 
+  const stateDir =
+    opts.stateDir ??
+    (process.env.SUIFORGE_STATE_DIR?.trim()
+      ? process.env.SUIFORGE_STATE_DIR
+      : undefined);
+  // Parallel lanes by default: an explicit stateDir with no port
+  // (and no $SUIFORGE_PORT) auto-allocates instead of colliding on
+  // 9000. Allocate here so fork.rpcUrl is real before start.
+  const port =
+    opts.port ??
+    (stateDir !== undefined && !process.env.SUIFORGE_PORT?.trim()
+      ? 'auto'
+      : undefined);
   const engine = new Engine({
     network,
     checkpoint: opts.checkpoint,
-    port: opts.port,
-    dataDir: opts.dataDir ?? '.suiforge/data',
+    port: port === 'auto' || port === 0 ? await allocateFreePort() : port,
+    dataDir: opts.dataDir ?? (stateDir ? join(stateDir, 'data') : '.suiforge/data'),
+    stateDir,
     seedAddresses: opts.seedAddresses,
     seedObjects: opts.seedObjects,
     binaryPath: opts.binaryPath,

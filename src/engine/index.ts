@@ -27,6 +27,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  read as readAsync,
   readlinkSync,
   readdirSync,
   realpathSync,
@@ -36,6 +37,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
+import { createServer } from 'node:net';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { killChildEscalating } from '../child-process.js';
@@ -233,8 +235,17 @@ export interface ForkConfig {
    *  rejected in the constructor — see src/network.ts. */
   network?: Network;
   checkpoint?: number;
-  port?: number;
+  /** Loopback port. Default 9000; 0 or 'auto' allocates a free
+   *  loopback port at start() (parallel lanes: no hand-allocation;
+   *  the chosen port is in status.rpcUrl / engine.rpcUrl after
+   *  start). $SUIFORGE_PORT (integer, 0, or 'auto') applies when
+   *  unset. Explicit rpcAddr takes precedence. */
+  port?: number | 'auto';
   dataDir: string;
+  /** State dir (state.json, engine.log, lifecycle lock). Default:
+   *  dirname(dataDir). Set it (or $SUIFORGE_STATE_DIR) to run
+   *  parallel lanes with isolated state; dataDir may live elsewhere. */
+  stateDir?: string;
   seedAddresses?: string[];
   seedObjects?: string[];
   binaryPath?: string;
@@ -397,9 +408,16 @@ function normalizeSha256(value: string): string | null {
 // first file served the second file's hash. ctime cannot be restored
 // with utimes, so a same-size in-place rewrite with a restored mtime
 // still re-hashes on any filesystem with sub-second ctime granularity.
-// The cache is a resolution-time optimisation only: execution never
-// trusts it — execVerifiedBinary/spawnVerifiedBinary re-hash the exact
-// fd they execute, bypassing the cache (Wave 9 TOCTOU).
+// Execution trusts the cache ONLY as an identity claim (0.1.6 P-1):
+// prepareVerifiedExec opens the file, fstats THAT fd, and skips the
+// ~98MB re-hash only when (dev, ino, size, mtimeNs, ctimeNs) exactly
+// match an identity whose bytes were fully hashed and digest-verified
+// earlier in this process. Any swap (new ino), in-place rewrite
+// (ctimeNs/mtimeNs move; ctime cannot be restored with utimes), or
+// resize misses the cache and is fully re-hashed from the executed fd
+// and refused on digest mismatch (Wave 9 TOCTOU preserved). The fd
+// itself is still the exec target on Linux (fd-exec), so a rename
+// over the path after the identity check cannot substitute bytes.
 const hashCache = new Map<string, string>();
 
 interface OpenFileHash {
@@ -461,6 +479,53 @@ export function hashBinaryFile(path: string): string {
   const fd = openSync(path, 'r');
   try {
     return hashOpenFile(fd, path, true).digest;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Async twin of hashBinaryFile: streams the file off the event
+ *  loop's sync path (first-use verification of a ~98MB binary must
+ *  not stall sibling lanes in the same process). Same identity-keyed
+ *  cache, same changed-while-hashing refusal. */
+export async function hashBinaryFileAsync(path: string): Promise<string> {
+  const fd = openSync(path, 'r');
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile()) {
+      throw new Error(`SuiForge: engine binary ${path} is not a regular file`);
+    }
+    const key = `${resolve(path)}|${before.dev}|${before.ino}|${before.size}|${before.mtimeNs}|${before.ctimeNs}`;
+    const cached = hashCache.get(key);
+    if (cached) return cached;
+    const hash = createHash('sha256');
+    let position = 0;
+    const buf = Buffer.alloc(1024 * 1024);
+    for (;;) {
+      const bytesRead = await new Promise<number>((res, rej) => {
+        readAsync(fd, buf, 0, buf.length, position, (err, n) =>
+          err ? rej(err) : res(n),
+        );
+      });
+      if (bytesRead === 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (
+      after.dev !== before.dev || after.ino !== before.ino ||
+      after.size !== before.size || after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs || BigInt(position) !== before.size
+    ) {
+      throw new Error(
+        `SuiForge: engine binary ${path} changed while it was being hashed; ` +
+          'refusing to trust a digest of a moving target',
+      );
+    }
+    const digest = `sha256:${hash.digest('hex')}`;
+    if (hashCache.size > 64) hashCache.clear();
+    hashCache.set(key, digest);
+    return digest;
   } finally {
     closeSync(fd);
   }
@@ -868,7 +933,7 @@ function prepareVerifiedExec(binary: ResolvedBinary): PreparedExec {
     );
   }
   try {
-    const { digest, header } = hashOpenFile(fd, binary.path, false);
+    const { digest, header } = hashOpenFile(fd, binary.path, true);
     const expected = normalizeSha256(binary.sha256);
     if (!expected || digest !== expected) {
       throw new EngineTrustError(
@@ -1051,6 +1116,12 @@ export async function execVerifiedBinary(
   const timeoutMs = assertTimeoutMs(opts.timeoutMs, 'timeoutMs', {
     defaultMs: 60_000,
   });
+  // First-use / changed binary: hash asynchronously so the ~98MB
+  // read does not block the event loop (sibling lanes). The sync
+  // prepare below then hits the identity cache; if the file changed
+  // in between, identity misses and prepare re-hashes + refuses on
+  // mismatch exactly as before.
+  await hashBinaryFileAsync(binary.path).catch(() => undefined);
   const prepared = prepareVerifiedExec(binary);
   const maxBuffer = opts.maxBuffer ?? 16 * 1024 * 1024;
   return new Promise((resolvePromise, reject) => {
@@ -1258,19 +1329,48 @@ interface NormalizedConfig extends ForkConfig {
   startTimeoutMs: number;
 }
 
+/** Allocate a currently-free loopback TCP port (probe-bind-close).
+ *  The engine binds it moments later; the residual race is a lost
+ *  bind surfacing as a start failure, never a silent adopt. */
+export function allocateFreePort(host = '127.0.0.1'): Promise<number> {
+  return new Promise((resolvePromise, reject) => {
+    const srv = createServer();
+    srv.once('error', reject);
+    srv.listen(0, host, () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => (port > 0 ? resolvePromise(port) : reject(new Error('SuiForge: could not allocate a free loopback port'))));
+    });
+  });
+}
+
+function envPort(): number | 'auto' | undefined {
+  const raw = process.env.SUIFORGE_PORT;
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === 'auto' || v === '0') return 'auto';
+  if (!/^\d+$/.test(v)) {
+    throw new Error(`SuiForge: invalid SUIFORGE_PORT ${JSON.stringify(raw)} (expected integer 1-65535, 0, or 'auto')`);
+  }
+  const n = Number(v);
+  if (n < 1 || n > 65535) throw new Error(`SuiForge: invalid SUIFORGE_PORT ${JSON.stringify(raw)} (expected integer 1-65535, 0, or 'auto')`);
+  return n;
+}
+
 function normalizeConfig(cfg: ForkConfig): NormalizedConfig {
   if (!cfg || typeof cfg.dataDir !== 'string' || cfg.dataDir.trim() === '') {
     throw new Error('SuiForge: ForkConfig.dataDir is required');
   }
   let host = '127.0.0.1';
-  let port = cfg.port ?? DEFAULT_PORT;
+  const requestedPort = cfg.port ?? envPort() ?? DEFAULT_PORT;
+  let port = requestedPort === 'auto' ? 0 : requestedPort;
   if (cfg.rpcAddr !== undefined) {
     // Refuse non-loopback binds before anything is spawned.
     ({ host, port } = assertLoopbackRpcAddr(cfg.rpcAddr));
   }
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(
-      `SuiForge: invalid port ${JSON.stringify(cfg.port)} (expected integer 1-65535)`,
+      `SuiForge: invalid port ${JSON.stringify(cfg.port)} (expected integer 1-65535, 0, or 'auto')`,
     );
   }
   if (
@@ -1292,6 +1392,12 @@ function normalizeConfig(cfg: ForkConfig): NormalizedConfig {
     port,
     rpcAddr: host === '::1' ? `[::1]:${port}` : `${host}:${port}`,
     dataDir: resolve(cfg.dataDir),
+    stateDir: resolve(
+      cfg.stateDir ??
+        (process.env.SUIFORGE_STATE_DIR?.trim()
+          ? process.env.SUIFORGE_STATE_DIR
+          : dirname(resolve(cfg.dataDir))),
+    ),
     seedAddresses: validateSeedList(cfg.seedAddresses, 'seed address'),
     seedObjects: validateSeedList(cfg.seedObjects, 'seed object id'),
     startTimeoutMs,
@@ -1625,9 +1731,12 @@ function unlinkLifecycleLockIf(
 
 export class Engine {
   readonly config: ForkConfig;
-  readonly rpcUrl: string;
+  /** Loopback RPC URL. With port 'auto'/0 this is a :0 placeholder
+   *  until start() allocates the real port. */
+  declare readonly rpcUrl: string;
+  private rpcUrlValue: string;
   private readonly cfg: NormalizedConfig;
-  private readonly rpcAddr: string;
+  private rpcAddr: string;
   private readonly stateDir: string;
   private readonly statePath: string;
   private child: ChildProcess | null = null;
@@ -1646,13 +1755,21 @@ export class Engine {
     this.cfg = normalizeConfig(cfg);
     this.config = this.cfg;
     this.rpcAddr = this.cfg.rpcAddr as string;
-    const { host, port } = assertLoopbackRpcAddr(this.rpcAddr);
-    this.rpcUrl =
-      host === '::1' ? `http://[::1]:${port}` : `http://${host}:${port}`;
-    assertLoopbackRpc(this.rpcUrl);
-    // State lives beside the data dir: <dataDir>/../state.json
-    // (conventionally .suiforge/data + .suiforge/state.json).
-    this.stateDir = dirname(this.cfg.dataDir);
+    if (this.cfg.port === 0) {
+      this.rpcUrlValue = 'http://127.0.0.1:0';
+    } else {
+      const { host, port } = assertLoopbackRpcAddr(this.rpcAddr);
+      this.rpcUrlValue =
+        host === '::1' ? `http://[::1]:${port}` : `http://${host}:${port}`;
+      assertLoopbackRpc(this.rpcUrlValue);
+    }
+    Object.defineProperty(this, 'rpcUrl', {
+      enumerable: true,
+      get: () => this.rpcUrlValue,
+    });
+    // State lives in stateDir (default beside the data dir:
+    // <dataDir>/../state.json, conventionally .suiforge/).
+    this.stateDir = this.cfg.stateDir as string;
     this.statePath = join(this.stateDir, 'state.json');
   }
 
@@ -2200,6 +2317,16 @@ export class Engine {
     for (const w of guard.warnings) {
       process.stderr.write(`WARNING: seed guard: ${w}\n`);
     }
+    if (this.cfg.port === 0) {
+      // Auto-port (parallel lanes): allocate once, then this
+      // instance (incl. snapshot restarts via config.port) keeps it.
+      const port = await allocateFreePort();
+      this.cfg.port = port;
+      this.cfg.rpcAddr = `127.0.0.1:${port}`;
+      this.rpcAddr = this.cfg.rpcAddr;
+      this.rpcUrlValue = `http://127.0.0.1:${port}`;
+      assertLoopbackRpc(this.rpcUrlValue);
+    }
     this.assertStatePathSafe();
     // A planted symlink *inside* the dataDir (cloned repo / tarball:
     // e.g. data/seed_manifest.json -> ../../Published.toml) must
@@ -2404,6 +2531,15 @@ export class Engine {
     // through indefinitely.
     ensureSafeDir(this.cfg.dataDir);
     ensureSafeDir(this.stateDir);
+    // engine.log rotation (P-8): appends across every start; cap at
+    // 10MB keeping one generation. Only a real regular file rotates.
+    try {
+      const logPath = join(this.stateDir, 'engine.log');
+      const lst = lstatSync(logPath);
+      if (lst.isFile() && !lst.isSymbolicLink() && lst.size > 10 * 1024 * 1024) {
+        renameSync(logPath, `${logPath}.1`);
+      }
+    } catch { /* no log yet */ }
     const logFd = safeOpenAppendSync(join(this.stateDir, 'engine.log'), {
       anchor: this.stateDir,
     });
@@ -2459,6 +2595,7 @@ export class Engine {
 
     let lastError: Error | null = null;
     let probeAnswered = false;
+    let probeDelayMs = 100;
     try {
     while (Date.now() < deadline) {
       const spawnError = this.childError as Error | null;
@@ -2529,7 +2666,11 @@ export class Engine {
         if (probeAnswered) throw err;
         if (this.childError || this.childExit) continue; // loop head throws precisely
         lastError = err as Error;
-        const wait = Math.min(250, Math.max(0, deadline - Date.now()));
+        // Exponential backoff 100ms -> 2s cap (P-1): a seeded boot
+        // takes ~10s; flat 250ms polling spawned ~40 status CLIs
+        // competing with the seeding engine.
+        const wait = Math.min(probeDelayMs, Math.max(0, deadline - Date.now()));
+        probeDelayMs = Math.min(2_000, probeDelayMs * 2);
         if (wait > 0) await sleep(wait);
       }
     }

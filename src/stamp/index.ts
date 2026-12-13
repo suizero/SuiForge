@@ -752,7 +752,7 @@ const SETUP_YELLOW_KINDS = new Set([
 ]);
 
 /** Housekeeping: never downgrades, and never counts as an exploit step. */
-const NEUTRAL_KINDS = new Set(['snapshot', 'revert']);
+const NEUTRAL_KINDS = new Set(['snapshot', 'revert', 'snapshot-delete']);
 
 /**
  * Every journal kind the stamp recognises (F8 registry): producer
@@ -768,7 +768,7 @@ export const RECOGNISED_JOURNAL_KINDS: readonly string[] = Object.freeze([
   'impersonate', 'deal', 'deal-merge', 'ephemeral', 'signed-ephemeral',
   'warp', 'advance', 'epoch', 'randomness', 'validator-read',
   'denylist-read', 'bridge-read', 'dependency-unknown',
-  'snapshot', 'revert', 'phase', 'create', 'attach', 'close',
+  'snapshot', 'revert', 'snapshot-delete', 'phase', 'create', 'attach', 'close',
   'resolve-objects', 'dynamic-field-closure', 'move-build',
   'signed-actor', 'custom-client', 'raw-client',
   'seed-check', 'unseeded-read', 'dynamic-field-limit', 'tracking-failed',
@@ -1281,7 +1281,7 @@ function computeStampInner(
     provenanceInvalid: boolean;
   }
   const JOURNAL_NEUTRAL_KINDS = new Set([
-    'snapshot', 'revert', 'phase', 'create', 'attach', 'close', 'note',
+    'snapshot', 'revert', 'snapshot-delete', 'phase', 'create', 'attach', 'close', 'note',
     'resolve-objects', 'dynamic-field-closure',
     // Move compilation provenance (git-dependency fetch warning /
     // SUIFORGE_OFFLINE refusal): not an execution and not a cheatcode,

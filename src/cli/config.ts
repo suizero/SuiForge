@@ -17,7 +17,7 @@
  * fork). A `[section]` header is an error: the file is flat by design.
  */
 import { lstatSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { readCappedRegularFileSync } from '../fs/safe-write.js';
 
@@ -387,6 +387,13 @@ export function renderConfig(cfg: SuiForgeConfig): string {
 
 export interface LoadedConfig {
   config: SuiForgeConfig;
+  /** Effective port after --port/$SUIFORGE_PORT/state-dir-auto
+   *  resolution (set by the CLI; defaults to config.port). */
+  port: number | 'auto';
+  /** True when stateDir came from --state-dir/$SUIFORGE_STATE_DIR. */
+  stateDirExplicit: boolean;
+  /** True when suiforge.toml set port explicitly (vs 9000 default). */
+  portExplicit: boolean;
   /** Absolute path of suiforge.toml, or null when defaults are in use. */
   configPath: string | null;
   /** <cwd>/.suiforge */
@@ -397,10 +404,15 @@ export interface LoadedConfig {
 }
 
 /** Load <cwd>/suiforge.toml if present; otherwise defaults (configPath null). */
-export function loadConfig(cwd: string): LoadedConfig {
+export function loadConfig(cwd: string, stateDirOverride?: string): LoadedConfig {
   const configPath = join(cwd, 'suiforge.toml');
-  const stateDir = join(cwd, '.suiforge');
+  const stateDir = stateDirOverride
+    ? resolve(cwd, stateDirOverride)
+    : join(cwd, '.suiforge');
   const base = {
+    port: 9000 as number | 'auto',
+    stateDirExplicit: stateDirOverride !== undefined,
+    portExplicit: false,
     stateDir,
     dataDir: join(stateDir, 'data'),
     runsDir: join(stateDir, 'runs'),
@@ -453,5 +465,9 @@ export function loadConfig(cwd: string): LoadedConfig {
       `suiforge.toml is unreadable (${configPath}): ${(err as Error).message}`,
     );
   }
-  return { config: parseConfig(text), configPath, ...base };
+  const config = parseConfig(text);
+  return {
+    config, configPath, ...base, port: config.port,
+    portExplicit: /^\s*port\s*=/m.test(text),
+  };
 }

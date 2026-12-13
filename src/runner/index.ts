@@ -113,6 +113,11 @@ export interface RunForkTestsOptions {
    * reported not-run because the body may still be mutating state.
    */
   testTimeoutMs?: number;
+  /** Retain per-test isolation snapshots after revert (debugging).
+   *  Default false: each snapshot is deleted after a successful
+   *  revert, so N tests no longer retain N full data-dir copies
+   *  (P-2). A failed revert always retains its snapshot. */
+  keepSnapshots?: boolean;
 }
 
 /** Default per-test timeout: generous for fork PoCs, finite for CI. */
@@ -927,6 +932,33 @@ function gasValueToBigInt(value: unknown): bigint | null {
   return null;
 }
 
+interface LogMark { length: number; last: unknown }
+/** O(1) journal/taint mark (P-8): length + last-entry identity via
+ *  the bounded slice accessors; legacy forks fall back to the array. */
+function logMark(fork: any, kind: 'journal' | 'taint'): LogMark {
+  const len = fork?.[kind + 'Length'];
+  const slice = fork?.[kind + 'Slice'];
+  if (typeof len === 'number' && typeof slice === 'function') {
+    return { length: len, last: len > 0 ? slice.call(fork, len - 1, len)[0] : undefined };
+  }
+  const arr = fork?.[kind];
+  return Array.isArray(arr)
+    ? { length: arr.length, last: arr[arr.length - 1] }
+    : { length: 0, last: undefined };
+}
+function logSlice(fork: any, kind: 'journal' | 'taint', from: number, to?: number): unknown[] {
+  const slice = fork?.[kind + 'Slice'];
+  if (typeof slice === 'function') return slice.call(fork, from, to);
+  const arr = fork?.[kind];
+  return Array.isArray(arr) ? arr.slice(from, to) : [];
+}
+function logIntact(fork: any, kind: 'journal' | 'taint', mark: LogMark): boolean {
+  const now = logMark(fork, kind);
+  if (now.length < mark.length) return false;
+  if (mark.length === 0) return true;
+  return logSlice(fork, kind, mark.length - 1, mark.length)[0] === mark.last;
+}
+
 /**
  * Sum `gasUsed` over journal entries added since `startLength` on the
  * captured journal array. Returns undefined when no entry in the delta
@@ -934,27 +966,18 @@ function gasValueToBigInt(value: unknown): bigint | null {
  */
 function journalGasDelta(
   fork: any,
-  journalRef: unknown,
-  startLength: number,
+  mark: LogMark,
 ): number | bigint | undefined {
-  const journal = fork?.journal;
-  if (!Array.isArray(journal)) return undefined;
-  // fork.journal is a fresh frozen snapshot per read on a real Fork,
-  // so array identity no longer proves "same log, appended to".
-  // Entry identity does: entries are frozen objects shared between
-  // snapshots. Same log iff the baseline's last entry is still at
-  // startLength-1 (or the baseline was empty); a replaced/shrunk
-  // journal falls back to counting the whole current array.
-  const sameLog =
-    journal === journalRef ||
-    (Array.isArray(journalRef) &&
-      journal.length >= startLength &&
-      (startLength === 0 || journal[startLength - 1] === journalRef[startLength - 1]));
-  const delta = sameLog
-    ? journal.slice(Math.min(startLength, journal.length))
-    : journal.slice();
+  if (!Array.isArray(fork?.journal) && typeof fork?.journalSlice !== 'function') return undefined;
+  // Entry identity proves "same log, appended to" (entries are
+  // frozen, shared between snapshots); a replaced/shrunk journal
+  // falls back to counting the whole current journal. Bounded
+  // slice reads only (P-8) — never a whole-journal copy per test.
+  const delta = logIntact(fork, 'journal', mark)
+    ? logSlice(fork, 'journal', mark.length)
+    : logSlice(fork, 'journal', 0);
   let total: bigint | null = null;
-  for (const entry of delta) {
+  for (const entry of delta as any[]) {
     const raw =
       entry?.gasUsed ?? entry?.effects?.gasUsed ?? entry?.result?.effects?.gasUsed;
     const parsed = gasValueToBigInt(raw);
@@ -1064,7 +1087,7 @@ export async function runForkTests(
   // Metrics need instrumentation to measure against; a plain-object fork
   // keeps the exact legacy result shape.
   const instrumented =
-    Array.isArray(fork?.journal) || isolationAvailable ||
+    (typeof fork?.journalLength === 'number' || Array.isArray(fork?.journal)) || isolationAvailable ||
     opts.isolation !== undefined || attached;
   let testOrdinal = 0;
   const nextTestId = () => `test-${++testOrdinal}`;
@@ -1090,10 +1113,8 @@ export async function runForkTests(
           achieved: false,
           reason,
         },
-        journalRef: fork?.journal,
-        journalStart: Array.isArray(fork?.journal) ? fork.journal.length : 0,
-        taintRef: fork?.taint,
-        taintStart: Array.isArray(fork?.taint) ? fork.taint.length : 0,
+        journalMark: logMark(fork, 'journal'),
+        taintMark: logMark(fork, 'taint'),
       });
     } else {
       nextTestId();
@@ -1176,6 +1197,7 @@ export async function runForkTests(
         attached,
         strictIsolation,
         testTimeoutMs,
+        keepSnapshots: opts.keepSnapshots === true,
       });
       results.push(result);
       if (poison !== null) poisonedBy = poison;
@@ -1215,30 +1237,25 @@ function captureProvenance(
     reverted: boolean;
     attached: boolean;
     isolation: TestProvenance['isolation'];
-    journalRef: unknown;
-    journalStart: number;
-    taintRef: unknown;
-    taintStart: number;
+    journalMark: LogMark;
+    taintMark: LogMark;
   },
 ): TestProvenance {
-  const journalNow = fork?.journal;
-  const taintNow = fork?.taint;
-  const journalIntact = Array.isArray(journalNow) && journalNow === args.journalRef;
-  const taintIntact = Array.isArray(taintNow) && taintNow === args.taintRef;
-  const journalEnd = journalIntact ? journalNow.length : args.journalStart;
-  const taintEnd = taintIntact ? taintNow.length : args.taintStart;
-  const complete =
-    journalNow === args.journalRef && taintNow === args.taintRef;
+  const journalIntact = logIntact(fork, 'journal', args.journalMark);
+  const taintIntact = logIntact(fork, 'taint', args.taintMark);
+  const journalEnd = journalIntact ? logMark(fork, 'journal').length : args.journalMark.length;
+  const taintEnd = taintIntact ? logMark(fork, 'taint').length : args.taintMark.length;
+  const complete = journalIntact && taintIntact;
   return {
     testId: args.testId,
     testName: args.testName,
     snapshotId: args.snapshotId,
-    journalIndexRange: [args.journalStart, Math.max(args.journalStart, journalEnd)],
-    taintIndexRange: [args.taintStart, Math.max(args.taintStart, taintEnd)],
+    journalIndexRange: [args.journalMark.length, Math.max(args.journalMark.length, journalEnd)],
+    taintIndexRange: [args.taintMark.length, Math.max(args.taintMark.length, taintEnd)],
     journalSeqRange: journalIntact
-      ? seqRangeOfSlice(journalNow.slice(args.journalStart, journalEnd)) : null,
+      ? seqRangeOfSlice(logSlice(fork, 'journal', args.journalMark.length, journalEnd)) : null,
     taintSeqRange: taintIntact
-      ? seqRangeOfSlice(taintNow.slice(args.taintStart, taintEnd)) : null,
+      ? seqRangeOfSlice(logSlice(fork, 'taint', args.taintMark.length, taintEnd)) : null,
     reverted: args.reverted,
     attached: args.attached,
     isolation: args.isolation,
@@ -1259,6 +1276,7 @@ async function runOne(
     attached: boolean;
     strictIsolation: boolean;
     testTimeoutMs: number;
+    keepSnapshots?: boolean;
   },
 ): Promise<{ result: ForkTestResult; poison: string | null }> {
   let warning: string | undefined;
@@ -1274,10 +1292,8 @@ async function runOne(
 
   // Provenance slice starts BEFORE the snapshot attempt so the
   // harness snapshot/revert entries belong to this test's slice.
-  const provJournalRef = fork?.journal;
-  const provJournalStart = Array.isArray(provJournalRef) ? provJournalRef.length : 0;
-  const provTaintRef = fork?.taint;
-  const provTaintStart = Array.isArray(provTaintRef) ? provTaintRef.length : 0;
+  const provJournalMark = logMark(fork, 'journal');
+  const provTaintMark = logMark(fork, 'taint');
 
   let isolationFailure: string | undefined;
   if (opts.isolationWanted && !opts.isolationAvailable) {
@@ -1326,8 +1342,7 @@ async function runOne(
 
   // Journal baseline AFTER snapshot: snapshot/revert journal entries are
   // harness steps, not the test's gas.
-  const journalRef = fork?.journal;
-  const journalStart = Array.isArray(journalRef) ? journalRef.length : 0;
+  const journalMark = logMark(fork, 'journal');
 
   let failure: string | undefined = isolationFailure;
   const started = performance.now();
@@ -1375,12 +1390,19 @@ async function runOne(
     }
   }
   const durationMs = Math.max(0, Math.round(performance.now() - started));
-  const gasUsed = journalGasDelta(fork, journalRef, journalStart);
+  const gasUsed = journalGasDelta(fork, journalMark);
 
   if (haveSnapshot) {
     try {
       await fork.revert(snapshotId);
       reverted = true;
+      // P-2 bounded retention: the isolation snapshot has served its
+      // purpose; delete it instead of retaining one full data-dir
+      // copy per test forever. Best-effort (a delete failure is
+      // clutter, not a test failure; `suiforge clean` prunes).
+      if (!opts.keepSnapshots && typeof fork.deleteSnapshot === 'function') {
+        await fork.deleteSnapshot(snapshotId).catch(() => undefined);
+      }
     } catch (err) {
       isolationReason = `isolation revert failed (${errorText(err)})`;
       const revertFailure =
@@ -1419,10 +1441,8 @@ async function runOne(
         achieved: haveSnapshot && reverted,
         ...(haveSnapshot && reverted ? {} : { reason: isolationReason }),
       },
-      journalRef: provJournalRef,
-      journalStart: provJournalStart,
-      taintRef: provTaintRef,
-      taintStart: provTaintStart,
+      journalMark: provJournalMark,
+      taintMark: provTaintMark,
     });
   }
   return { result, poison };

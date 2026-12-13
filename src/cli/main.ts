@@ -99,6 +99,8 @@ export interface MainOptions {
 interface Ctx {
   cwd: string;
   json: boolean;
+  stateDirOverride?: string;
+  portOverride?: number | 'auto';
   out: (s: string) => void;
   err: (s: string) => void;
   env: NodeJS.ProcessEnv;
@@ -130,6 +132,13 @@ Commands:
   report [--out <file>] regenerate Markdown report from latest run
                         (--out - prints to stdout)
   doctor                check node, engine binary, config, port
+  reset [--delete]      archive data+snapshots aside (or delete with
+                        --delete) so the next start re-forks fresh
+  clean [--keep-runs N] prune snapshots, old runs (default keep 20),
+                        engine.log rotation; fork must be stopped
+  Parallel lanes: --state-dir <dir> (or SUIFORGE_STATE_DIR) isolates
+  state; with no explicit port it auto-allocates a free port.
+  --port <n|auto> / SUIFORGE_PORT overrides the config port.
   engine pull           download the pinned sui-fork engine
   engine status         engine binary + pin status
   verify <bundle.json> [--allow-unsigned]
@@ -286,8 +295,9 @@ function engineConfig(
   return {
     network: c.network,
     checkpoint: c.checkpoint,
-    port: c.port,
+    port: loaded.port,
     dataDir: loaded.dataDir,
+    stateDir: loaded.stateDir,
     seedAddresses: c.seedAddresses,
     seedObjects: c.seedObjects,
     ...(c.startTimeoutMs !== undefined ? { startTimeoutMs: c.startTimeoutMs } : {}),
@@ -297,6 +307,61 @@ function engineConfig(
     binaryPath: binary?.path,
     binarySource: binary?.source,
   };
+}
+
+function parsePortValue(raw: string, label: string): number | 'auto' {
+  const v = raw.trim().toLowerCase();
+  if (v === 'auto' || v === '0') return 'auto';
+  if (!/^\d+$/.test(v)) throw usage(`${label} must be an integer 1-65535 or 'auto', got ${raw}`);
+  const n = Number(v);
+  if (n < 1 || n > 65535) throw usage(`${label} must be 1-65535 or 'auto', got ${raw}`);
+  return n;
+}
+
+function applyLaneFlags(ctx: Ctx, flags: Record<string, string | boolean>): void {
+  if (typeof flags['state-dir'] === 'string') ctx.stateDirOverride = flags['state-dir'];
+  if (typeof flags.port === 'string') ctx.portOverride = parsePortValue(flags.port, '--port');
+}
+
+/**
+ * Load config honouring --state-dir/$SUIFORGE_STATE_DIR and
+ * --port/$SUIFORGE_PORT. Parallel lanes: an explicit state dir with
+ * no explicit port auto-allocates (never collides on 9000); a
+ * recorded state.json rpcUrl port is reused so stop/status/test
+ * find the lane's running fork (freshAuto forces re-allocation).
+ */
+function loadCtx(ctx: Ctx, opts: { freshAuto?: boolean } = {}): LoadedConfig {
+  const stateDirOverride =
+    ctx.stateDirOverride ??
+    (ctx.env.SUIFORGE_STATE_DIR?.trim() ? ctx.env.SUIFORGE_STATE_DIR : undefined);
+  const loaded = loadConfig(ctx.cwd, stateDirOverride);
+  let port: number | 'auto' =
+    ctx.portOverride ??
+    (ctx.env.SUIFORGE_PORT?.trim()
+      ? parsePortValue(ctx.env.SUIFORGE_PORT, 'SUIFORGE_PORT')
+      : loaded.stateDirExplicit && !loaded.portExplicit
+        ? 'auto'
+        : loaded.config.port);
+  if (port === 'auto' && !opts.freshAuto) {
+    try {
+      const st = lstatSync(join(loaded.stateDir, 'state.json'));
+      if (st.isFile() && !st.isSymbolicLink() && st.size <= 1024 * 1024) {
+        // Capped, symlink-refusing read (lane B rail), not raw fs.
+        const state = JSON.parse(
+          readCappedRegularFileSync(join(loaded.stateDir, 'state.json'), 1024 * 1024, {
+            label: 'state.json',
+            refuseSymlink: true,
+          }),
+        );
+        const m = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):(\d{1,5})$/.exec(
+          typeof state?.rpcUrl === 'string' ? state.rpcUrl : '',
+        );
+        if (m && Number(m[1]) >= 1 && Number(m[1]) <= 65535) port = Number(m[1]);
+      }
+    } catch { /* no recorded fork: stay auto */ }
+  }
+  loaded.port = port;
+  return loaded;
 }
 
 async function makeEngine(
@@ -552,6 +617,9 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
   ensureLayout({
     config: cfg,
     configPath: null,
+    port: cfg.port,
+    stateDirExplicit: false,
+    portExplicit: true,
     stateDir,
     dataDir: join(stateDir, 'data'),
     runsDir: join(stateDir, 'runs'),
@@ -569,7 +637,7 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
     });
   }
 
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
 
   // A runnable smoke test, only when the project has no tests/ yet.
   let example: string | null = null;
@@ -605,9 +673,10 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'start');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'start');
   if (positionals.length) throw usage(`suiforge start: unexpected argument ${positionals[0]}`);
-  const loaded = loadConfig(ctx.cwd);
+  applyLaneFlags(ctx, flags);
+  const loaded = loadCtx(ctx, { freshAuto: ctx.portOverride === 'auto' });
   assertValidConfig(loaded.config, loaded.configPath, ctx);
   ensureLayout(loaded);
   const { engine, binary, readState } = await makeEngine(ctx, loaded, { requireBinary: true });
@@ -842,7 +911,8 @@ async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdStop(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'stop');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'stop');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge stop: unexpected argument ${positionals[0]}`);
   // Stop must never be trapped (GAP 8): even a config edited into an
   // unparseable state after start (e.g. checkpoint = 0, now a parse
@@ -851,17 +921,22 @@ async function cmdStop(ctx: Ctx, args: string[]): Promise<number> {
   // dataDir check does not need the config's port/checkpoint.
   let loaded: LoadedConfig;
   try {
-    loaded = loadConfig(ctx.cwd);
+    loaded = loadCtx(ctx);
   } catch (err) {
     if (!(err instanceof ConfigError)) throw err;
     ctx.err(
       `suiforge: warning: suiforge.toml is invalid (${err.message}); ` +
         'stopping via recorded state anyway',
     );
-    const stateDir = join(ctx.cwd, '.suiforge');
+    const stateDir = ctx.stateDirOverride
+      ? resolve(ctx.cwd, ctx.stateDirOverride)
+      : join(ctx.cwd, '.suiforge');
     loaded = {
       config: { ...DEFAULT_CONFIG, seedAddresses: [], seedObjects: [] },
       configPath: join(ctx.cwd, 'suiforge.toml'),
+      port: ctx.portOverride ?? DEFAULT_CONFIG.port,
+      stateDirExplicit: ctx.stateDirOverride !== undefined,
+      portExplicit: false,
       stateDir,
       dataDir: join(stateDir, 'data'),
       runsDir: join(stateDir, 'runs'),
@@ -947,9 +1022,10 @@ async function cmdStop(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'status');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'status');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge status: unexpected argument ${positionals[0]}`);
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
   const { engine, readState } = await makeEngine(ctx, loaded);
   if (!(await isRunning(engine))) {
     if (ctx.json) ctx.out(JSON.stringify({ ok: false, running: false }, null, 2));
@@ -987,7 +1063,7 @@ async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function runningEngine(ctx: Ctx, cmd: string) {
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
   const made = await makeEngine(ctx, loaded, { requireBinary: true });
   let status;
   try {
@@ -1008,7 +1084,8 @@ async function runningEngine(ctx: Ctx, cmd: string) {
 }
 
 async function cmdWarp(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'warp');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'warp');
+  applyLaneFlags(ctx, flags);
   if (positionals.length !== 1) throw usage('usage: suiforge warp <seconds>');
   // Strict decimal (Number() accepts 0x10 / Infinity spellings), and
   // the millisecond duration handed to the engine must stay a safe
@@ -1038,7 +1115,8 @@ async function cmdWarp(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdAdvance(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'advance');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'advance');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge advance: unexpected argument ${positionals[0]}`);
   const { engine } = await runningEngine(ctx, 'advance');
   const s = await engine.advanceCheckpoint();
@@ -1140,7 +1218,7 @@ async function capturePin(
 }
 
 async function acquireFork(ctx: Ctx): Promise<Acquired> {
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
   assertValidConfig(loaded.config, loaded.configPath, ctx);
   ensureLayout(loaded);
   const { engine, binary, binaryPath, pinTag, readState } =
@@ -1251,8 +1329,9 @@ async function acquireFork(ctx: Ctx): Promise<Acquired> {
   const fork = await sdk.createFork({
     network: c.network,
     checkpoint: c.checkpoint,
-    port: c.port,
+    port: loaded.port,
     dataDir: loaded.dataDir,
+    stateDir: loaded.stateDir,
     seedAddresses: c.seedAddresses,
     seedObjects: c.seedObjects,
     binaryPath: binaryPath ?? undefined,
@@ -1547,9 +1626,15 @@ async function releaseFork(acq: Acquired): Promise<string | null> {
 async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
   const { flags, positionals } = parseArgs(
     args,
-    { 'no-isolation': 'bool', 'test-timeout-ms': 'value' },
+    {
+      'no-isolation': 'bool',
+      'test-timeout-ms': 'value',
+      'state-dir': 'value',
+      port: 'value',
+    },
     'test',
   );
+  applyLaneFlags(ctx, flags);
   if (positionals.length > 1) throw usage('usage: suiforge test [dir]');
   let testTimeoutMs: number | undefined;
   if (flags['test-timeout-ms'] !== undefined) {
@@ -1646,7 +1731,8 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'run');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'run');
+  applyLaneFlags(ctx, flags);
   if (positionals.length !== 1) throw usage('usage: suiforge run <file>');
   const fileArg = positionals[0];
   const file = isAbsolute(fileArg) ? fileArg : join(ctx.cwd, fileArg);
@@ -1660,7 +1746,7 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
   // Validate config BEFORE importing the module: top-level code in the
   // script must not execute for a run that config validation refuses.
   // (acquireFork re-loads/re-validates; this is the pre-import gate.)
-  const preLoaded = loadConfig(ctx.cwd);
+  const preLoaded = loadCtx(ctx);
   assertValidConfig(preLoaded.config, preLoaded.configPath); // warnings: acquireFork prints them
   await signingOptions(ctx); // fail on broken signing config pre-run
 
@@ -1760,9 +1846,10 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdReport(ctx: Ctx, args: string[]): Promise<number> {
-  const { flags, positionals } = parseArgs(args, { out: 'value' }, 'report');
+  const { flags, positionals } = parseArgs(args, { out: 'value', 'state-dir': 'value' }, 'report');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge report: unexpected argument ${positionals[0]}`);
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
 
   let records: string[] = [];
   if (existsSync(loaded.runsDir)) {
@@ -1880,7 +1967,8 @@ function portFree(port: number): Promise<boolean> {
 }
 
 async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'doctor');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'doctor');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge doctor: unexpected argument ${positionals[0]}`);
   const checks: Check[] = [];
 
@@ -1900,7 +1988,7 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
 
   let loaded: LoadedConfig | null = null;
   try {
-    loaded = loadConfig(ctx.cwd);
+    loaded = loadCtx(ctx);
     checks.push(
       loaded.configPath
         ? {
@@ -2329,7 +2417,7 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
   if (sub === 'pull') {
     const { positionals } = parseArgs(rest, {}, 'engine pull');
     if (positionals.length) throw usage('usage: suiforge engine pull');
-    const loaded = loadConfig(ctx.cwd);
+    const loaded = loadCtx(ctx);
     ensureLayout(loaded);
     const mod = await loadEngine();
     if (!ctx.json) ctx.err(`Pulling pinned engine ${(mod.enginePinFor() ?? mod.ENGINE_PIN).tag} …`);
@@ -2364,7 +2452,7 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
   if (sub === 'status') {
     const { positionals } = parseArgs(rest, {}, 'engine status');
     if (positionals.length) throw usage('usage: suiforge engine status');
-    const loaded = loadConfig(ctx.cwd);
+    const loaded = loadCtx(ctx);
     const mod = await loadEngine();
     const hostPin = mod.enginePinFor() ?? mod.ENGINE_PIN;
     // Trust gate before the --version probe (GAP 5).
@@ -2445,6 +2533,90 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
 
 // ---------------------------------------------------------------- main
 
+async function assertForkStopped(ctx: Ctx, loaded: LoadedConfig, cmd: string): Promise<void> {
+  const { engine } = await makeEngine(ctx, loaded);
+  if (await isRunning(engine)) {
+    throw infra(`suiforge ${cmd}: fork is running at ${engine.rpcUrl}; stop it first (\`suiforge stop${loaded.stateDirExplicit ? ' --state-dir ' + loaded.stateDir : ''}\`)`);
+  }
+}
+
+async function cmdReset(ctx: Ctx, args: string[]): Promise<number> {
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value', delete: 'bool' }, 'reset');
+  if (positionals.length) throw usage(`suiforge reset: unexpected argument ${positionals[0]}`);
+  applyLaneFlags(ctx, flags);
+  const loaded = loadCtx(ctx);
+  await assertForkStopped(ctx, loaded, 'reset');
+  const { renameSync, rmSync } = await import('node:fs');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const moved: string[] = [];
+  for (const target of [loaded.dataDir, `${loaded.dataDir}.snapshots`]) {
+    let exists = true;
+    try { lstatSync(target); } catch { exists = false; }
+    if (!exists) continue;
+    if (lstatSync(target).isSymbolicLink()) {
+      throw infra(`suiforge reset: refusing to touch symlinked ${target}; remove the link manually`);
+    }
+    if (flags.delete) {
+      rmSync(target, { recursive: true, force: true });
+      moved.push(`deleted ${target}`);
+    } else {
+      const dest = `${target}.archived-${stamp}`;
+      renameSync(target, dest);
+      moved.push(`archived ${target} -> ${dest}`);
+    }
+  }
+  for (const f of ['state.json']) {
+    try { rmSync(join(loaded.stateDir, f), { force: true }); } catch { /* absent */ }
+  }
+  emit(ctx,
+    moved.length ? ['Fork state reset:', ...moved.map((m) => `  ${m}`), 'Next `suiforge start` re-forks fresh.']
+      : ['Nothing to reset (no data dir).'],
+    { reset: true, actions: moved, stateDir: loaded.stateDir });
+  return EXIT.OK;
+}
+
+async function cmdClean(ctx: Ctx, args: string[]): Promise<number> {
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value', 'keep-runs': 'value', 'keep-snapshots': 'value' }, 'clean');
+  if (positionals.length) throw usage(`suiforge clean: unexpected argument ${positionals[0]}`);
+  applyLaneFlags(ctx, flags);
+  const keepRuns = intFlag(flags['keep-runs'], 'keep-runs') ?? 20;
+  const keepSnapshots = intFlag(flags['keep-snapshots'], 'keep-snapshots') ?? 0;
+  if (keepRuns < 0 || keepSnapshots < 0) throw usage('--keep-runs/--keep-snapshots must be >= 0');
+  const loaded = loadCtx(ctx);
+  await assertForkStopped(ctx, loaded, 'clean');
+  const { rmSync } = await import('node:fs');
+  const removed: string[] = [];
+  const pruneDir = (dir: string, keep: number, label: string) => {
+    let entries: string[] = [];
+    try { entries = readdirSync(dir); } catch { return; }
+    const real = entries.filter((e) => {
+      try { return !lstatSync(join(dir, e)).isSymbolicLink(); } catch { return false; }
+    }).sort((a, b) => {
+      try { return lstatSync(join(dir, b)).mtimeMs - lstatSync(join(dir, a)).mtimeMs; } catch { return 0; }
+    });
+    for (const e of real.slice(keep)) {
+      rmSync(join(dir, e), { recursive: true, force: true });
+      removed.push(`${label}/${e}`);
+    }
+  };
+  pruneDir(`${loaded.dataDir}.snapshots`, keepSnapshots, 'snapshots');
+  pruneDir(loaded.runsDir, keepRuns, 'runs');
+  // engine.log rotation: keep one generation, cap at 10MB.
+  try {
+    const log = join(loaded.stateDir, 'engine.log');
+    const st = lstatSync(log);
+    if (st.isFile() && !st.isSymbolicLink() && st.size > 10 * 1024 * 1024) {
+      const { renameSync } = await import('node:fs');
+      renameSync(log, `${log}.1`);
+      removed.push('engine.log (rotated to engine.log.1)');
+    }
+  } catch { /* no log */ }
+  emit(ctx,
+    removed.length ? [`Cleaned ${removed.length} item(s):`, ...removed.map((r) => `  ${r}`)] : ['Nothing to clean.'],
+    { cleaned: removed, stateDir: loaded.stateDir });
+  return EXIT.OK;
+}
+
 async function cmdVerify(ctx: Ctx, args: string[]): Promise<number> {
   const { positionals, flags } = parseArgs(args, {
     'allow-unsigned': 'bool',
@@ -2494,9 +2666,20 @@ async function cmdVerify(ctx: Ctx, args: string[]): Promise<number> {
   return result.ok ? EXIT.OK : EXIT.TEST_FAIL;
 }
 
+const LANE_VALUE_FLAGS = ['state-dir', 'port'];
 const VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
   init: new Set(['checkpoint', 'port', 'network', 'start-timeout-ms', 'execute-timeout-ms']),
-  report: new Set(['out']),
+  start: new Set(LANE_VALUE_FLAGS),
+  stop: new Set(LANE_VALUE_FLAGS),
+  status: new Set(LANE_VALUE_FLAGS),
+  warp: new Set(LANE_VALUE_FLAGS),
+  advance: new Set(LANE_VALUE_FLAGS),
+  test: new Set(['test-timeout-ms', ...LANE_VALUE_FLAGS]),
+  run: new Set(LANE_VALUE_FLAGS),
+  report: new Set(['out', 'state-dir']),
+  doctor: new Set(LANE_VALUE_FLAGS),
+  reset: new Set(LANE_VALUE_FLAGS),
+  clean: new Set([...LANE_VALUE_FLAGS, 'keep-runs', 'keep-snapshots']),
   verify: new Set(['expected-fingerprint', 'expected-bundle-id']),
   publish: new Set(['as']),
 };
@@ -2541,7 +2724,11 @@ function scanGlobals(argv: string[]): {
       help = true;
       continue;
     }
-    if (cmd === null && !tok.startsWith('-')) cmd = tok;
+    if (cmd === null && (tok === '--state-dir' || tok === '--port')) {
+      // Pre-command lane flag: its value is a value even when it
+      // reads --json/--help (stripped as a lane override in main()).
+      pendingValue = true;
+    } else if (cmd === null && !tok.startsWith('-')) cmd = tok;
     else if (cmd !== null && tok.startsWith('--') && !tok.includes('=')) {
       if (VALUE_FLAGS[cmd]?.has(tok.slice(2))) pendingValue = true;
     }
@@ -2559,7 +2746,23 @@ export async function main(argv: string[], opts: MainOptions = {}): Promise<numb
     err: opts.stderr ?? ((s) => process.stderr.write(s + '\n')),
     env: opts.env ?? process.env,
   };
-  const args = scanned.args;
+  // Global lane flags before the command: suiforge --state-dir lane1 start
+  // (both `--flag value` and `--flag=value`, any order/repeat; only
+  // leading tokens, so a `--` separator or the command stops this).
+  const args = [...scanned.args];
+  for (;;) {
+    const first = args[0];
+    const eq = first === undefined ? null : /^--(state-dir|port)=(.+)$/.exec(first);
+    if (eq) {
+      args.shift();
+      if (eq[1] === 'state-dir') ctx.stateDirOverride = eq[2];
+      else ctx.portOverride = parsePortValue(eq[2] as string, '--port');
+    } else if ((first === '--state-dir' || first === '--port') && args.length >= 2) {
+      const [, value] = args.splice(0, 2);
+      if (first === '--state-dir') ctx.stateDirOverride = value;
+      else ctx.portOverride = parsePortValue(value as string, '--port');
+    } else break;
+  }
   const [cmd, ...rest] = args;
 
   try {
@@ -2611,6 +2814,10 @@ export async function main(argv: string[], opts: MainOptions = {}): Promise<numb
         return await cmdReport(ctx, rest);
       case 'doctor':
         return await cmdDoctor(ctx, rest);
+      case 'reset':
+        return await cmdReset(ctx, rest);
+      case 'clean':
+        return await cmdClean(ctx, rest);
       case 'engine':
         return await cmdEngine(ctx, rest);
       case 'verify':

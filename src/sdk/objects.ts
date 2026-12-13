@@ -280,10 +280,21 @@ export async function fetchObjects(
     const missing: { objectId: string; error?: string }[] = [];
     const res: any = typeof core.getObjects === 'function'
       ? await core.getObjects({ objectIds: chunk, include: { content: true } })
-      : { objects: await Promise.all(chunk.map(async (objectId) => {
-          try { const r = await core.getObject({ objectId, include: { content: true } }); return r?.object ?? r; }
-          catch (e) { return e instanceof Error ? e : new Error(String(e)); }
-        })) };
+      : { objects: await (async () => {
+          // Fallback semaphore (P-9): 8 chunk workers x 50 unbounded
+          // getObject was up to 400 in flight against a loopback
+          // engine. Bound inner concurrency to 8 (<=64 total).
+          const out: any[] = new Array(chunk.length);
+          let nextId = 0;
+          await Promise.all(Array.from({ length: Math.min(8, chunk.length) }, async () => {
+            while (nextId < chunk.length) {
+              const i = nextId++;
+              try { const r = await core.getObject({ objectId: chunk[i], include: { content: true } }); out[i] = r?.object ?? r; }
+              catch (e) { out[i] = e instanceof Error ? e : new Error(String(e)); }
+            }
+          }));
+          return out;
+        })() };
     // Wave 8 Track 6: a malformed/over-long page is not a partial
     // result to paper over — positional mapping would silently shift
     // objects onto the wrong ids.

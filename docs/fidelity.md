@@ -54,9 +54,16 @@ The lie SuiForge never tells:
   metered by the real VM; the Clock object (`0x6`) timestamp can be
   warped forward. SUI-denominated cost is a different matter (N5), and
   warp does not advance the epoch (N3).
-- **G7 — Deterministic replay** given the same pinned checkpoint, the
-  same seed manifest, and the same engine digest. All three are recorded
-  in the run record; a rerun command is exact only together with them.
+- **G7 — Deterministic replay, scoped**: given the same pinned
+  checkpoint, the same seed manifest, the same engine digest, **and
+  the same test code — including any generated addresses/keys it
+  uses** — a rerun replays the same state transitions and balances.
+  Fork-local digests, validator keys, local checkpoint artifacts,
+  journal timestamps, and identities generated fresh per run
+  (`ephemeral()`/`signedEphemeral()` random addresses/keypairs) are
+  NOT reproduced and differ between runs. Pin, manifest, and engine
+  digest are recorded in the run record; a rerun command is exact
+  only together with them and the test code.
 - **G8 — Package publish/upgrade with real compatibility checks and
   linkage.** Publishing onto the fork runs the real publish path against
   mainnet framework linkage (`0x1`/`0x2` and your mainnet dependencies).

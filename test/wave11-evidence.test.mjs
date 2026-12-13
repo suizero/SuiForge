@@ -265,7 +265,7 @@ const tamperCases = [
   ['merkle root', (b) => { b.integrity.journalMerkleRoot = 'd'.repeat(64); }],
   ['journal count', (b) => { b.integrity.journalCount = 99; }],
   ['format string', (b) => { b.format = 'suiforge-evidence-bundle-v2'; }],
-  ['bundle version', (b) => { b.version = 2; }],
+  ['bundle version', (b) => { b.version = 3; }],
   ['strip signature', (b) => { delete b.signature; }],
   ['strip integrity', (b) => { delete b.integrity; }],
 ];

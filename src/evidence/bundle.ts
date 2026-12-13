@@ -47,9 +47,13 @@ export { assertStrictJsonText };
 import {
   resolveRecordSigningKey,
   signerFingerprint,
+  verifyRecordIntegrity,
+  verifyRecordSignature,
+  type BalanceChange,
   type RecordSignature,
   type RecordSigningOptions,
   type RunRecord,
+  type StateCompleteness,
 } from '../report/index.js';
 import {
   computeStamp,
@@ -66,7 +70,15 @@ export type EvidenceSigningOptions = RecordSigningOptions;
 export type EvidenceSignature = RecordSignature;
 
 export const EVIDENCE_BUNDLE_FORMAT = 'suiforge-evidence-bundle';
-export const EVIDENCE_BUNDLE_VERSION = 1;
+/**
+ * Bundle format version. v2 (0.1.6, audit lane 04 M5) adds the
+ * substantiating manifest fields v1 omitted: balances,
+ * stateCompleteness, seedVerification, requested seeds, title,
+ * summary, engine binary path, and the source record's
+ * integrity/signature status. The verifier still accepts v1
+ * bundles (exact v1 shape); new bundles are always v2.
+ */
+export const EVIDENCE_BUNDLE_VERSION = 2;
 
 const INTEGRITY_DOMAIN = 'suiforge:evidence-bundle-integrity:v1';
 export const EVIDENCE_SIGNATURE_DOMAIN =
@@ -280,6 +292,8 @@ export interface EvidenceEngineIdentity {
   pinTrust: EngineBinaryTrust;
   /** Binary provenance label (explicit/env/project/home/path), if known. */
   binarySource: string | null;
+  /** Binary path as recorded by the run (v2), or null when unknown. */
+  binaryPath: string | null;
 }
 
 export interface EvidencePin {
@@ -315,6 +329,31 @@ export interface EvidenceProvenance {
   testProvenance: TestProvenance[] | null;
 }
 
+export interface EvidenceSeedVerificationEntry {
+  address: string;
+  empty: boolean;
+  unverifiable: boolean;
+}
+
+/**
+ * The source run record's own integrity/signature status at bundle
+ * time (v2, 04 M5): carried so a bundle reviewer can see whether
+ * the record it came from was chain-verified / signed, instead of
+ * the bundle silently dropping that provenance. Null when the
+ * bundle was not built from a run record.
+ */
+export interface EvidenceSourceRecord {
+  // 'absent' = the source record carried no integrity block at all
+  // (e.g. an in-memory record never written); disclosed, not hidden.
+  integrityStatus: 'verified' | 'legacy' | 'failed' | 'absent';
+  recordDigest: string | null;
+  journalHead: string | null;
+  taintHead: string | null;
+  signatureStatus: 'signed-verified' | 'unsigned' | 'failed';
+  signerFingerprint: string | null;
+  signedAt: string | null;
+}
+
 /** Everything the bundle claims. Covered in full by digest+signature. */
 export interface EvidenceManifest {
   runId: string;
@@ -339,6 +378,19 @@ export interface EvidenceManifest {
   tests: unknown[];
   /** Exact rerun command, or null. */
   command: string | null;
+  /** Tracked before/after balances (v2); null = not recorded. */
+  balances: BalanceChange[] | null;
+  /** STATE_COMPLETENESS snapshot (v2); null = not recorded. */
+  stateCompleteness: StateCompleteness | null;
+  /** Seeded-address enumeration outcome (v2); null = not recorded. */
+  seedVerification: EvidenceSeedVerificationEntry[] | null;
+  /** Requested (config) seed manifest (v2), distinct from actual. */
+  requestedSeeds: EvidenceSeeds;
+  /** Author title/summary as recorded (v2); null = absent. */
+  title: string | null;
+  summary: string | null;
+  /** Source run-record integrity/signature status (v2). */
+  sourceRecord: EvidenceSourceRecord | null;
 }
 
 export interface EvidenceIntegrity {
@@ -360,7 +412,7 @@ export interface EvidenceIntegrity {
 
 export interface EvidenceBundle {
   format: typeof EVIDENCE_BUNDLE_FORMAT;
-  version: typeof EVIDENCE_BUNDLE_VERSION;
+  version: 1 | typeof EVIDENCE_BUNDLE_VERSION;
   /** Content address: `sha256:<manifestDigest>`. Pin this out-of-band. */
   bundleId: string;
   manifest: EvidenceManifest;
@@ -562,6 +614,7 @@ export interface CreateEvidenceBundleInput {
     /** Derived from the pin table when omitted. */
     pinTrust?: EngineBinaryTrust;
     binarySource?: string | null;
+    binaryPath?: string | null;
   };
   journal: unknown[];
   taint?: unknown[];
@@ -592,6 +645,18 @@ export interface CreateEvidenceBundleInput {
   }[];
   tests?: unknown[];
   command?: string | null;
+  /** Tracked before/after balances; omit/null = not recorded. */
+  balances?: BalanceChange[] | null;
+  stateCompleteness?: StateCompleteness | null;
+  seedVerification?: EvidenceSeedVerificationEntry[] | null;
+  requestedSeeds?: {
+    addresses?: string[] | null;
+    objects?: string[] | null;
+    manifestVerified?: boolean | null;
+  };
+  title?: string | null;
+  summary?: string | null;
+  sourceRecord?: EvidenceSourceRecord | null;
 }
 
 function isoOrThrow(value: string | Date, what: string): string {
@@ -671,6 +736,12 @@ function deriveTransactions(
     if (entry === null || typeof entry !== 'object') return;
     const e = entry as Record<string, unknown>;
     if (typeof e.digest !== 'string' || e.digest === '') return;
+    // A digest on a non-execute journal entry is not a transaction
+    // (04 L6): only execute/publish/upgrade entries derive txs.
+    const kind = typeof e.kind === 'string'
+      ? e.kind.trim().toLowerCase().replace(/_/g, '-')
+      : '';
+    if (kind !== 'execute' && kind !== 'move-publish' && kind !== 'move-upgrade') return;
     fromJournal.push({
       digest: e.digest,
       journalIndex: i,
@@ -816,6 +887,55 @@ export function createEvidenceBundle(
   if (input.command !== undefined && input.command !== null && typeof input.command !== 'string') {
     throw new TypeError('createEvidenceBundle: command must be a string or null');
   }
+  for (const field of ['title', 'summary'] as const) {
+    const v = input[field];
+    if (v !== undefined && v !== null && typeof v !== 'string') {
+      throw new TypeError(`createEvidenceBundle: ${field} must be a string or null`);
+    }
+  }
+  if (input.engine?.binaryPath !== undefined && input.engine.binaryPath !== null
+    && typeof input.engine.binaryPath !== 'string') {
+    throw new TypeError('createEvidenceBundle: engine.binaryPath must be a string or null');
+  }
+  if (input.balances !== undefined && input.balances !== null) {
+    if (!Array.isArray(input.balances) || input.balances.some((b) =>
+      b === null || typeof b !== 'object' ||
+      typeof b.address !== 'string' || b.address === '' ||
+      typeof b.coinType !== 'string' || b.coinType === '' ||
+      typeof b.before !== 'string' || !/^-?\d+$/.test(b.before) ||
+      typeof b.after !== 'string' || !/^-?\d+$/.test(b.after))) {
+      throw new TypeError(
+        'createEvidenceBundle: balances must be null or rows of ' +
+          '{address, coinType, before, after} with integer decimal-string amounts',
+      );
+    }
+  }
+  if (input.seedVerification !== undefined && input.seedVerification !== null) {
+    if (!Array.isArray(input.seedVerification) || input.seedVerification.some((c) =>
+      c === null || typeof c !== 'object' ||
+      typeof c.address !== 'string' ||
+      typeof c.empty !== 'boolean' || typeof c.unverifiable !== 'boolean')) {
+      throw new TypeError(
+        'createEvidenceBundle: seedVerification must be null or rows of ' +
+          '{address, empty, unverifiable}',
+      );
+    }
+  }
+  for (const field of ['addresses', 'objects'] as const) {
+    const v = input.requestedSeeds?.[field];
+    if (v !== undefined && v !== null
+      && (!Array.isArray(v) || v.some((x) => typeof x !== 'string'))) {
+      throw new TypeError(`createEvidenceBundle: requestedSeeds.${field} must be an array of strings or null`);
+    }
+  }
+  if (input.stateCompleteness !== undefined && input.stateCompleteness !== null
+    && (typeof input.stateCompleteness !== 'object' || Array.isArray(input.stateCompleteness))) {
+    throw new TypeError('createEvidenceBundle: stateCompleteness must be an object or null');
+  }
+  if (input.sourceRecord !== undefined && input.sourceRecord !== null
+    && (typeof input.sourceRecord !== 'object' || Array.isArray(input.sourceRecord))) {
+    throw new TypeError('createEvidenceBundle: sourceRecord must be an object or null');
+  }
   if (input.taint !== undefined && !Array.isArray(input.taint)) {
     throw new TypeError('createEvidenceBundle: taint must be an array');
   }
@@ -917,6 +1037,7 @@ export function createEvidenceBundle(
       platform,
       pinTrust,
       binarySource: input.engine.binarySource ?? null,
+      binaryPath: input.engine.binaryPath ?? null,
     },
     journal,
     taint: normalizeEvidenceValue(input.taint ?? []) as unknown[],
@@ -938,6 +1059,31 @@ export function createEvidenceBundle(
     transactions: deriveTransactions(journal, input.transactions),
     tests: normalizeEvidenceValue(input.tests ?? []) as unknown[],
     command: input.command ?? null,
+    balances: input.balances === undefined || input.balances === null
+      ? null
+      : (normalizeEvidenceValue(input.balances) as BalanceChange[]),
+    stateCompleteness:
+      input.stateCompleteness === undefined || input.stateCompleteness === null
+        ? null
+        : (normalizeEvidenceValue(input.stateCompleteness) as StateCompleteness),
+    seedVerification:
+      input.seedVerification === undefined || input.seedVerification === null
+        ? null
+        : (normalizeEvidenceValue(input.seedVerification) as EvidenceSeedVerificationEntry[]),
+    requestedSeeds: {
+      addresses: input.requestedSeeds?.addresses === undefined
+        ? null
+        : (normalizeEvidenceValue(input.requestedSeeds.addresses) as string[] | null),
+      objects: input.requestedSeeds?.objects === undefined
+        ? null
+        : (normalizeEvidenceValue(input.requestedSeeds.objects) as string[] | null),
+      manifestVerified: input.requestedSeeds?.manifestVerified ?? null,
+    },
+    title: input.title ?? null,
+    summary: input.summary ?? null,
+    sourceRecord: input.sourceRecord === undefined || input.sourceRecord === null
+      ? null
+      : (normalizeEvidenceValue(input.sourceRecord) as EvidenceSourceRecord),
   };
 
   const derived = deriveEvidenceStamp(manifest);
@@ -1046,7 +1192,7 @@ export function signEvidenceBundle(
   // bundle's own journal, and a 'pinned' engine label must be
   // backed by the pin table + tag, exactly as verify checks.
   if (bundle.format !== EVIDENCE_BUNDLE_FORMAT
-    || bundle.version !== EVIDENCE_BUNDLE_VERSION) {
+    || (bundle.version !== 1 && bundle.version !== EVIDENCE_BUNDLE_VERSION)) {
     throw new Error('signEvidenceBundle: refusing to sign an unknown bundle format/version');
   }
   const isCanonicalIso = (v: unknown): boolean =>
@@ -1184,6 +1330,7 @@ export function bundleFromRunRecord(
             ? 'pinned'
             : 'untrusted-by-pin',
         binarySource: rec.engineBinarySource ?? null,
+        binaryPath: rec.engineBinaryPath ?? null,
       },
       journal: rec.journal as unknown[],
       taint: rec.taint as unknown[],
@@ -1199,6 +1346,33 @@ export function bundleFromRunRecord(
       ...(transactions !== undefined ? { transactions } : {}),
       tests: rec.tests as unknown[],
       command: rec.command ?? null,
+      // Substantiating fields (04 M5): the bundle must be able to
+      // support the balance / seed-completeness claims the report
+      // makes, and must carry the source record's integrity and
+      // signature status instead of dropping them.
+      balances: rec.balances ?? null,
+      stateCompleteness: rec.stateCompleteness ?? null,
+      seedVerification: rec.seedVerification ?? null,
+      requestedSeeds: {
+        addresses: rec.requestedSeedAddresses ?? null,
+        objects: rec.requestedSeedObjects ?? null,
+        manifestVerified: null,
+      },
+      title: rec.title ?? null,
+      summary: rec.summary ?? null,
+      sourceRecord: (() => {
+        const integrity = verifyRecordIntegrity(rec);
+        const signature = verifyRecordSignature(rec);
+        return {
+          integrityStatus: rec.integrity === undefined ? 'absent' : integrity.status,
+          recordDigest: integrity.recordDigest ?? null,
+          journalHead: integrity.journalHead ?? null,
+          taintHead: integrity.taintHead ?? null,
+          signatureStatus: signature.status,
+          signerFingerprint: signature.fingerprint ?? null,
+          signedAt: signature.signedAt ?? null,
+        };
+      })(),
     },
     signing,
   );

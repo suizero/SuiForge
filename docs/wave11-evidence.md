@@ -47,7 +47,7 @@ derivation (`src/stamp/index.ts`) rather than reimplementing them.
 ```jsonc
 {
   "format": "suiforge-evidence-bundle",
-  "version": 1,
+  "version": 2,   // v2 since 0.1.6; v1 bundles still verify
   "bundleId": "sha256:<manifestDigest>",   // content address
   "manifest": {
     "runId": "...", "createdAt": "<ISO>", "runStartedAt": "<ISO|null>",
@@ -60,7 +60,7 @@ derivation (`src/stamp/index.ts`) rather than reimplementing them.
     "engine": { "suiForkVersion": "mainnet-v1.85.3",
                 "binarySha256": "sha256:<hex>", "arch": "x64",
                 "platform": "linux", "pinTrust": "pinned",
-                "binarySource": "project" },
+                "binarySource": "project", "binaryPath": "sui-fork" },
     "journal": [ /* provenance entries, in order */ ],
     "taint":   [ /* taint entries, in order */ ],
     "stamp":   { "color": "GREEN", "reasons": [], "summary": "…" },
@@ -68,7 +68,21 @@ derivation (`src/stamp/index.ts`) rather than reimplementing them.
                     "customClientUsed": false, "testProvenance": null },
     "transactions": [ { "digest": "…", "txBytesHash": "sha256:<hex>",
                         "journalIndex": 1 } ],
-    "tests": [], "command": "suiforge test …"
+    "tests": [], "command": "suiforge test …",
+    // v2 substantiating fields (null = not recorded):
+    "balances": [ { "address": "0x…", "coinType": "0x2::sui::SUI",
+                    "before": "0", "after": "0" } ],
+    "stateCompleteness": { /* STATE_COMPLETENESS snapshot */ },
+    "seedVerification": [ { "address": "0x…", "empty": false,
+                            "unverifiable": false } ],
+    "requestedSeeds": { "addresses": [], "objects": [],
+                        "manifestVerified": null },
+    "title": null, "summary": null,
+    "sourceRecord": { "integrityStatus": "verified",
+                      "recordDigest": "<hex>", "journalHead": "<hex>",
+                      "taintHead": "<hex>",
+                      "signatureStatus": "unsigned",
+                      "signerFingerprint": null, "signedAt": null }
   },
   "integrity": {
     "algorithm": "sha256", "version": 1,

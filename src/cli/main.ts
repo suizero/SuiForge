@@ -1176,6 +1176,60 @@ async function writeRecord(
     attached: acq.attached,
     provenance: testProvenance,
   });
+  // Snapshot completeness BEFORE balance reads below: fork.balances()
+  // is an instrumented read and must not add its own unseeded-read
+  // warnings to the record it is helping to substantiate.
+  const stateCompletenessSnapshot = acq.fork.stateCompleteness
+    ? JSON.parse(JSON.stringify(acq.fork.stateCompleteness))
+    : undefined;
+  const seedVerificationSnapshot = acq.fork.seedVerification
+    ? [...acq.fork.seedVerification]
+    : undefined;
+  // Tracked balances (04 M4): the CLI record must carry the impact
+  // evidence, not leave the report's balance table empty. When no
+  // test was reverted, current balances minus net journal movement
+  // give exact before/after per address+coin. After an isolation
+  // revert the state was restored, so that arithmetic would lie —
+  // balances stay unset and generateReport shows the labelled
+  // journal-derived net movement instead. Query failure likewise
+  // leaves balances unset (disclosed by that fallback), never
+  // fabricated.
+  let trackedBalances: RunRecord['balances'];
+  const anyReverted = testProvenance.some((t) => t.reverted);
+  if (!anyReverted && typeof acq.fork.balances === 'function') {
+    try {
+      const addresses = [
+        ...new Set(
+          journal.flatMap((j) =>
+            (Array.isArray(j.balanceChanges) ? j.balanceChanges : [])
+              .map((b) => (b as { address?: unknown })?.address)
+              .filter((a): a is string => typeof a === 'string' && a !== ''),
+          ),
+        ),
+      ].slice(0, 50);
+      const current = new Map<string, bigint>();
+      for (const address of addresses) {
+        const entries = await Promise.race([
+          acq.fork.balances(address),
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(
+              () => reject(new Error('balance query timed out')),
+              10_000,
+            ).unref?.(),
+          ),
+        ]);
+        for (const e of entries) {
+          if (typeof e?.coinType === 'string' && typeof e?.balance === 'bigint') {
+            current.set(`${address}\0${e.coinType}`, e.balance);
+          }
+        }
+      }
+      const derived = report.deriveTrackedBalances(journal, current);
+      if (derived.length > 0) trackedBalances = derived;
+    } catch {
+      trackedBalances = undefined;
+    }
+  }
   const testsWithStamps = tests.map((t, i) => ({
     ...t,
     provenance: testProvenance[i],
@@ -1207,10 +1261,8 @@ async function writeRecord(
     seedObjects: acq.seedObjects,
     seedManifestVerified: acq.seedManifestVerified,
     customClientUsed,
-    seedVerification: acq.fork.seedVerification ? [...acq.fork.seedVerification] : undefined,
-    stateCompleteness: acq.fork.stateCompleteness
-      ? JSON.parse(JSON.stringify(acq.fork.stateCompleteness))
-      : undefined,
+    seedVerification: seedVerificationSnapshot,
+    stateCompleteness: stateCompletenessSnapshot,
     requestedSeedAddresses: acq.loaded.config.seedAddresses,
     requestedSeedObjects: acq.loaded.config.seedObjects,
     // Spread the frozen snapshot views into plain record arrays.
@@ -1220,6 +1272,7 @@ async function writeRecord(
     attached: acq.attached,
     isolationEnabled: opts.isolationEnabled,
     testProvenance,
+    ...(trackedBalances ? { balances: trackedBalances } : {}),
     command,
     phaseProvenance: equivalenceStamp.phaseProvenance,
     stamp: equivalenceStamp,

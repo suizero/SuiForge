@@ -2095,6 +2095,46 @@ function signatureLine(v: RecordSignatureVerification): string {
 }
 
 /**
+ * Derive tracked before/after balances from journal balanceChanges
+ * plus current (after) balances (04 M4, CLI real path):
+ * before = after - net journal movement per address+coin. Only
+ * rows whose current balance is known are returned — an unknown
+ * after-balance is omitted, never fabricated. Callers must only
+ * use this when the journal movements were not reverted (isolation
+ * revert restores state, so after - net would not be the before).
+ */
+export function deriveTrackedBalances(
+  journal: readonly JournalEntry[],
+  currentBalances: ReadonlyMap<string, bigint>,
+): BalanceChange[] {
+  const net = new Map<string, { address: string; coinType: string; net: bigint }>();
+  for (const j of journal) {
+    for (const bc of Array.isArray(j?.balanceChanges) ? j.balanceChanges : []) {
+      if (!bc || typeof bc.address !== 'string' || typeof bc.coinType !== 'string') continue;
+      let amount: bigint;
+      try { amount = BigInt(bc.amount as string); } catch { continue; }
+      const key = `${bc.address}\0${bc.coinType}`;
+      const cur = net.get(key);
+      if (cur) cur.net += amount;
+      else net.set(key, { address: bc.address, coinType: bc.coinType, net: amount });
+    }
+  }
+  const out: BalanceChange[] = [];
+  for (const [key, v] of net) {
+    const after = currentBalances.get(key);
+    if (after === undefined) continue;
+    out.push({
+      address: v.address,
+      coinType: v.coinType,
+      before: (after - v.net).toString(),
+      after: after.toString(),
+    });
+  }
+  return out.sort((a, b) =>
+    `${a.address}${a.coinType}` < `${b.address}${b.coinType}` ? -1 : 1);
+}
+
+/**
  * Render a run record as a submission-ready Markdown report.
  * Pure function of the record; identical input => identical output.
  */

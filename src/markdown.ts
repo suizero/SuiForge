@@ -46,19 +46,30 @@ function escapeLine(line: string): string {
     // "&Tab;" / "&#35;" in the source renders as text, not a character.
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
+    // '>' is only structural at line start (blockquote, handled
+    // below); escaping it everywhere would mangle '->' arrows.
     // Markdown punctuation: links/images (brackets), emphasis/code/
     // strike/headings/table pipes. Parentheses alone cannot form a
     // link once brackets are escaped, so they stay readable.
     // Backslash first so we never double-escape our own.
-    .replace(/([\\`*_[\]#|~])/g, '\\$1')
+    .replace(/([\\`*\[\]#|~])/g, '\\$1')
+    // Underscore emphasis cannot form intraword in CommonMark, so
+    // identifiers (timestamp_ms) stay readable; escape only runs
+    // that touch a word boundary, where _emphasis_ could form.
+    .replace(/_+/g, (run, offset, whole) => {
+      const before = offset > 0 ? whole[offset - 1] : '';
+      const after = whole[offset + run.length] ?? '';
+      return /\w/.test(before) && /\w/.test(after)
+        ? run
+        : run.split('').map(() => '\\_').join('');
+    })
     // GFM bare-URL / www autolinks: break the scheme/www with an
     // entity that renders as the original character.
     .replace(/\b([a-zA-Z][a-zA-Z0-9+.-]{1,31}):(\/\/)/g, '$1&#58;$2')
     .replace(/\bwww\./gi, 'www&#46;');
   // Line-leading block constructs (heading/list/blockquote/setext are
   // covered by #/> escapes above; -, +, ordered lists are not).
-  out = out.replace(/^(\s*)([-+])(\s)/, '$1\\$2$3');
+  out = out.replace(/^(\s*)([-+>])(\s)/, '$1\\$2$3');
   out = out.replace(/^(\s*\d+)([.)])(\s)/, '$1\\$2$3');
   return out;
 }

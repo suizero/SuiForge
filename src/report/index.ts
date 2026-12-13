@@ -1650,7 +1650,10 @@ export function validateRunRecord(parsed: unknown, where: string): RunRecord {
       if (v !== undefined && typeof v !== 'boolean') bad(`${what} must be a boolean`);
     };
     const optSeq = (v: unknown, what: string): void => {
-      if (v !== undefined && !isSafeCp(v)) bad(`${what} must be a non-negative safe integer`);
+      // null is a real recorded value (phaseSeq before any transition).
+      if (v !== undefined && v !== null && !isSafeCp(v)) {
+        bad(`${what} must be null or a non-negative safe integer`);
+      }
     };
     const optPhase = (v: unknown, what: string): void => {
       if (v !== undefined && v !== 'setup' && v !== 'exploit') {
@@ -1677,7 +1680,11 @@ export function validateRunRecord(parsed: unknown, where: string): RunRecord {
       optBool(e.signed, `${what}.signed`);
       optBool(e.customClient, `${what}.customClient`);
       optSeq(e.seq, `${what}.seq`);
-      optSeq(e.phaseSeq, `${what}.phaseSeq`);
+      // phaseSeq -1 is the SDK's initial-setup sentinel.
+      if (e.phaseSeq !== undefined && e.phaseSeq !== null &&
+          e.phaseSeq !== -1 && !isSafeCp(e.phaseSeq)) {
+        bad(`${what}.phaseSeq must be -1, null, or a non-negative safe integer`);
+      }
       optSeq(e.checkpointBefore, `${what}.checkpointBefore`);
       optSeq(e.checkpointAfter, `${what}.checkpointAfter`);
       if (e.targets !== undefined &&
@@ -1705,7 +1712,10 @@ export function validateRunRecord(parsed: unknown, where: string): RunRecord {
       stringFields(e, ['detail', 'at', 'strategy'], what);
       optPhase(e.phase, `${what}.phase`);
       optSeq(e.seq, `${what}.seq`);
-      optSeq(e.phaseSeq, `${what}.phaseSeq`);
+      if (e.phaseSeq !== undefined && e.phaseSeq !== null &&
+          e.phaseSeq !== -1 && !isSafeCp(e.phaseSeq)) {
+        bad(`${what}.phaseSeq must be -1, null, or a non-negative safe integer`);
+      }
     });
     ((rec.tests as TestResult[] | undefined) ?? []).forEach((t, i) => {
       const e = t as unknown as Record<string, unknown>;
@@ -2603,7 +2613,8 @@ export function generateReport(rec: RunRecord): string {
   out.push('|---|---|');
   out.push(`| Network | ${cell(networkRaw)} |`);
   if (net !== null) {
-    out.push(`| GraphQL (verification) | ${cell(graphqlUrlForNetwork(net))} |`);
+    // Generated from the validated network enum only: safe raw.
+    out.push(`| GraphQL (verification) | ${graphqlUrlForNetwork(net)} |`);
     if (checkpoint > 0) {
       out.push(
         `| Explorer (pinned checkpoint) | ${explorerCheckpointUrl(net, checkpoint)} |`,

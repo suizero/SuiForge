@@ -290,7 +290,7 @@ test('01F8: verifyObjectAtCheckpoint fails closed on lax upstream', async () => 
   await assert.rejects(
     verifyObjectAtCheckpoint(fork, '0x6', 100, {
       fetchFn: async () => ({ ok: true, json: async () => ({
-        data: { object: { version: '7', digest: DIGEST, owner: null, type: { repr: '0x2::clock::Clock' } } },
+        data: { object: { version: '7', digest: DIGEST, owner: { __typename: 'Shared', initialSharedVersion: 1 }, asMoveObject: { contents: { type: { repr: '0x2::clock::Clock' } } } } },
         errors: [{ message: 'partial' }],
       }) }),
     }),
@@ -317,7 +317,7 @@ test('01F8: verifyObjectAtCheckpoint fails closed on lax upstream', async () => 
     fetchFn: async (url, init) => {
       assert.equal(init.redirect, 'error');
       return { ok: true, json: async () => ({
-        data: { object: { version: '7', digest: DIGEST, owner: { address: ADDR }, type: { repr: '0x2::clock::Clock' } } },
+        data: { object: { version: '7', digest: DIGEST, owner: { __typename: 'AddressOwner', address: { address: ADDR } }, asMoveObject: { contents: { type: { repr: '0x2::clock::Clock' } } } } },
       }) };
     },
   });

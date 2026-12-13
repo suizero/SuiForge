@@ -199,7 +199,7 @@ test('verifyObjectAtCheckpoint queries the fork network GraphQL, refuses cross-n
   const seen = [];
   const fetchFn = async (url) => {
     seen.push(url);
-    return { json: async () => ({ data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: null, type: { repr: '0x2::clock::Clock' } } } }) };
+    return { json: async () => ({ data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: { __typename: 'Shared', initialSharedVersion: 1 }, asMoveObject: { contents: { type: { repr: '0x2::clock::Clock' } } } } } }) };
   };
   const mkFork = (network) => ({
     network,

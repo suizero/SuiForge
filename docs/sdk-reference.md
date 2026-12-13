@@ -482,9 +482,13 @@ logTaint(kind: TaintEntry['kind'], detail: string): void
 ```
 
 Append to `journal` / `taint` (taint stamped with `currentPhase`). These are
-the **only** append paths into the private provenance storage, and the same
-hooks the SDK itself uses; `suiforge/move` journals through them when
-present. Recording a privileged step you performed outside the SDK (e.g. a
+the **only** append paths into the private provenance storage. Entries
+written through these public hooks are marked **author-asserted**
+(`provenance: 'author'`, `authorAsserted: true`) and cap the stamp at
+YELLOW: they never count as proven exploit steps, seed-checks, phase
+transitions, or signed-tier evidence — only SDK-executed transactions
+can stamp GREEN. Use `logJournal('note', …)` for free-form notes.
+`suiforge/move` journals through the internal path when present. Recording a privileged step you performed outside the SDK (e.g. a
 manual oracle refresh) via `logTaint` is the honest way to keep the stamp
 truthful — see [cheatcodes.md](cheatcodes.md#recording-steps-suiforge-cannot-see).
 `logTaint` validates `kind`/`phase`/`strategy` at runtime and throws on
@@ -498,7 +502,9 @@ class Actor {
   readonly address: string       // normalized
   readonly impersonated: boolean // false only for fork.ephemeral() actors;
                                  // the constructor flag is not trusted —
-                                 // direct construction is always impersonated
+                                 // direct construction is always impersonated.
+                                 // Getter-only over #private fields; the
+                                 // instance is frozen — assignment throws.
 }
 ```
 

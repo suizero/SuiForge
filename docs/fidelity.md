@@ -186,8 +186,11 @@ Details that matter:
 - **Network-aware.** The stamp summary names the fork network
   (`mainnet fork — …`, `testnet fork — …`). Only mainnet can stamp
   GREEN; testnet/devnet cap at YELLOW, and an unknown/invalid recorded
-  network fails closed to YELLOW. Omitting `opts.network` is the legacy
-  call with the historical summary — the CLI and report always pass it.
+  network fails closed to YELLOW. Omitting `opts.network` (or
+  `seedManifestVerified` / `engineBinaryPinned` / `attached` /
+  `customClientUsed`) is unknown provenance and caps YELLOW — never
+  GREEN; `allowUnknownProvenance: true` is the explicit, disclosed
+  legacy opt-in. The CLI and report always pass recorded values.
 - **Fail-closed.** An entry whose phase is not explicitly `setup` is
   treated as exploit-phase. An unrecognised exploit-phase kind is RED —
   GREEN means exploit `execute` only. A malformed journal entry is RED.
@@ -203,6 +206,10 @@ Details that matter:
   `validator-read:` taints its phase even if the entry kind is
   `execute` (`randomness:` in exploit is RED; `validator-read:` in
   exploit is YELLOW, per the 0x5 rule above).
+- **Author-asserted entries cap.** Public `logJournal`/`logTaint`
+  entries are marked `authorAsserted` and cap YELLOW; they never
+  count as proven steps. Aborted/errored executions likewise never
+  count as proven steps (disclosed; abort-only caps YELLOW).
 - **Journal-aware counting.** Exploit-phase executions in the
   structured journal (`opts.journal`) count as exploit steps with
   digests — ephemeral executes are journal-only and correctly absent
@@ -369,7 +376,7 @@ never claimed as support.
 | Stored-stamp tampering | SUPPORTED | report recomputes stamp from journal |
 | Stale-pin YELLOW | SUPPORTED | pin age wired at both CLI stamp and report-regeneration sites; unknown age fails closed YELLOW |
 | Post-write record tampering (edit/delete/reorder journal or taint; edit pin/seed-manifest/tests) | SUPPORTED | schema-v2 sha256 hash-chain + whole-record digest; read refuses, regeneration forces RED + integrity watermark |
-| Pre-v2 record without a chain | SUPPORTED (fenced) | readable, stamp graded as before, marked unverified-legacy in every report; chain-stripped record still claiming suiforge >= 0.1.2 fails closed RED (SFR-10) |
+| Pre-v2 record without a chain | SUPPORTED (fenced) | readable, stamp capped YELLOW by default (never GREEN; `legacyStampPolicy: 'as-recorded'` opts out), marked unverified-legacy in every report; chain-stripped record still claiming suiforge >= 0.1.2 fails closed RED (SFR-10); `bundleFromRunRecord` refuses tampered/legacy records by default |
 | Wholly forged self-consistent record | NOT PREVENTED | no signing key — chain detects post-write edits only against a digest trusted out-of-band; see [security.md](security.md) Rail 5 |
 
 ## See also

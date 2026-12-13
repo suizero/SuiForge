@@ -30,6 +30,49 @@ By SuiZero.
   (`pinnedAt`/`checkpointAgeMs`) and states unverified freshness does
   not mean the pin is stale, instead of a bare "re-pin + rerun".
 
+### Changed (breaking, provenance fail-closed)
+- **Author-asserted journal entries cap YELLOW.** Entries written via
+  the public `fork.logJournal`/`fork.logTaint` are marked
+  `provenance: 'author'`, `authorAsserted: true`; SDK-written entries
+  carry `provenance: 'sdk'`. Author entries never count as proven
+  exploit steps, seed-checks, phase transitions, or signed-tier
+  evidence. Use `logJournal('note', …)` for free-form notes — it still
+  caps, honestly. Only SDK-executed transactions can stamp GREEN.
+- **Unknown provenance caps, never GREEN.** `computeStamp` caps
+  YELLOW when `network`, `seedManifestVerified`,
+  `engineBinaryPinned`, `attached`, or `customClientUsed` is omitted
+  (explicit legacy opt-in: `allowUnknownProvenance: true`, disclosed).
+  `attached: null` / `customClientUsed: null` cap as unknown.
+- **Aborted/errored steps are not proven steps.** `execute-error` and
+  `status: 'abort'|'error'` executions are disclosed, never counted;
+  an abort-only exploit caps YELLOW. Move publish/upgrade
+  announcements count only with recorded `impersonated: false`.
+- **`real-signed-tx` requires proof material.** The journal must carry
+  the submitted `signature` and `txBytesHash`
+  (`sha256:<64 hex>` of the exact tx bytes, journalled by the SDK);
+  bare tier/signed/signer strings cap YELLOW as unverified.
+- **Legacy records never grade GREEN by default.**
+  `generateReport` caps unverified-legacy (pre-v2, no hash-chain)
+  records at YELLOW (`legacyStampPolicy: 'as-recorded'` is the
+  explicit opt-out for independently authenticated records) and now
+  accepts signature policy options (`requireSigned`,
+  `expectedFingerprint`, `expectedPublicKey`).
+- **`bundleFromRunRecord` refuses tampered records.** Integrity or
+  signature verification failure throws instead of re-sealing;
+  legacy records are refused unless `allowLegacyRecord: true`
+  (which bundles capped YELLOW).
+- **Actor provenance is immutable.** `address`/`impersonated`/
+  `origin`/`signed` are getter-only over `#private` fields and the
+  instance is frozen; `execute` brand-checks real SDK actors.
+  Foreign/duck-typed publish/upgrade actors grade as
+  asserted-sender (impersonated), never clean permissionless.
+- Pin freshness: `staleAfterMs` can tighten but not widen past the
+  24 h GREEN ceiling; a judging clock >5 min in the future caps
+  YELLOW; pins older than ~1 h carry a disclosure (measured
+  address-enumeration consistent range). Tracking-hook failures are
+  latched (`tracking-failed` journal kind) and cap YELLOW instead of
+  being swallowed.
+
 ### Fixed
 - Pin-ageing fence: address seeding silently seeded EMPTY at pins
   only hours old. Root cause measured 2026-12-13: upstream address

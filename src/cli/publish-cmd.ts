@@ -20,7 +20,7 @@
  * warns on stderr + journals pre-build, and SUIFORGE_OFFLINE=1
  * refuses (exit 2, nothing fetched/compiled/executed).
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 import { ConfigError, loadConfig, type LoadedConfig } from './config.js';
@@ -28,6 +28,7 @@ import { validateConfig } from './config-schema.js';
 import {
   assertNotPublishedToml,
   assertSafeManagedPath,
+  readCappedRegularFileSync,
 } from '../fs/safe-write.js';
 import {
   actualSeedManifest,
@@ -85,6 +86,7 @@ export interface PublishDeps {
     seedAddresses?: string[];
     seedObjects?: string[];
     executeTimeoutMs?: number;
+    attachIdentityVerified?: boolean;
   }) => Promise<PublishForkLike>;
   /** Default: dynamic import of ../move/index.js publishPackage. */
   publishPackage?: (
@@ -290,17 +292,38 @@ function classify(err: unknown): { message: string; exitCode: number } {
   if (e?.name === 'MainnetRefusalError') {
     return { message, exitCode: EXIT.INFRA };
   }
-  if (e?.name === 'TransactionAbortError' || /\babort(ed)?\b/i.test(message)) {
+  // Ambiguous execution first: may have executed, never retry blindly.
+  if (
+    e?.name === 'ExecuteTimeoutError' ||
+    (e as { executedMaybe?: unknown })?.executedMaybe === true ||
+    (e?.name === 'DealError' &&
+      (e as { code?: string })?.code === 'execution-failed')
+  ) {
+    return {
+      message:
+        `${message}\nsuiforge publish: AMBIGUOUS — the publish may have ` +
+        'executed. Do NOT blindly retry; check fork state/journal first.',
+      exitCode: EXIT.INFRA,
+    };
+  }
+  // Move abort only: a bare "abort" substring ("connection aborted")
+  // is a transport failure, not a Move abort.
+  if (
+    e?.name === 'TransactionAbortError' ||
+    /\bMoveAbort\(|\bMove abort in 0x|\btransaction aborted\b|\babort(?:ed)?\s+(?:with\s+)?code\b/i.test(message)
+  ) {
     return { message, exitCode: EXIT.SEED_ABORT };
   }
   if (
-    /ECONNREFUSED|fetch failed|connection refused|socket hang up/i.test(message)
+    /ECONNREFUSED|fetch failed|connection refused|socket hang up|connection aborted/i.test(message)
   ) {
     return {
       message:
         `${message}\nsuiforge publish: could not reach the fork — ` +
         'is it running? Start it with `suiforge start` (check the port ' +
-        'in suiforge.toml), then retry.',
+        'in suiforge.toml). If the connection dropped after submission ' +
+        'the publish may already have executed: check fork state/journal ' +
+        'before retrying.',
       exitCode: EXIT.INFRA,
     };
   }
@@ -316,7 +339,15 @@ export async function runPublishCommand(
   const errOut = opts.stderr ?? ((s: string) => process.stderr.write(s + '\n'));
   const deps = opts.deps ?? {};
   // --json may arrive in argv (standalone) or via opts (main strips it).
-  let json = opts.json === true || args.includes('--json');
+  // --json scan must not eat a flag value (`--as --json` is a usage
+  // error, not JSON mode) nor a positional after `--`.
+  let json = opts.json === true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
+    if (a === '--') break;
+    if (a === '--as') { i++; continue; }
+    if (a === '--json') json = true;
+  }
 
   let fork: PublishForkLike | undefined;
   try {
@@ -374,8 +405,15 @@ export async function runPublishCommand(
     // edited after fork start must refuse, not silently mislead.
     let state: Record<string, unknown> | null = null;
     try {
+      // Capped regular-file read, symlink refused (managed state):
+      // a planted FIFO/huge/linked state.json must not hang/OOM or
+      // substitute another project's manifest.
       state = JSON.parse(
-        readFileSync(join(loaded.stateDir, 'state.json'), 'utf8'),
+        readCappedRegularFileSync(
+          join(loaded.stateDir, 'state.json'),
+          1024 * 1024,
+          { refuseSymlink: true, label: '.suiforge/state.json' },
+        ),
       ) as Record<string, unknown>;
     } catch {
       state = null;
@@ -411,6 +449,10 @@ export async function runPublishCommand(
     fork = await createFork({
       rpcUrl,
       network: loaded.config.network,
+      // State.json identity (rpc/data/network/pin/manifest) was
+      // verified above when `actual` is non-null; otherwise the SDK
+      // probes/discloses the asserted network itself.
+      ...(actual ? { attachIdentityVerified: true } : {}),
       whale: loaded.config.whale,
       ...(loaded.config.executeTimeoutMs !== undefined
         ? { executeTimeoutMs: loaded.config.executeTimeoutMs }
@@ -494,11 +536,15 @@ export async function runPublishCommand(
     }
     return exitCode;
   } finally {
-    // Attach-mode close leaves the fork running; never mask the result.
+    // Attach-mode close leaves the fork running; never mask the result,
+    // but never swallow a close failure silently either.
     try {
       await fork?.close?.();
-    } catch {
-      /* ignore */
+    } catch (err) {
+      errOut(
+        `WARNING: fork close failed: ${(err as Error)?.message ?? String(err)} ` +
+          '(attached fork left running, as designed)',
+      );
     }
   }
 }

@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 
 import { Transaction } from '@mysten/sui/transactions';
@@ -243,6 +243,7 @@ function fakeBinary(t, body) {
 }
 
 test('02 M4/L1: attach warp/advance unverified when Clock/checkpoint do not move', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const bin = fakeBinary(t,
     `echo '{"epoch":1,"checkpoint":100,"timestamp_ms":1700000000000,"forked_at_checkpoint":100}'`);
   const { fork } = mockFork({ binaryPath: bin });
@@ -328,7 +329,7 @@ test('06 SC-1/05 L2: ambient PATH compiler never executed without opt-in', async
   const binDir = mkdtempSync(join(tmpdir(), 'suiforge-ambient-'));
   t.after(() => rmSync(binDir, { recursive: true, force: true }));
   const marker = join(binDir, 'executed');
-  const bin = join(binDir, 'sui');
+  const bin = join(binDir, process.platform === 'win32' ? 'sui.exe' : 'sui');
   writeFileSync(bin, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\necho "sui 1.85.3"\n`);
   chmodSync(bin, 0o755);
   const env = { PATH: binDir };
@@ -342,8 +343,9 @@ test('06 SC-1/05 L2: ambient PATH compiler never executed without opt-in', async
   assert.equal(rel, null);
   const nmDir = join(binDir, 'node_modules', '.bin');
   mkdirSync(nmDir, { recursive: true });
-  writeFileSync(join(nmDir, 'sui'), '#!/bin/sh\necho "sui 1.85.3"\n');
-  chmodSync(join(nmDir, 'sui'), 0o755);
+  const nmBin = join(nmDir, process.platform === 'win32' ? 'sui.exe' : 'sui');
+  writeFileSync(nmBin, '#!/bin/sh\necho "sui 1.85.3"\n');
+  chmodSync(nmBin, 0o755);
   assert.equal(await probeSuiCompiler(undefined, { env: { PATH: nmDir } }), null);
 });
 
@@ -357,17 +359,43 @@ test('06 SC-1: digest pin + version pin fail closed; env sanitized', async (t) =
     buildPackage(dir, { suiBin: bin, expectedSuiSha256: '0'.repeat(64) }),
     /sha256|digest/i,
   );
-  const built = await buildPackage(dir, { suiBin: bin, expectedSuiSha256: sha });
-  assert.equal(built.provenance, 'compiler');
-  // Wrong version refused by default pin.
-  const old = fakeBinary(t,
-    'if [ "$1" = "--version" ]; then echo "sui 1.80.0"; exit 0; fi\n' +
-    `printf '%s' '${BUILD_JSON}'`);
-  await assert.rejects(buildPackage(dir, { suiBin: old }), /does not match expected/);
-  // Sanitized env: parent secrets not passed.
-  const env = sanitizedCompilerEnv({ PATH: '/usr/bin:relative:/x/node_modules/.bin', SECRET: 'x', HOME: '/home/u' });
+  if (process.platform === 'win32') {
+    // Shebang compiler cannot execute on Windows (native .exe
+    // required): digest pin above still applies, and the version pin
+    // must fail closed on the unprobeable compiler.
+    await assert.rejects(
+      buildPackage(dir, { suiBin: bin, expectedSuiSha256: sha }),
+      /does not match expected/,
+    );
+  } else {
+    const built = await buildPackage(dir, { suiBin: bin, expectedSuiSha256: sha });
+    assert.equal(built.provenance, 'compiler');
+    // Wrong version refused by default pin.
+    const old = fakeBinary(t,
+      'if [ "$1" = "--version" ]; then echo "sui 1.80.0"; exit 0; fi\n' +
+      `printf '%s' '${BUILD_JSON}'`);
+    await assert.rejects(buildPackage(dir, { suiBin: old }), /does not match expected/);
+  }
+  // Sanitized env: parent secrets not passed. PATH entries are built
+  // with the platform delimiter/absolute form so the relative and
+  // node_modules entries are the ones under test on every platform.
+  const absBin = join(tmpdir(), 'suiforge-abs-bin');
+  const env = sanitizedCompilerEnv({
+    PATH: [absBin, 'relative', join(absBin, 'node_modules', '.bin')].join(delimiter),
+    SECRET: 'x', HOME: '/home/u',
+  });
   assert.equal(env.SECRET, undefined);
   assert.ok(!env.PATH.includes('relative') && !env.PATH.includes('node_modules'));
+  // Windows: native sui.exe gets SystemRoot/TEMP allowlist + System32
+  // PATH fallback, never POSIX /usr/bin:/bin, secrets still dropped.
+  const winEnv = sanitizedCompilerEnv(
+    { PATH: '', SystemRoot: 'C:\\Windows', TEMP: 'C:\\Temp', SECRET: 'x' },
+    'win32',
+  );
+  assert.equal(winEnv.SystemRoot, 'C:\\Windows');
+  assert.equal(winEnv.TEMP, 'C:\\Temp');
+  assert.equal(winEnv.SECRET, undefined);
+  assert.equal(winEnv.PATH, 'C:\\Windows\\System32;C:\\Windows');
   // buildEnv allowlist (05 L6 flag confusion).
   await assert.rejects(
     buildPackage(dir, { suiBin: bin, buildEnv: '--client.config=/tmp/x' }),
@@ -376,8 +404,15 @@ test('06 SC-1: digest pin + version pin fail closed; env sanitized', async (t) =
 });
 
 test('05 L6/08 L1: bounded process argv-only, timeout validation', async () => {
-  assert.throws(() => runBoundedProcess('/bin/echo', ['hi'], { timeoutMs: 0 }), /timeoutMs/);
-  const out = await runBoundedProcess('/bin/echo', ['a; rm -rf /'], { timeoutMs: 5_000 });
+  assert.throws(
+    () => runBoundedProcess(process.execPath, ['-e', ''], { timeoutMs: 0 }),
+    /timeoutMs/,
+  );
+  const out = await runBoundedProcess(
+    process.execPath,
+    ['-e', 'process.stdout.write(process.argv[1])', 'a; rm -rf /'],
+    { timeoutMs: 5_000 },
+  );
   assert.match(out.stdout, /a; rm -rf \//, 'argv passed literally, no shell');
   assert.throws(() => assertTimeoutMs(10n, 'timeoutMs'), /integer/);
   assert.throws(() => assertTimeoutMs(1.5, 'timeoutMs'), /integer/);
@@ -445,6 +480,9 @@ test('02 L2/L3: network gas price; dropped --build-env warns', async (t) => {
   assert.equal(String(seenTx.getData().gasData.price), '1000',
     'testnet RGP, not hardcoded mainnet 100');
 
+  // Dropped --build-env leg needs the shebang compiler fixture,
+  // which cannot execute on Windows (native .exe required).
+  if (process.platform === 'win32') return;
   const dir = tempPackage(t);
   const bin = fakeBinary(t,
     'if [ "$1" = "--version" ]; then echo "sui 1.85.3"; exit 0; fi\n' +

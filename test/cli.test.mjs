@@ -247,6 +247,7 @@ test('bin/suiforge shim self-executes', async (t) => {
 });
 
 test('test with engine dying during start exits 3 loud, never silent 0', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempDir(t);
   mkdirSync(join(dir, 'tests'), { recursive: true });
   writeFileSync(join(dir, 'suiforge.toml'), 'network = "mainnet"\ncheckpoint = 354861165\nport = 19098\n');
@@ -371,6 +372,24 @@ function mockExe(t, name, body) {
 test('GAP 10: doctor sui compiler check is warn-only (match ok, mismatch/absent warn)', async (t) => {
   const dir = tempDir(t);
   await main(['init'], capture().opts(dir, scrubEnv(dir)));
+
+  if (process.platform === 'win32') {
+    // Shebang mock compiler cannot execute on Windows (native .exe
+    // required); the broken/absent leg needs no execution and still
+    // proves warn-only. Match/mismatch legs are POSIX-fixture only.
+    const cWin = capture();
+    const codeWin = await main(
+      ['doctor', '--json'],
+      cWin.opts(dir, scrubEnv(dir, { SUIFORGE_SUI: join(dir, 'no-such-sui') })),
+    );
+    const checksWin = Object.fromEntries(
+      JSON.parse(cWin.out.join('\n')).checks.map((x) => [x.name, x]),
+    );
+    assert.equal(checksWin['sui compiler'].status, 'warn');
+    assert.match(checksWin['sui compiler'].detail, /could not be probed/);
+    assert.equal(codeWin, 3, 'exit is from absent engine, not compiler warn');
+    return;
+  }
 
   const good = mockExe(t, 'sui', 'echo "sui 1.85.3-abc123"');
   let c = capture();

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { Actor, Fork } from '../dist/sdk/index.js';
@@ -283,7 +284,7 @@ test('F8: every producer logJournal kind literal is in the stamp registry', () =
       }
     }
   };
-  walk(new URL('../src', import.meta.url).pathname);
+  walk(fileURLToPath(new URL('../src', import.meta.url)));
   for (const k of kinds) {
     assert.ok(RECOGNISED_JOURNAL_KINDS.includes(k), `kind ${k} not in registry`);
   }

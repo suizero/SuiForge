@@ -184,6 +184,7 @@ test('isOfflineEnv: SUIFORGE_OFFLINE=1 convention', () => {
 });
 
 test('buildPackage: git dep warns prominently, still builds, records deps', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const { dir } = pkg(t, GIT_TOML);
   const { bin } = mockSui(t);
   const warnings = [];
@@ -214,6 +215,9 @@ test('buildPackage: SUIFORGE_OFFLINE=1 refuses before compiler runs', async (t) 
       err.scan.gitDependencies.length === 1,
   );
   assert.equal(existsSync(marker), false, 'compiler never invoked');
+  // Override leg actually builds via the shebang compiler fixture,
+  // which cannot execute on Windows (native .exe required).
+  if (process.platform === 'win32') return;
   // opts.offline overrides env both ways.
   const warnings = [];
   await buildPackage(dir, {
@@ -226,6 +230,7 @@ test('buildPackage: SUIFORGE_OFFLINE=1 refuses before compiler runs', async (t) 
 });
 
 test('buildPackage: path-only and no-dep packages build without warning', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const { root, dir } = pkg(
     t,
     '[package]\nname = "x"\n[dependencies]\nSibling = { local = "../sibling" }\n',
@@ -278,6 +283,7 @@ function fakeActor() {
 }
 
 test('publishPackage: warns once (stderr sink + journal), publishes', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const { dir } = pkg(t, GIT_TOML);
   const { bin } = mockSui(t);
   const fork = fakeFork();
@@ -349,6 +355,7 @@ test('publishPackage: opts.built skips scan (no compilation, no fetch)', async (
 });
 
 test('upgradePackage: warns + journals + warnings[], offline refuses, handle untouched', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const { dir } = pkg(t, GIT_TOML);
   const { bin, marker } = mockSui(t);
   const handle = createPackageHandle(PKG, CAP);

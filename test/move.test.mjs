@@ -73,6 +73,7 @@ const sha256 = (path) =>
   createHash('sha256').update(readFileSync(path)).digest('hex');
 
 test('buildPackage parses compiler JSON, passes safe flags, never client publish', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t, { publishedToml: '[published.mainnet]\n' });
   const argsFile = join(dir, 'args.txt');
   const suiBin = mockSui(
@@ -104,6 +105,7 @@ test('buildPackage parses compiler JSON, passes safe flags, never client publish
 });
 
 test('buildPackage falls back without --build-env on old CLI', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t);
   const suiBin = mockSui(
     t,
@@ -116,12 +118,14 @@ test('buildPackage falls back without --build-env on old CLI', async (t) => {
 });
 
 test('buildPackage surfaces real compile errors (no silent retry)', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t);
   const suiBin = mockSui(t, `echo 'error[E03001]: unbound variable' >&2; exit 1`);
   await assert.rejects(buildPackage(dir, { suiBin }), /unbound variable/);
 });
 
 test('buildPackage hash-guard throws if Published.toml is created/modified', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t, { publishedToml: '[published.mainnet]\n' });
   // Mock compiler that corrupts Published.toml like `sui client publish` would.
   const suiBin = mockSui(
@@ -207,6 +211,7 @@ test('parsePublishEffects: cap type resolved via getObjects lookup', async () =>
 });
 
 test('publishPackage: PTB publish+transfer cap, journal, Pub.fork.toml record', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t, { publishedToml: '[published.mainnet]\n' });
   const suiBin = mockSui(t, `printf '%s' '${BUILD_JSON}'`);
   const recordPath = join(dir, '.suiforge', 'Pub.fork.toml');
@@ -270,6 +275,7 @@ test('publishPackage: PTB publish+transfer cap, journal, Pub.fork.toml record', 
 });
 
 test('publishPackage presets gas payment+budget backed by address balance', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   // Regression: seeded actor holds dust in coin objects but rich address
   // balance; Actor would cap budget at coin total and publish would abort
   // InsufficientGas (measured publish computation 1,030,100,000 MIST).
@@ -541,9 +547,18 @@ test('GAP 10: probeSuiCompiler — version, broken named, absent, no PATH fallth
   const { probeSuiCompiler } = await import('../dist/move/index.js');
   const good = mockSui(t, 'echo "sui 1.85.3-abc123"');
   const info = await probeSuiCompiler(good);
-  assert.equal(info.version, '1.85.3-abc123');
-  assert.equal(info.source, 'explicit');
-  assert.match(info.raw, /sui 1\.85\.3/);
+  if (process.platform === 'win32') {
+    // Shebang compiler cannot execute on Windows (native .exe
+    // required): probe must report unknown + error, never a version.
+    // Broken/absent/no-fallthrough legs below need no execution.
+    assert.equal(info.version, null);
+    assert.equal(info.source, 'explicit');
+    assert.ok(info.error, 'unexecutable named compiler reports error');
+  } else {
+    assert.equal(info.version, '1.85.3-abc123');
+    assert.equal(info.source, 'explicit');
+    assert.match(info.raw, /sui 1\.85\.3/);
+  }
 
   const broken = await probeSuiCompiler(join(EXAMPLE_DIR, 'no-such-sui'));
   assert.equal(broken.version, null);
@@ -565,6 +580,7 @@ test('GAP 10: probeSuiCompiler — version, broken named, absent, no PATH fallth
 });
 
 test('GAP 10: buildPackage records suiVersion; unversioned compiler needs explicit opt-out', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t);
   const versioned = mockSui(
     t,
@@ -598,12 +614,17 @@ test('GAP 10: expectedSuiVersion mismatch rejects before compiling', async (t) =
     /does not match expected 1\.85\.3/,
   );
   assert.equal(existsSync(argsFile), false, 'compiler build never ran');
+  // On Windows the shebang compiler is unprobeable (native .exe
+  // required), so the mismatch above is unknown-vs-expected; the
+  // suffix-tolerant match leg needs execution and is POSIX-only.
+  if (process.platform === 'win32') return;
   // Suffix-tolerant match passes.
   const ok = await buildPackage(dir, { suiBin, expectedSuiVersion: '1.80.0' });
   assert.equal(ok.suiVersion, '1.80.0-abc');
 });
 
 test('GAP 10: publish record + journal carry compiler version (not path)', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t);
   const suiBin = mockSui(
     t,
@@ -649,6 +670,7 @@ test('GAP 10: publish record + journal carry compiler version (not path)', async
 // ---------------------------------------------------------- Wave 7 (Track 6)
 
 test('wave7: buildPackage rejects malformed digest / dependency ids', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t);
   const badDigest = mockSui(t, `printf '%s' '{"modules":["oRzrCw=="],"dependencies":["0x2"],"digest":[1,2,3]}'`);
   await assert.rejects(buildPackage(dir, { suiBin: badDigest }), /malformed digest/);
@@ -657,6 +679,7 @@ test('wave7: buildPackage rejects malformed digest / dependency ids', async (t) 
 });
 
 test('wave7: publish record-append failure warns, never throws post-execute', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t);
   const suiBin = mockSui(t, `printf '%s' '${BUILD_JSON}'`);
   const blocker = join(dir, 'blocker');

@@ -170,7 +170,7 @@ test('rpc: rpc-addr localhost canonicalises numeric; exotic forms refuse', async
 test('toctou: binary swapped after resolveBinary is refused at exec, never run', async (t) => {
   const dir = tempDir(t);
   const sentinel = join(dir, 'pwned');
-  const bin = writeExe(join(dir, 'sui-fork'), '#!/bin/sh\necho verified\n');
+  const bin = writeExe(join(dir, process.platform === 'win32' ? 'sui-fork.exe' : 'sui-fork'), '#!/bin/sh\necho verified\n');
   const resolved = resolveBinary(bin, { env: {} });
   assert.equal(resolved.sha256, sha(Buffer.from('#!/bin/sh\necho verified\n')));
   // Attacker replaces the file between verify and exec.
@@ -239,6 +239,7 @@ test('toctou: hash cache cannot be poisoned by same-size replacement', (t) => {
 });
 
 test('toctou: unswapped script still executes via verified path', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempDir(t);
   const bin = writeExe(join(dir, 'sui-fork'), '#!/bin/sh\necho "sui-fork 1.85.3"\n');
   const resolved = resolveBinary(bin, { env: {} });
@@ -327,6 +328,7 @@ test('seed: fetchObjects treats malformed version/digest as missing', async () =
 });
 
 test('seed: owned createFork refuses boot when seeded object is absent', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempDir(t);
   const marker = join(dir, 'started');
   const status = JSON.stringify({
@@ -441,6 +443,7 @@ test('toctou: detached ELF spawn carries real argv0 and exe identity', async (t)
 });
 
 test('seed: CLI start on fresh boot refuses absent seeded object (exit 4)', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempDir(t);
   const marker = join(dir, 'started');
   const port = await freePort();

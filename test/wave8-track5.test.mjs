@@ -109,6 +109,7 @@ test('attachIdentityMismatch: live checkpoint, network, seed kinds', () => {
 // ------------------------------------------------------------ CLI attach paths
 
 test('start/status/warp/advance/test/run/publish all refuse boot-identity mismatch', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   for (const argv of [['start'], ['test'], ['run', 'x.js'], ['warp', '60'], ['advance']]) {
     const p = mockFork(t);
     const c = capture();
@@ -126,6 +127,7 @@ test('start/status/warp/advance/test/run/publish all refuse boot-identity mismat
 });
 
 test('seeds match but checkpoint/network changed: exit 3, record never claims new config', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   for (const argv of [['start'], ['test'], ['warp', '60']]) {
     const p = mockFork(t, { stateSeeds: ['0xaaaa'] });
     const c = capture();
@@ -136,6 +138,7 @@ test('seeds match but checkpoint/network changed: exit 3, record never claims ne
 });
 
 test('status stays a probe (exit 0) but surfaces mismatch in stderr + JSON', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const p = mockFork(t);
   const c = capture();
   assert.equal(await main(['status', '--json'], c.opts(p.dir, p.env)), 0);
@@ -147,6 +150,7 @@ test('status stays a probe (exit 0) but surfaces mismatch in stderr + JSON', asy
 });
 
 test('rpc-only state identity: manifest unknown in record, not verified', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const p = mockFork(t, {
     stateSeeds: ['0xaaaa'], stateCp: 100, stateNet: 'mainnet',
     stateData: '/foreign/.suiforge/data',

@@ -483,7 +483,11 @@ export async function checkEngineHealth(
   if (binaryPath && isFile) {
     try {
       accessSync(binaryPath, fsConstants.X_OK);
-      executable = true;
+      // Windows X_OK is true for any existing file; require an
+      // executable extension there (native build is sui-fork.exe).
+      executable =
+        process.platform !== 'win32' ||
+        /\.(?:exe|com|bat|cmd)$/i.test(binaryPath);
     } catch {
       executable = false;
     }
@@ -531,7 +535,9 @@ export async function checkEngineHealth(
         ? `\`sui-fork --version\` -> ${firstLine(run.output) || '(no output)'}`
         : `\`sui-fork --version\` failed (${run.error ?? 'unknown error'})` +
           (run.output ? `: ${firstLine(run.output)}` : '') +
-          ' — wrong-arch / non-Linux ELF is the usual cause; see platform check',
+          (process.platform === 'win32'
+            ? ' — a native Windows build (sui-fork.exe) is required; see platform check'
+            : ' — wrong-arch / non-Linux ELF is the usual cause; see platform check'),
     });
   } else {
     checks.push({

@@ -295,9 +295,19 @@ export interface ForkStatus {
   checkpointBefore?: number;
 }
 
-function isExecutableFile(path: string): boolean {
+function isExecutableFile(
+  path: string,
+  platform: string = process.platform,
+): boolean {
   try {
     if (!statSync(path).isFile()) return false;
+    if (platform === 'win32') {
+      // Windows has no execute bit: accessSync(X_OK) succeeds for any
+      // existing file, so executability is decided by extension.
+      // Without this, findBinary/resolveBinary would hand back a
+      // named-but-broken extensionless file instead of null/refusal.
+      return /\.(?:exe|com|bat|cmd)$/i.test(path);
+    }
     accessSync(path, fsConstants.X_OK);
     return true;
   } catch {
@@ -628,7 +638,7 @@ export function findBinary(
 ): string | null {
   const candidate = discoverCandidate(explicit, opts);
   if (!candidate) return null;
-  return isExecutableFile(candidate.path) ? candidate.path : null;
+  return isExecutableFile(candidate.path, opts.platform) ? candidate.path : null;
 }
 
 function trustRemedies(source: BinarySource): string {
@@ -642,7 +652,10 @@ function trustRemedies(source: BinarySource): string {
   );
 }
 
-function checkAmbientHardening(candidate: BinaryCandidate): void {
+function checkAmbientHardening(
+  candidate: BinaryCandidate,
+  platform?: string,
+): void {
   const { path, source } = candidate;
   const fail = (why: string): never => {
     throw new EngineTrustError(
@@ -686,7 +699,7 @@ function checkAmbientHardening(candidate: BinaryCandidate): void {
       fail(`its directory ${parent} is group/other-writable`);
     }
   }
-  if (!isExecutableFile(path)) fail('it is not executable');
+  if (!isExecutableFile(path, platform)) fail('it is not executable');
 }
 
 function checkSidecar(candidate: BinaryCandidate, pin: EnginePin): void {
@@ -757,8 +770,8 @@ export function resolveBinary(
   const { path, source } = candidate;
   const ambient = isAmbientSource(source);
 
-  if (!ambient && !isExecutableFile(path)) return null; // named-but-broken
-  if (ambient) checkAmbientHardening(candidate);
+  if (!ambient && !isExecutableFile(path, opts.platform)) return null; // named-but-broken
+  if (ambient) checkAmbientHardening(candidate, opts.platform);
 
   const platform = opts.platform ?? process.platform;
   const arch = opts.arch ?? process.arch;
@@ -1136,7 +1149,15 @@ export async function execVerifiedBinary(
       });
     } catch (err) {
       if (prepared.fd !== null) closeSync(prepared.fd);
-      throw err;
+      // Windows spawn of an invalid .exe throws synchronously
+      // (UNKNOWN) instead of emitting 'error'; surface it with the
+      // same shape as an async spawn failure, never raw.
+      const wrapped = new Error(
+        `SuiForge: failed to spawn engine binary ${binary.path}: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      ) as Error & Record<string, unknown>;
+      wrapped.code = (err as NodeJS.ErrnoException)?.code;
+      throw wrapped;
     }
     closePreparedFd(prepared, child);
     const outChunks: Buffer[] = [];
@@ -1261,7 +1282,15 @@ export function spawnVerifiedBinary(
     });
   } catch (err) {
     if (prepared.fd !== null) closeSync(prepared.fd);
-    throw err;
+    if (err instanceof EngineTrustError) throw err;
+    // Synchronous spawn throw (Windows invalid .exe: UNKNOWN) gets
+    // the same descriptive shape as the async 'error' event path.
+    const wrapped = new Error(
+      `SuiForge: failed to spawn engine binary ${binary.path}: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    ) as Error & Record<string, unknown>;
+    wrapped.code = (err as NodeJS.ErrnoException)?.code;
+    throw wrapped;
   }
   closePreparedFd(prepared, child);
   return child;

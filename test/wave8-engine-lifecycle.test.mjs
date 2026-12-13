@@ -239,7 +239,10 @@ test('binary resolution: empty named/expected values fail closed, no ambient fal
     cwd: f.dir, home: join(f.dir, 'no-home'), pathEnv: '',
     env: { SUIFORGE_ENGINE: '' },
   }), null, 'empty SUIFORGE_ENGINE is broken-named, not unset');
-  assert.throws(() => resolveBinary(f.bin, {
+  const namedBin = join(f.dir, process.platform === 'win32' ? 'named.exe' : 'named');
+  writeFileSync(namedBin, '#!/bin/sh\necho hi\n');
+  chmodSync(namedBin, 0o755);
+  assert.throws(() => resolveBinary(namedBin, {
     env: { SUIFORGE_ENGINE_SHA256: '0'.repeat(64) }, expectedSha256: '',
   }), /invalid expected engine sha256/);
 });

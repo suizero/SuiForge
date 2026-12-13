@@ -138,7 +138,7 @@ test('Engine config: default port 9000, custom port, loopback-only rpcAddr, seed
       () => new Engine({ dataDir: join(dir, 'd'), rpcAddr: '192.168.1.5:9000' }),
       MainnetRefusalError,
     );
-    assert.throws(() => new Engine({ dataDir: join(dir, 'd'), port: 0 }), /invalid port/);
+    assert.equal(new Engine({ dataDir: join(dir, 'd'), port: 0 }).rpcUrl, 'http://127.0.0.1:0'); // 0 = auto (0.1.6 P-6)
     assert.throws(
       () => new Engine({ dataDir: join(dir, 'd'), seedAddresses: ['not-hex'] }),
       /invalid seed address/,

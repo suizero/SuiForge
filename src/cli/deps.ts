@@ -29,8 +29,9 @@ export interface EnginePin {
 export interface ForkConfig {
   network?: string;
   checkpoint?: number;
-  port?: number;
+  port?: number | 'auto';
   dataDir: string;
+  stateDir?: string;
   seedAddresses?: string[];
   seedObjects?: string[];
   binaryPath?: string;
@@ -201,8 +202,9 @@ export interface SdkModule {
   createFork(opts: {
     network?: string;
     checkpoint?: number;
-    port?: number;
+    port?: number | 'auto';
     dataDir?: string;
+    stateDir?: string;
     seedAddresses?: string[];
     seedObjects?: string[];
     binaryPath?: string;

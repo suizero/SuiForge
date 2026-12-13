@@ -36,7 +36,7 @@
  * indexing, JSON.stringify, passing to computeStamp/report) work as
  * before; each read is a snapshot, so a retained view does not grow.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { cp, lstat, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
@@ -104,7 +104,10 @@ import {
   INTERNAL,
   clientOfFork,
   clientOfForkOrClient,
+  isSdkActor,
   registerForkClient,
+  registerSdkActor,
+  registerSdkFork,
   runForkOperation,
 } from './internal.js';
 import {
@@ -241,6 +244,10 @@ export interface TaintEntry {
    *  stamp uses it to distinguish a legitimately queued bound-phase
    *  entry from a relabelled one. */
   phaseSeq?: number;
+  /** 'sdk' internal vs 'author' manual logTaint (0.1.6). Manual
+   *  taint only ever downgrades; marking keeps provenance honest. */
+  provenance?: 'sdk' | 'author';
+  authorAsserted?: boolean;
 }
 
 export interface JournalObjectRef {
@@ -307,6 +314,21 @@ export interface JournalEntry {
   /** Phase-transition entries only (kind 'phase', via fork.phase()). */
   phaseFrom?: Phase;
   phaseTo?: Phase;
+  /**
+   * Entry provenance (0.1.6 High1): 'sdk' entries are produced by
+   * SDK internals (token-gated); 'author' entries come from the
+   * public logJournal() and are author-asserted claims — the stamp
+   * caps at YELLOW and never counts them as proven steps.
+   */
+  provenance?: 'sdk' | 'author';
+  /** True exactly when provenance is 'author'. */
+  authorAsserted?: boolean;
+  /** Base64 signature submitted (signed executes; public evidence). */
+  signature?: string;
+  /** sha256:<hex> of the exact signed tx bytes. */
+  txBytesHash?: string;
+  /** Tx expiration as recorded from tx data (epoch fence, F5). */
+  expiration?: string;
 }
 
 export interface GasCoin {
@@ -2078,7 +2100,7 @@ export function resolveUnresolvedObjects(
       `resolved ${ids.length} tx.object input(s): ${ids.join(', ')}`,
       undefined,
       undefined,
-      boundPhase ? { phase: boundPhase, _internal: INTERNAL } : undefined,
+      boundPhase ? { phase: boundPhase, _internal: INTERNAL } : { _internal: INTERNAL },
     );
     return next();
   });
@@ -2283,6 +2305,7 @@ export function detectFidelitySignals(data: any): FidelitySignal[] {
 export function provenanceFromTxData(data: any): {
   targets: string[];
   objectInputs: JournalObjectRef[];
+  expiration?: string;
 } {
   const targets: string[] = [];
   const commands: any[] = Array.isArray(data?.commands) ? data.commands : [];
@@ -2305,7 +2328,22 @@ export function provenanceFromTxData(data: any): {
     if (typeof ref.digest === 'string') entry.digestBefore = ref.digest;
     objectInputs.push(entry);
   }
-  return { targets, objectInputs };
+  // F5: journal expiration so stamp recompute grades epoch-bound
+  // validity like the producer's fidelity taint does.
+  const exp = data?.expiration;
+  let expiration: string | undefined;
+  if (exp && typeof exp === 'object') {
+    if (exp.Epoch !== undefined && exp.Epoch !== null) {
+      expiration = `epoch:${exp.Epoch}`;
+    } else if (exp.ValidDuring && typeof exp.ValidDuring === 'object') {
+      expiration = `validDuring:${JSON.stringify(exp.ValidDuring)}`;
+    }
+  }
+  return {
+    targets,
+    objectInputs,
+    ...(expiration !== undefined ? { expiration } : {}),
+  };
 }
 
 export function provenanceFromResult(result: any): {
@@ -2369,9 +2407,12 @@ export function provenanceFromResult(result: any): {
 function hasOnlySharedObjectInputs(data: any): boolean {
   const inputs: any[] = Array.isArray(data?.inputs) ? data.inputs : [];
   for (const input of inputs) {
+    if (input?.Pure) continue;
     const o = input?.Object;
-    if (!o) continue; // pure input
-    if (o.SharedObject) continue;
+    if (o?.SharedObject) continue;
+    // F3: unresolved / imm-or-owned / receiving / unrecognised input
+    // forms may be owned capability objects — entry permissionless-
+    // ness is unproven, so the tier stays fresh-attacker-controlled.
     return false;
   }
   return true;
@@ -2394,7 +2435,14 @@ function hasOnlySharedObjectInputs(data: any): boolean {
 export type ActorOrigin = 'impersonated' | 'ephemeral' | 'signed';
 
 export class Actor {
-  readonly address: string;
+  // High2 (0.1.6): provenance fields are #private with getter-only
+  // enumerable accessors (installed in the constructor), and the
+  // instance is frozen — `actor.impersonated = false` /
+  // `actor.address = whale` assignment, delete, and defineProperty
+  // shadowing all throw in strict mode instead of laundering an
+  // impersonated actor into a clean tier. `declare` keeps the
+  // public readonly types without emitting writable fields.
+  declare readonly address: string;
   /**
    * True unless created by fork.ephemeral() (fresh address, deal-funded)
    * or fork.signedEphemeral()/signedActor() (real Ed25519 keypair).
@@ -2403,7 +2451,7 @@ export class Actor {
    * ephemeral()/signed paths can prove the address is fresh or the
    * key is held.
    */
-  readonly impersonated: boolean;
+  declare readonly impersonated: boolean;
   /**
    * How sender consent is established (SFR-04): 'impersonated' =
    * asserted sender, empty signatures, consent manufactured;
@@ -2411,10 +2459,14 @@ export class Actor {
    * signatures but no third-party consent manufactured; 'signed' =
    * real Ed25519 keypair signs the exact tx bytes (highest evidence).
    */
-  readonly origin: ActorOrigin;
+  declare readonly origin: ActorOrigin;
   /** True for signed actors: execute() submits a real signature. */
-  readonly signed: boolean;
-  private readonly fork: Fork;
+  declare readonly signed: boolean;
+  #fork: Fork;
+  #address: string;
+  #impersonated: boolean;
+  #origin: ActorOrigin;
+  #signed: boolean;
   #keypair: Ed25519Keypair | null = null;
 
   constructor(
@@ -2424,26 +2476,34 @@ export class Actor {
     internalToken?: symbol,
     internalOpts?: { origin?: ActorOrigin; keypair?: Ed25519Keypair },
   ) {
-    this.fork = fork;
-    this.address = normalizeAddress(address);
-    this.impersonated = !(impersonated === false && internalToken === INTERNAL);
+    this.#fork = fork;
+    this.#address = normalizeAddress(address);
+    this.#impersonated = !(impersonated === false && internalToken === INTERNAL);
     // Origin/keypair are internal-only, like the non-impersonated
     // flag: user code constructing an Actor directly always gets an
     // asserted-sender impersonated actor, never a forged signed one.
     const origin =
-      internalToken === INTERNAL && !this.impersonated
+      internalToken === INTERNAL && !this.#impersonated
         ? internalOpts?.origin
         : undefined;
-    this.origin =
+    this.#origin =
       origin === 'signed' && internalOpts?.keypair
         ? 'signed'
         : origin === 'ephemeral'
           ? 'ephemeral'
-          : this.impersonated
+          : this.#impersonated
             ? 'impersonated'
             : 'ephemeral';
-    if (this.origin === 'signed') this.#keypair = internalOpts!.keypair!;
-    this.signed = this.origin === 'signed';
+    if (this.#origin === 'signed') this.#keypair = internalOpts!.keypair!;
+    this.#signed = this.#origin === 'signed';
+    Object.defineProperties(this, {
+      address: { enumerable: true, configurable: false, get: () => this.#address },
+      impersonated: { enumerable: true, configurable: false, get: () => this.#impersonated },
+      origin: { enumerable: true, configurable: false, get: () => this.#origin },
+      signed: { enumerable: true, configurable: false, get: () => this.#signed },
+    });
+    registerSdkActor(this, fork);
+    Object.freeze(this);
   }
 
   /**
@@ -2477,7 +2537,15 @@ export class Actor {
    * (result attached) when Move aborts; RPC/validation errors propagate.
    */
   async execute(tx: any, opts?: ExecuteOptions, internalToken?: symbol): Promise<any> {
-    const fork = this.fork;
+    // Brand check: a prototype-forged Actor (Object.create) carries
+    // no registered provenance and must not execute as SDK evidence.
+    if (!isSdkActor(this)) {
+      throw new Error(
+        'SuiForge: Actor.execute called on a non-SDK actor object — ' +
+          'obtain actors via fork.as()/ephemeral()/signedActor()',
+      );
+    }
+    const fork = this.#fork;
     // Phase is bound at SUBMISSION, before any await and before
     // enqueueing on the fork operation lock. Sampling
     // fork.currentPhase after prepare/RPC — or at lock acquisition,
@@ -2514,7 +2582,7 @@ export class Actor {
     internalToken: symbol | undefined,
     phase: Phase,
   ): Promise<any> {
-    const fork = this.fork;
+    const fork = this.#fork;
     let bytes: Uint8Array;
     let bytesSender: string | undefined;
     let bytesGasOwner: string | undefined;
@@ -2636,6 +2704,7 @@ export class Actor {
         undefined,
         {
           phase,
+          _internal: INTERNAL,
           sender: effectiveSender,
           impersonated: true,
           executionTier: 'asserted-sender-impersonation',
@@ -2701,6 +2770,14 @@ export class Actor {
       }
       signedSignature = signature;
     }
+    // F3: journal the submitted signature + tx-bytes hash so the
+    // real-signed-tx tier is verifiable evidence, not a string claim.
+    const signedProof = signedSignature
+      ? {
+          signature: signedSignature,
+          txBytesHash: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+        }
+      : {};
     // Definite pre-send refusal (no transport at all): nothing was
     // submitted, so no ambiguous-submission taint below.
     if (
@@ -2774,6 +2851,7 @@ export class Actor {
               ...(signedSignature
                 ? { signatureScheme: 'ed25519' as const, signer: this.address }
                 : {}),
+              ...signedProof,
               status: lateAbort ? 'abort' : 'success',
               ...(viaCustomClient ? { customClient: true } : {}),
               ...provenanceFromTxData(txData),
@@ -2850,6 +2928,7 @@ export class Actor {
           ...(signedSignature
             ? { signatureScheme: 'ed25519' as const, signer: this.address }
             : {}),
+          ...signedProof,
           status: 'error',
           ...(viaCustomClient ? { customClient: true } : {}),
           ...provenanceFromTxData(txData),
@@ -2891,7 +2970,7 @@ export class Actor {
         signal.kind,
         `${signal.kind}: transitive dependence proven post-execution — ` +
           signal.evidence.join('; '),
-        { phase },
+        { phase, _internal: INTERNAL },
       );
     }
     let dependencyProvenance: DependencyProvenance | undefined;
@@ -2914,7 +2993,7 @@ export class Actor {
           `dependency-unknown: called package ${s.calledPackage} linkage ` +
             `reaches ${s.dependency} (${s.kind} capability) — whether this ` +
             'execution took that path is unproven, so the stamp caps at YELLOW',
-          { phase },
+          { phase, _internal: INTERNAL },
         );
       }
     }
@@ -2937,6 +3016,7 @@ export class Actor {
         ...(signedSignature
           ? { signatureScheme: 'ed25519' as const, signer: this.address }
           : {}),
+        ...signedProof,
         status: abort ? 'abort' : 'success',
         ...(viaCustomClient ? { customClient: true } : {}),
         ...provenanceFromTxData(txData),
@@ -2981,7 +3061,7 @@ export class Actor {
       let ownerNorm: string | undefined;
       try { ownerNorm = normalizeAddress(presetGasOwner); } catch { ownerNorm = undefined; }
       if (ownerNorm !== this.address) {
-        this.fork.logTaint(
+        this.#fork.logTaint(
           'execute',
           `impersonated execute gas-owner ${presetGasOwner} (sponsored tx, actor ${this.address})`,
           { phase, _internal: INTERNAL },
@@ -2994,7 +3074,7 @@ export class Actor {
     const presetPrice = data?.gasData?.price;
     if (presetPrice === null || presetPrice === undefined) {
       tx.setGasPrice(
-        opts?.gasPrice ?? defaultGasPriceForNetwork(this.fork.network),
+        opts?.gasPrice ?? defaultGasPriceForNetwork(this.#fork.network),
       );
     }
     const presetBudget = data?.gasData?.budget;
@@ -3012,7 +3092,7 @@ export class Actor {
       const allCoins =
         internalToken === INTERNAL && opts?._gasCoins
           ? opts._gasCoins
-          : await selectGasCoins(this.fork, this.address);
+          : await selectGasCoins(this.#fork, this.address);
       // Gas-coin/input collision: an object already used as a PTB input
       // (resolved or bare tx.object(id)) cannot also be gas payment.
       const usedAsInput = inputObjectIds(data);
@@ -3036,7 +3116,7 @@ export class Actor {
       let addressBalance = 0n;
       let totalFunds = coinTotal;
       try {
-        const total = await fetchBalance(this.fork, this.address, SUI_COIN_TYPE);
+        const total = await fetchBalance(this.#fork, this.address, SUI_COIN_TYPE);
         if (total > allCoinTotal) {
           addressBalance = total - allCoinTotal;
           totalFunds = coinTotal + addressBalance;
@@ -3109,7 +3189,7 @@ export class Actor {
         // when we can price the preset coins, else use the default.
         let budget = DEFAULT_GAS_BUDGET;
         try {
-          const coins = await selectGasCoins(this.fork, this.address);
+          const coins = await selectGasCoins(this.#fork, this.address);
           const byId = new Map(coins.map((c) => [c.objectId, c.balance]));
           let total = 0n;
           let priced = 0;
@@ -3136,7 +3216,7 @@ export class Actor {
     // the gRPC client (Gate0 S6a), so no {client} is passed. Foreign
     // tx-like builders without addBuildPlugin skip resolution.
     if (opts?.resolveObjects !== false) {
-      resolveUnresolvedObjects(this.fork, tx, {
+      resolveUnresolvedObjects(this.#fork, tx, {
         mutable: opts?.mutableObjects ?? true,
         _phase: phase,
       });
@@ -3285,6 +3365,8 @@ export class Fork {
   #unseededReads = new Map<string, UnseededReadWarning>();
   #dynamicFieldLimits = new Map<string, DynamicFieldLimitHit>();
   #unknownSeedStatusReads = new Map<string, UnknownSeedStatusRead>();
+  /** 08L6 latch: a provenance tracking hook failed; never clears. */
+  #trackingFailures: string[] = [];
 
   constructor(opts: ForkOptions) {
     // Hard safety rail first: never hold a client pointed at non-loopback.
@@ -3356,7 +3438,7 @@ export class Fork {
           'capped at YELLOW (rerun with the stock client for GREEN)',
         undefined,
         undefined,
-        { customClient: true },
+        { customClient: true, _internal: INTERNAL },
       );
     } else {
       this.#client = new SuiGrpcClient({
@@ -3374,6 +3456,7 @@ export class Fork {
     // stock recreation after engine restart are seen by instrumented
     // paths without any public read surface on the Fork.
     registerForkClient(this, () => this.#client);
+    registerSdkFork(this);
   }
 
   /**
@@ -3418,7 +3501,7 @@ export class Fork {
         'stock client for GREEN)',
       undefined,
       undefined,
-      { customClient: true },
+      { customClient: true, _internal: INTERNAL },
     );
   }
 
@@ -3450,7 +3533,7 @@ export class Fork {
         'Actor.execute for GREEN)',
       undefined,
       undefined,
-      { customClient: true },
+      { customClient: true, _internal: INTERNAL },
     );
     return this.#client;
   }
@@ -3488,6 +3571,15 @@ export class Fork {
     return this.engine?.resolvedBinary ?? this.lastResolved;
   }
 
+  /**
+   * Append a journal entry. SDK-internal entries (token-gated) are
+   * stamped provenance:'sdk'. Public calls are author-asserted
+   * (provenance:'author', authorAsserted:true): the stamp caps at
+   * YELLOW and never counts them as proven exploit steps or neutral
+   * evidence (0.1.6 High1) — manual logging remains available to
+   * disclose privilege the SDK cannot see, but it cannot mint clean
+   * evidence. Use kind 'note' for free-form author notes.
+   */
   logJournal(
     kind: string,
     detail: string,
@@ -3536,6 +3628,8 @@ export class Fork {
       at: nowIso(),
       phase: entryPhase,
       seq: this.#seqCounter++,
+      provenance: internal ? 'sdk' : 'author',
+      authorAsserted: !internal,
     };
     const phaseSeq = this.#lastTransitionSeqByPhase[entryPhase];
     if (phaseSeq !== null) entry.phaseSeq = phaseSeq;
@@ -3564,6 +3658,10 @@ export class Fork {
     if (typeof e.signed === 'boolean') entry.signed = e.signed;
     if (e.signatureScheme === 'ed25519') entry.signatureScheme = 'ed25519';
     if (typeof e.signer === 'string') entry.signer = e.signer;
+    // Signed-tier proof + expiration are SDK-produced evidence only.
+    if (internal && typeof e.signature === 'string') entry.signature = e.signature;
+    if (internal && typeof e.txBytesHash === 'string') entry.txBytesHash = e.txBytesHash;
+    if (internal && typeof e.expiration === 'string') entry.expiration = e.expiration;
     if (typeof e.customClient === 'boolean') entry.customClient = e.customClient;
     if (e.status === 'success' || e.status === 'abort' || e.status === 'error') {
       entry.status = e.status;
@@ -3658,12 +3756,15 @@ export class Fork {
       );
     }
     const entryPhase = phaseOpt ?? this.#currentPhase;
+    const internal = opts?._internal === INTERNAL;
     const entry: TaintEntry = {
       kind,
       phase: entryPhase,
       detail,
       at: nowIso(),
       seq: this.#seqCounter++,
+      provenance: internal ? 'sdk' : 'author',
+      authorAsserted: !internal,
     };
     const taintPhaseSeq = this.#lastTransitionSeqByPhase[entryPhase];
     if (taintPhaseSeq !== null) entry.phaseSeq = taintPhaseSeq;
@@ -3746,10 +3847,8 @@ export class Fork {
     this.#knownSeededAddresses.add(normalizeAddress(address));
     // Reentrant + bound phase: deal must not re-sample currentPhase
     // (a flip while ephemeral was queued would downgrade/upgrade it).
-    await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
-    this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, undefined, undefined, { phase, _internal: INTERNAL });
-    return new Actor(this, address, false, INTERNAL);
-    this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, undefined, undefined, { phase });
+    const dealDigest = await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
+    this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, dealDigest, undefined, { phase, _internal: INTERNAL });
     return new Actor(this, address, false, INTERNAL, { origin: 'ephemeral' });
   }
 
@@ -3788,13 +3887,13 @@ export class Fork {
     }
     const keypair = Ed25519Keypair.generate();
     const address = normalizeAddress(keypair.toSuiAddress());
-    await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
+    const dealDigest = await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
     this.logJournal(
       'signed-ephemeral',
       `signed-ephemeral ${address} (fresh Ed25519 keypair) funded from whale ${this.whale}`,
+      dealDigest,
       undefined,
-      undefined,
-      { phase },
+      { phase, _internal: INTERNAL },
     );
     return new Actor(this, address, false, INTERNAL, {
       origin: 'signed',
@@ -3831,6 +3930,9 @@ export class Fork {
     this.logJournal(
       'signed-actor',
       `signed-actor ${address} (real Ed25519 keypair held by author)`,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
     );
     return new Actor(this, address, false, INTERNAL, {
       origin: 'signed',
@@ -4586,6 +4688,7 @@ export class Fork {
       unseededReads: [...this.#unseededReads.values()].map((w) => ({ ...w })),
       dynamicFieldLimits: [...this.#dynamicFieldLimits.values()].map((w) => ({ ...w })),
       unknownSeedStatusReads: [...this.#unknownSeedStatusReads.values()].map((w) => ({ ...w })),
+      trackingFailures: [...this.#trackingFailures],
     });
     return Object.freeze({
       ...snap,
@@ -4599,6 +4702,35 @@ export class Fork {
       unknownSeedStatusReads: Object.freeze(snap.unknownSeedStatusReads.map((w) => Object.freeze({ ...w }))) as UnknownSeedStatusRead[],
       warnings: Object.freeze([...snap.warnings]) as string[],
     });
+  }
+
+  /**
+   * 08L6: record that provenance tracking itself failed (a hook
+   * threw). Latched in stateCompleteness and journalled as
+   * 'tracking-failed' (stamp caps YELLOW) instead of silently
+   * under-reporting completeness. Never throws.
+   */
+  noteTrackingFailure(source: string, err?: unknown): void {
+    const detail =
+      `tracking-failed source=${String(source).replace(/\s+/g, ' ')}` +
+      (err !== undefined
+        ? ` error=${(err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 200)}`
+        : '');
+    if (!this.#trackingFailures.includes(detail)) {
+      this.#trackingFailures.push(detail);
+    }
+    try {
+      this.logJournal('tracking-failed', detail, undefined, undefined, {
+        _internal: INTERNAL,
+      });
+    } catch {
+      // Latch above is the record; journal failure cannot be journalled.
+    }
+  }
+
+  /** True once any provenance tracking hook has failed this run. */
+  get trackingFailed(): boolean {
+    return this.#trackingFailures.length > 0;
   }
 
   #recordUnseededRead(
@@ -4629,7 +4761,7 @@ export class Fork {
       `${id.address ? `address=${id.address} ` : ''}` +
       `${id.objectId ? `objectId=${id.objectId} ` : ''}` +
       `seedStatus=${seedStatus} — ${detail}`;
-    this.logJournal('unseeded-read', line);
+    this.logJournal('unseeded-read', line, undefined, undefined, { _internal: INTERNAL });
     if (warn) process.stderr.write(`WARNING: STATE_COMPLETENESS ${line}\n`);
   }
 
@@ -4731,7 +4863,7 @@ export class Fork {
     });
     const line =
       `dynamic-field-limit kind=${kind} ${parent ? `parent=${parent} ` : ''}— ${detail}`;
-    this.logJournal('dynamic-field-limit', line);
+    this.logJournal('dynamic-field-limit', line, undefined, undefined, { _internal: INTERNAL });
     process.stderr.write(`WARNING: STATE_COMPLETENESS ${line}\n`);
   }
 
@@ -4814,11 +4946,11 @@ export class Fork {
         'it may legitimately hold nothing; seed-bounded reads of it ' +
         'prove nothing. Remedy: re-pin to a recent checkpoint or ' +
         'seed specific object IDs (seedObjects) instead of addresses';
-      this.logJournal('seed-check', detail);
+      this.logJournal('seed-check', detail, undefined, undefined, { _internal: INTERNAL });
       process.stderr.write(`WARNING: ${detail}\n`);
     }
     if (bad.length === 0 && checks.length > 0) {
-      this.logJournal('seed-check', `seed-check: ${checks.length} seeded address(es) enumerated non-empty`);
+      this.logJournal('seed-check', `seed-check: ${checks.length} seeded address(es) enumerated non-empty`, undefined, undefined, { _internal: INTERNAL });
     }
     if (opts?.strict && bad.length > 0) {
       throw new SeedIntegrityError(
@@ -5257,6 +5389,9 @@ export class Fork {
     this.logJournal(
       'close',
       this.engine ? 'close (stopping owned engine)' : 'close (attach mode, fork left running)',
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
     );
     if (this.engine) await this.engine.stop();
   }
@@ -5546,8 +5681,8 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       binarySource: opts.binarySource,
       binarySha256: opts.binarySha256,
     });
-    fork.logJournal('attach', `attach rpcUrl=${opts.rpcUrl} network=${network}`);
-    fork.logJournal('attach', `attach rpcUrl=${fork.rpcUrl}`);
+    fork.logJournal('attach', `attach rpcUrl=${opts.rpcUrl} network=${network}`, undefined, undefined, { _internal: INTERNAL });
+    fork.logJournal('attach', `attach rpcUrl=${fork.rpcUrl}`, undefined, undefined, { _internal: INTERNAL });
     return fork;
   }
 
@@ -5669,9 +5804,12 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       'create',
       `create rpcUrl=${engine.rpcUrl} network=${network} checkpoint=${status.checkpoint} ` +
         `forkedAtCheckpoint=${status.forkedAtCheckpoint} epoch=${status.epoch}`,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
     );
   } else {
-    fork.logJournal('create', `create rpcUrl=${engine.rpcUrl} network=${network} (engine not started)`);
+    fork.logJournal('create', `create rpcUrl=${engine.rpcUrl} network=${network} (engine not started)`, undefined, undefined, { _internal: INTERNAL });
   }
   return fork;
 }

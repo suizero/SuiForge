@@ -427,7 +427,7 @@ export async function fetchObjects(
   // STATE_COMPLETENESS: missing reads of unseeded ids are tracked on
   // the fork (present objects are lazy-fetched/authoritative).
   for (const m of missing) {
-    try { forkOrClient?.noteObjectReadMissing?.(m.objectId); } catch { /* tracking never breaks a read */ }
+    try { forkOrClient?.noteObjectReadMissing?.(m.objectId); } catch (e) { try { forkOrClient?.noteTrackingFailure?.('objects.noteObjectReadMissing', e); } catch { /* never breaks a read */ } }
   }
   return { objects, missing };
 }

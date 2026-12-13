@@ -598,7 +598,7 @@ async function expectObjectImpl(
     obj = await fetchObject(fork, id);
   } catch (err) {
     // STATE_COMPLETENESS: missing-object read tracked on the fork.
-    try { fork?.noteObjectReadMissing?.(id); } catch { /* tracking only */ }
+    try { fork?.noteObjectReadMissing?.(id); } catch (e) { try { fork?.noteTrackingFailure?.('runner.noteObjectReadMissing', e); } catch { /* latch is best-effort on foreign forks */ } }
     throw err;
   }
   let ok: boolean;

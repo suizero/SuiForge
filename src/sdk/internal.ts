@@ -262,3 +262,42 @@ export function clientOfForkOrClient(forkOrClient: any): any {
   }
   return forkOrClient?.client ?? forkOrClient;
 }
+
+// ---------------------------------------------------------------------------
+// Actor/Fork brand registry (0.1.6 High2)
+//
+// Duck-typed actor/fork shapes must not inherit SDK provenance claims.
+// Real Actor/Fork instances register here at construction (WeakMap/
+// WeakSet keyed by identity — no property reflection reaches it, and
+// this module is not exported). Publish/upgrade consult the brand:
+// a foreign actor's impersonation state is unknown, so it is graded
+// as asserted-sender (tainted), never as permissionless evidence.
+// ---------------------------------------------------------------------------
+
+const sdkActors = new WeakMap<object, object>(); // actor -> its Fork
+const sdkForks = new WeakSet<object>();
+
+export function registerSdkActor(actor: object, fork: object): void {
+  sdkActors.set(actor, fork);
+}
+export function isSdkActor(actor: unknown): boolean {
+  return (
+    actor !== null &&
+    (typeof actor === 'object' || typeof actor === 'function') &&
+    sdkActors.has(actor as object)
+  );
+}
+/** The Fork a real SDK Actor belongs to, else undefined. */
+export function forkOfSdkActor(actor: unknown): object | undefined {
+  return isSdkActor(actor) ? sdkActors.get(actor as object) : undefined;
+}
+export function registerSdkFork(fork: object): void {
+  sdkForks.add(fork);
+}
+export function isSdkFork(fork: unknown): boolean {
+  return (
+    fork !== null &&
+    (typeof fork === 'object' || typeof fork === 'function') &&
+    sdkForks.has(fork as object)
+  );
+}

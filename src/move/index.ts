@@ -61,7 +61,7 @@ import {
   executeAtBoundPhase,
   runForkOperation,
 } from '../sdk/internal.js';
-import { INTERNAL } from '../sdk/internal.js';
+import { INTERNAL, forkOfSdkActor, isSdkActor, isSdkFork } from '../sdk/internal.js';
 import {
   guardGitDependencies,
   hasMoveToml,
@@ -103,7 +103,13 @@ export interface MoveFork {
     detail: string,
     digest?: string,
     gasUsed?: string,
-    extra?: { phase?: 'setup' | 'exploit'; _internal?: symbol },
+    extra?: {
+      phase?: 'setup' | 'exploit';
+      _internal?: symbol;
+      sender?: string;
+      impersonated?: boolean;
+      status?: 'success' | 'abort' | 'error';
+    },
   ) => void;
   logTaint?: (kind: any, detail: string, opts?: { phase?: 'setup' | 'exploit'; _internal?: symbol }) => void;
   status?: () => Promise<any>;
@@ -1029,12 +1035,39 @@ function journal(
   detail: string,
   digest?: string,
   phase?: 'setup' | 'exploit',
-): void {
+  extra?: { sender?: string; impersonated?: boolean; status?: 'success' | 'abort' | 'error' },
+): boolean {
   try {
-    fork?.logJournal?.(kind, detail, digest, undefined, phase ? { phase, _internal: INTERNAL } : undefined);
+    fork?.logJournal?.(kind, detail, digest, undefined, {
+      ...(phase ? { phase } : {}),
+      ...extra,
+      _internal: INTERNAL,
+    });
+    return true;
   } catch {
-    // Journaling must never fail a publish that already executed.
+    return false;
   }
+}
+
+/** Brand/provenance grading for publish actors (0.1.6 High2/08L6). */
+function actorProvenance(
+  fork: MoveFork | null,
+  actor: MoveActor,
+): { impersonated: boolean; foreign: boolean } {
+  if (isSdkActor(actor)) {
+    const actorFork = forkOfSdkActor(actor);
+    if (fork && isSdkFork(fork) && actorFork !== (fork as unknown as object)) {
+      throw new Error(
+        'SuiForge publishPackage: actor belongs to a different Fork ' +
+          'than the fork argument — refusing to journal publish ' +
+          'provenance on one fork for execution on another',
+      );
+    }
+    return { impersonated: actor.impersonated !== false, foreign: false };
+  }
+  // Foreign/duck-typed actor: impersonation state is unverifiable,
+  // so it grades as asserted-sender, never permissionless evidence.
+  return { impersonated: true, foreign: true };
 }
 
 
@@ -1326,7 +1359,17 @@ async function publishPackageLocked(
     }
   }
 
-  journal(
+  const provenance = actorProvenance(fork, actor);
+  if (provenance.foreign && typeof fork?.logTaint === 'function') {
+    fork.logTaint(
+      'execute',
+      `impersonated execute as ${actor.address} (publishPackage with ` +
+        'foreign/non-SDK actor — impersonation state unverifiable, ' +
+        'graded asserted-sender)',
+      { phase: phase ?? 'setup', _internal: INTERNAL },
+    );
+  }
+  const journalled = journal(
     fork,
     'move-publish',
     `publishing ${basename(built.dir)} (${built.modules.length} module(s), ` +
@@ -1335,7 +1378,16 @@ async function publishPackageLocked(
       `as ${actor.address}`,
     undefined,
     phase,
+    { sender: actor.address, impersonated: provenance.impersonated },
   );
+  if (!journalled && typeof fork?.logJournal === 'function') {
+    // 08L6: pre-execute journal failure refuses — executing
+    // unjournalled would under-report provenance.
+    throw new Error(
+      'SuiForge publishPackage: pre-execute journal entry failed; ' +
+        'refusing to execute unjournalled. Nothing was submitted.',
+    );
+  }
 
   // Foreign-actor phase-flip guard: SDK Actors taint under the bound
   // phase via executeAtBoundPhase; a foreign MoveActor may not, so if
@@ -1409,6 +1461,7 @@ async function publishPackageLocked(
       ` publisher=${actor.address}`,
     digest,
     phase,
+    { sender: actor.address, impersonated: provenance.impersonated, status: 'success' },
   );
 
   const warnings: string[] = [];
@@ -1466,7 +1519,7 @@ async function publishPackageLocked(
         `${err instanceof Error ? err.message : String(err)}. ` +
         'The publish DID execute on the fork; do not retry it.';
       warnings.push(warning);
-      journal(fork, 'move-publish', warning, digest, phase);
+      journal(fork, 'move-publish', warning, digest, phase, { sender: actor.address, impersonated: provenance.impersonated, status: 'success' });
       recordPath = undefined;
     }
   }

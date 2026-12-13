@@ -1515,7 +1515,10 @@ async function cmdReport(ctx: Ctx, args: string[]): Promise<number> {
     });
   } catch (err) {    throw infra(`latest run record is unreadable (${recordPath}): ${(err as Error).message}`);
   }
-  const markdown = report.generateReport(record);
+  const markdown = report.generateReport(record, {
+    requireSigned: requireRaw !== undefined,
+    expectedFingerprint,
+  });
 
   const out = typeof flags.out === 'string' ? flags.out : undefined;
   if (out === '-') {

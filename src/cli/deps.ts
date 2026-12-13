@@ -352,7 +352,7 @@ export interface ReportModule {
     opts?: RecordSigningOptions,
   ): string;
   readRunRecord(path: string, opts?: VerifyRecordSignatureOptions): RunRecord;
-  generateReport(rec: RunRecord): string;
+  generateReport(rec: RunRecord, opts?: VerifyRecordSignatureOptions & { legacyStampPolicy?: 'cap-yellow' | 'as-recorded' }): string;
   recordSigningOptionsFromEnv(
     env?: Record<string, string | undefined>,
   ): RecordSigningOptions | undefined;

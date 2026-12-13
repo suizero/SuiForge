@@ -98,6 +98,9 @@ export interface StateCompleteness {
   unseededReads: UnseededReadWarning[];
   dynamicFieldLimits: DynamicFieldLimitHit[];
   unknownSeedStatusReads: UnknownSeedStatusRead[];
+  /** Tracking-hook failures (08L6): provenance tracking itself failed,
+   *  so completeness may be under-reported. Present only when non-empty. */
+  trackingFailures?: string[];
   /** Human-readable reasons the status is not 'seeded-enumerated'. */
   warnings: string[];
 }
@@ -112,6 +115,7 @@ export interface StateCompletenessInput {
   unseededReads?: readonly UnseededReadWarning[];
   dynamicFieldLimits?: readonly DynamicFieldLimitHit[];
   unknownSeedStatusReads?: readonly UnknownSeedStatusRead[];
+  trackingFailures?: readonly string[];
 }
 
 const normId = (v: unknown): string | null =>
@@ -229,6 +233,11 @@ export function deriveStateCompleteness(
   const unseededReads = dedupeWarnings(input.unseededReads);
   const dynamicFieldLimits = dedupeLimits(input.dynamicFieldLimits);
   const unknownSeedStatusReads = dedupeUnknown(input.unknownSeedStatusReads);
+  const trackingFailures = [...new Set(
+    (input.trackingFailures ?? []).filter(
+      (x): x is string => typeof x === 'string' && x !== '',
+    ),
+  )];
   const warnings: string[] = [];
 
   let seededAddressesEnumeratedNonEmpty: boolean | null = null;
@@ -304,7 +313,11 @@ export function deriveStateCompleteness(
     );
   }
 
+  for (const f of trackingFailures) {
+    warnings.push(`provenance tracking failed (${f}) — state completeness may be under-reported`);
+  }
   const concreteIncomplete =
+    trackingFailures.length > 0 ||
     seededAddressesEnumeratedNonEmpty === false ||
     seededObjectsVerified === false ||
     unseededReads.length > 0 ||
@@ -328,6 +341,7 @@ export function deriveStateCompleteness(
     unseededReads,
     dynamicFieldLimits,
     unknownSeedStatusReads,
+    ...(trackingFailures.length > 0 ? { trackingFailures } : {}),
     warnings,
   };
 }
@@ -349,6 +363,7 @@ export function stateCompletenessFromRecord(rec: unknown): StateCompleteness {
   const journal = Array.isArray(r.journal) ? r.journal : [];
   const journalReads: UnseededReadWarning[] = [];
   const journalLimits: DynamicFieldLimitHit[] = [];
+  const journalTrackingFailures: string[] = [];
   for (const raw of journal) {
     if (!raw || typeof raw !== 'object') continue;
     const e = raw as Record<string, unknown>;
@@ -377,6 +392,8 @@ export function stateCompletenessFromRecord(rec: unknown): StateCompleteness {
         at,
         count: 1,
       });
+    } else if (kind === 'tracking-failed') {
+      journalTrackingFailures.push(detail || 'tracking-failed');
     }
   }
   // Record manifest is authoritative; stored manifest only fills gaps
@@ -413,6 +430,10 @@ export function stateCompletenessFromRecord(rec: unknown): StateCompleteness {
     ],
     unknownSeedStatusReads:
       (stored.unknownSeedStatusReads as UnknownSeedStatusRead[]) ?? [],
+    trackingFailures: [
+      ...((stored.trackingFailures as string[]) ?? []),
+      ...journalTrackingFailures,
+    ],
   });
 }
 

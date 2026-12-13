@@ -63,7 +63,7 @@ import {
   executeAtBoundPhase,
   runForkOperation,
 } from '../sdk/internal.js';
-import { INTERNAL } from '../sdk/internal.js';
+import { INTERNAL, forkOfSdkActor, isSdkActor, isSdkFork } from '../sdk/internal.js';
 import {
   guardGitDependencies,
   hasMoveToml,
@@ -1217,17 +1217,17 @@ function journal(
   digest?: string,
   phase?: 'setup' | 'exploit',
   kind: string = 'move-upgrade',
-): void {
+  extra?: { sender?: string; impersonated?: boolean; status?: 'success' | 'abort' | 'error' },
+): boolean {
   try {
-    fork?.logJournal?.(
-      kind,
-      detail,
-      digest,
-      undefined,
-      phase ? { phase, _internal: INTERNAL } : undefined,
-    );
+    fork?.logJournal?.(kind, detail, digest, undefined, {
+      ...(phase ? { phase } : {}),
+      ...extra,
+      _internal: INTERNAL,
+    });
+    return true;
   } catch {
-    // Journaling must never fail an upgrade that already executed.
+    return false;
   }
 }
 
@@ -1517,7 +1517,25 @@ async function upgradePackageLocked(
       // surface its own clear error if the actor cannot pay.
     }
   }
-  journal(
+  const sdkActor = isSdkActor(actor);
+  if (sdkActor && fork && isSdkFork(fork) &&
+      forkOfSdkActor(actor) !== (fork as unknown as object)) {
+    throw new Error(
+      'SuiForge upgradePackage: actor belongs to a different Fork ' +
+        'than the fork argument — refusing mismatched provenance',
+    );
+  }
+  const actorImpersonated = sdkActor ? actor.impersonated !== false : true;
+  if (!sdkActor && typeof fork?.logTaint === 'function') {
+    fork.logTaint(
+      'execute',
+      `impersonated execute as ${actor.address} (upgradePackage with ` +
+        'foreign/non-SDK actor — impersonation state unverifiable, ' +
+        'graded asserted-sender)',
+      { phase: phase ?? 'setup', _internal: INTERNAL },
+    );
+  }
+  const journalled = journal(
     fork,
     `upgrading ${built.dir ? basename(built.dir) : basename(resolve(dir || '.'))} ` +
       `${previousLatestId} (original ${originalId}, cap ${upgradeCapId}, ` +
@@ -1525,7 +1543,15 @@ async function upgradePackageLocked(
       `compiler sui ${built.suiVersion ?? 'unknown'}) as ${actor.address}`,
     undefined,
     phase,
+    'move-upgrade',
+    { sender: actor.address, impersonated: actorImpersonated },
   );
+  if (!journalled && typeof fork?.logJournal === 'function') {
+    throw new Error(
+      'SuiForge upgradePackage: pre-execute journal entry failed; ' +
+        'refusing to execute unjournalled. Nothing was submitted.',
+    );
+  }
 
   // Foreign-actor phase-flip guard: SDK Actors taint under the bound
   // phase via executeAtBoundPhase; a foreign MoveActor may not, so if
@@ -1625,6 +1651,8 @@ async function upgradePackageLocked(
       `cap=${upgradeCapId} upgrader=${actor.address}`,
     digest,
     phase,
+    'move-upgrade',
+    { sender: actor.address, impersonated: actorImpersonated, status: 'success' },
   );
 
   let recordPath: string | undefined;

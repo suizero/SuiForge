@@ -312,6 +312,17 @@ export interface VerifyRecordSignatureOptions {
 export type WriteRunRecordOptions = RecordSigningOptions;
 export type ReadRunRecordOptions = VerifyRecordSignatureOptions;
 
+/** Options for generateReport (04L1/L2, 0.1.6). */
+export interface GenerateReportOptions extends VerifyRecordSignatureOptions {
+  /**
+   * Legacy (pre-hash-chain) record stamp policy. Default
+   * 'cap-yellow': an unverified-legacy record never renders GREEN.
+   * 'as-recorded' restores historical grading for a caller that has
+   * independently authenticated the legacy record out-of-band.
+   */
+  legacyStampPolicy?: 'cap-yellow' | 'as-recorded';
+}
+
 export interface RunRecord {
   /** Record schema version; absent = v0 (pre-Wave-7), still readable. */
   schemaVersion?: number;
@@ -627,6 +638,9 @@ export function hasPrivilegedExploitSteps(rec: RunRecord): boolean {
         ? { provenance: rec.testProvenance }
         : {}),
       ...(typeof rec?.attached === 'boolean' ? { attached: rec.attached } : {}),
+      // Only RED detection matters here; unknown-provenance YELLOW
+      // caps must not mask or invent privilege.
+      allowUnknownProvenance: true,
     },
   );
   return stamp.color === 'RED';
@@ -1900,8 +1914,8 @@ function integrityLine(v: RecordIntegrityVerification): string {
       'Record integrity: **unverified-legacy** — this record predates ' +
       'the hash-chain (pre-schema-v2) and carries no chain or digest, ' +
       'so edits to its journal/taint/pin/seed-manifest/tests cannot be ' +
-      'detected. The stamp above is graded exactly as before, but the ' +
-      'record itself is unverified; re-run with current suiforge for a ' +
+      'detected. The stamp above is capped at YELLOW (legacy records ' +
+      'never grade GREEN); re-run with current suiforge for a ' +
       'chain-verified record.'
     );
   }
@@ -1946,7 +1960,10 @@ function signatureLine(v: RecordSignatureVerification): string {
  * Render a run record as a submission-ready Markdown report.
  * Pure function of the record; identical input => identical output.
  */
-export function generateReport(rec: RunRecord): string {
+export function generateReport(
+  rec: RunRecord,
+  opts: GenerateReportOptions = {},
+): string {
   // Deep-snapshot through JSON first (when representable): the
   // integrity check, stamp, watermark, and rendering then all see
   // exactly one version of the record — a flipping getter cannot
@@ -1967,7 +1984,7 @@ export function generateReport(rec: RunRecord): string {
   }
   const integrity = verifyRecordIntegrity(rec);
   const integrityFailed = integrity.status === 'failed';
-  const signature = verifyRecordSignature(rec);
+  const signature = verifyRecordSignature(rec, opts);
   const signatureFailed = signature.status === 'failed';
   const recordFailed = integrityFailed || signatureFailed;
   // Snapshot every field exactly once and sanitise entry shapes: a
@@ -2070,17 +2087,16 @@ export function generateReport(rec: RunRecord): string {
   // stays a pure function of the record: regenerating next month neither
   // downgrades a fresh run nor upgrades a stale one. Records written
   // before pinTimestampMs existed regenerate YELLOW-unknown (fail-closed).
-  const schemaV1 =
-    typeof schemaVersionRaw === 'number' && schemaVersionRaw >= 1;
+  void schemaVersionRaw;
   // Actual forked-at only, any schema: `checkpoint` may be merely
   // the requested config pin (old writeRecord fell back to it).
   const forkedAt = typeof forkedAtRaw === 'number' ? forkedAtRaw : null;
+  // F4/04L1: seed manifest must be positively verified in every
+  // schema — a pre-v1 record omitting the flag is unknown, not clean.
   const manifestVerified =
     Array.isArray(seedAddressesRaw) &&
     Array.isArray(seedObjectsRaw) &&
-    (schemaV1
-      ? seedManifestVerifiedRaw === true
-      : seedManifestVerifiedRaw !== false);
+    seedManifestVerifiedRaw === true;
   const computedStamp = computeStamp(
     Array.isArray(taintRaw) ? taint : ('missing' as unknown as TaintEntry[]),
     {
@@ -2094,21 +2110,48 @@ export function generateReport(rec: RunRecord): string {
       requestedCheckpoint:
         typeof requestedCheckpointRaw === 'number' ? requestedCheckpointRaw : null,
       seedManifestVerified: manifestVerified,
-      engineBinaryPinned: derivedEnginePinned,
+      // No engine provenance = unknown = cap (never GREEN).
+      engineBinaryPinned: derivedEnginePinned ?? null,
       network: typeof networkRaw === 'string' ? networkRaw : null,
       // Wave 9: attached + per-test provenance when the record
       // carries them; absent (legacy record) grades as before and
       // is labelled unknown below — never silently upgraded.
-      ...(typeof attachedRaw === 'boolean' ? { attached: attachedRaw } : {}),
+      attached: typeof attachedRaw === 'boolean' ? attachedRaw : null,
       ...(hasProvenance
         ? { provenance: testProvenanceRaw as TestProvenance[] }
         : {}),
-      customClientUsed, // explicit false: unknown provenance must never grade GREEN (Wave 11 G3)
+      // Absent flag = unknown provenance = cap; journal evidence of
+      // custom-client use wins over a false/absent flag.
+      customClientUsed:
+        customClientUsed === true
+          ? true
+          : typeof customClientUsedRaw === 'boolean'
+            ? customClientUsedRaw
+            : null,
     },
   );
   // Integrity failure fails closed: RED + watermark, never a silent
   // GREEN/YELLOW regenerated from an edited record. Legacy records
   // keep their stamp exactly as before, marked unverified-legacy.
+  const legacyCapped: Stamp =
+    integrity.status === 'legacy' &&
+    opts.legacyStampPolicy !== 'as-recorded' &&
+    computedStamp.color === 'GREEN'
+      ? {
+          ...computedStamp,
+          color: 'YELLOW',
+          summary:
+            'unverified-legacy record (no integrity hash-chain) — ' +
+            'stamp capped at YELLOW; re-run with current suiforge ' +
+            'for a chain-verified record',
+          reasons: [
+            ...computedStamp.reasons,
+            'unverified-legacy record: integrity hash-chain absent, ' +
+              'so journal/taint/pin edits cannot be detected — ' +
+              'legacy records never grade GREEN',
+          ],
+        }
+      : computedStamp;
   const stamp: Stamp = recordFailed
     ? {
         ...computedStamp,
@@ -2133,7 +2176,7 @@ export function generateReport(rec: RunRecord): string {
           ...computedStamp.reasons,
         ],
       }
-    : computedStamp;
+    : legacyCapped;
   const watermarked = stamp.color === 'RED';
   const journalPrivilegedKinds = journal.flatMap((j) => {
     const kind = normalizeKind(j.kind);

@@ -45,9 +45,12 @@ import { isNetwork, type Network } from '../network.js';
 import {
   resolveRecordSigningKey,
   signerFingerprint,
+  verifyRecordIntegrity,
+  verifyRecordSignature,
   type RecordSignature,
   type RecordSigningOptions,
   type RunRecord,
+  type VerifyRecordSignatureOptions,
 } from '../report/index.js';
 import {
   computeStamp,
@@ -1346,6 +1349,15 @@ export function parseEvidenceBundle(text: string): EvidenceBundle {
  * `transactions` with txBytes when available; defaults are this
  * process's arch/platform, which the caller must not let silently
  * misdescribe a run from another machine.
+ *
+ * High4 (0.1.6): the record's integrity hash-chain and signature
+ * are verified BEFORE bundling — a tampered record is refused, not
+ * re-sealed (and never signed) into a verifying bundle. A legacy
+ * record with no chain is refused unless `allowLegacyRecord` is
+ * set, in which case attached/custom-client provenance is forced
+ * unknown so the bundle stamp caps at YELLOW. Signature policy
+ * (requireSigned / expectedFingerprint / expectedPublicKey) is
+ * enforced exactly as readRunRecord enforces it.
  */
 export function bundleFromRunRecord(
   rec: RunRecord,
@@ -1356,7 +1368,9 @@ export function bundleFromRunRecord(
     config?: unknown;
     transactions?: CreateEvidenceBundleInput['transactions'];
     useStoredStamp?: boolean;
-  } & EvidenceSigningOptions = {},
+    /** Bundle a pre-hash-chain legacy record (stamp capped YELLOW). */
+    allowLegacyRecord?: boolean;
+  } & EvidenceSigningOptions & VerifyRecordSignatureOptions = {},
 ): EvidenceBundle {
   const {
     arch,
@@ -1365,8 +1379,41 @@ export function bundleFromRunRecord(
     config,
     transactions,
     useStoredStamp,
+    allowLegacyRecord,
+    requireSigned,
+    expectedFingerprint,
+    expectedPublicKey,
     ...signing
   } = opts;
+  const integrity = verifyRecordIntegrity(rec);
+  if (integrity.status === 'failed') {
+    throw new Error(
+      'bundleFromRunRecord: record FAILED integrity verification — ' +
+        `${integrity.reasons.join('; ')}. Refusing to re-seal a ` +
+        'tampered record into an evidence bundle; re-run the PoC.',
+    );
+  }
+  const legacy = integrity.status === 'legacy';
+  if (legacy && !allowLegacyRecord) {
+    throw new Error(
+      'bundleFromRunRecord: record is unverified-legacy (no ' +
+        'integrity hash-chain) — refusing to bundle it as verified ' +
+        'evidence. Pass allowLegacyRecord: true to bundle it with ' +
+        'the stamp capped at YELLOW, or re-run with current suiforge.',
+    );
+  }
+  const signature = verifyRecordSignature(rec, {
+    requireSigned,
+    expectedFingerprint,
+    expectedPublicKey,
+  });
+  if (signature.status === 'failed') {
+    throw new Error(
+      'bundleFromRunRecord: record FAILED signature verification — ' +
+        `${signature.reasons.join('; ')}. Refusing to bundle/sign ` +
+        'a record whose signature does not verify.',
+    );
+  }
   return createEvidenceBundle(
     {
       runId: rec.id,
@@ -1415,9 +1462,10 @@ export function bundleFromRunRecord(
         ? { stamp: rec.stamp }
         : {}),
       provenance: {
-        attached: rec.attached ?? null,
+        // Legacy records: provenance forced unknown (YELLOW cap).
+        attached: legacy ? null : (rec.attached ?? null),
         isolationEnabled: rec.isolationEnabled ?? null,
-        customClientUsed: rec.customClientUsed ?? null,
+        customClientUsed: legacy ? null : (rec.customClientUsed ?? null),
         testProvenance: rec.testProvenance ?? null,
       },
       ...(transactions !== undefined ? { transactions } : {}),

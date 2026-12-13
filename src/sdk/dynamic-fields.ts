@@ -337,19 +337,19 @@ export async function listDynamicFields(
     cursor = nextCursor;
     if (limit !== undefined && fields.length >= limit) {
       if (hasNextPage) {
-        try { (fork as any)?.noteDynamicFieldLimit?.('limit', parent, `listDynamicFields limit=${limit} reached with more fields available (hasNextPage)`); } catch { /* tracking only */ }
+        try { (fork as any)?.noteDynamicFieldLimit?.('limit', parent, `listDynamicFields limit=${limit} reached with more fields available (hasNextPage)`); } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
       }
       break;
     }
     if (page === MAX_LIST_PAGES - 1) {
-      try { (fork as any)?.noteDynamicFieldLimit?.('page-cap', parent, `listDynamicFields stopped after ${MAX_LIST_PAGES} pages with more available`); } catch { /* tracking only */ }
+      try { (fork as any)?.noteDynamicFieldLimit?.('page-cap', parent, `listDynamicFields stopped after ${MAX_LIST_PAGES} pages with more available`); } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
       warnings.push(
         `listDynamicFields stopped after ${MAX_LIST_PAGES} pages with more ` +
           'available; result is truncated (pass cursor to continue)',
       );
     }
   }
-  try { (fork as any)?.noteDynamicFieldRead?.(parent, fields.length); } catch { /* tracking only */ }
+  try { (fork as any)?.noteDynamicFieldRead?.(parent, fields.length); } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
   return {
     fields,
     cursor,
@@ -698,7 +698,7 @@ export async function dynamicFieldClosure(
         warnings.filter((w) => /truncat|maxDepth|maxObjects/.test(w)).join('; ') ||
           'dynamicFieldClosure truncated',
       );
-    } catch { /* tracking only */ }
+    } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
   }
   return {
     seedObjects: [...seed],

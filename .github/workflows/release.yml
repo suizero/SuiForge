@@ -20,11 +20,6 @@ on:
         description: "Version to publish; must equal package.json version"
         type: string
         required: true
-      action:
-        description: "publish (default) or one-off deprecate of 0.0.0-stage/0.1.4"
-        type: choice
-        options: [publish, deprecate]
-        default: publish
 
 permissions:
   contents: read
@@ -36,7 +31,6 @@ concurrency:
 
 jobs:
   publish:
-    if: inputs.action == 'publish'
     name: pack, verify, publish with provenance
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -104,36 +98,3 @@ jobs:
       - name: Publish verified tarball with provenance
         run: npx --yes npm@latest publish ./suiforge-*.tgz --access public
 
-  deprecate:
-    # One-off: deprecate pre-0.1.6 versions using the trusted-publishing
-    # OIDC token exchange (same workflow file + environment as publish,
-    # so the npm trusted-publisher config matches). Removed after use.
-    if: inputs.action == 'deprecate'
-    name: deprecate 0.0.0-stage and 0.1.4
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: npm-publish
-    steps:
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-      - name: Exchange OIDC token and deprecate old versions
-        run: |
-          set -u
-          oidc=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" | jq -r .value)
-          resp=$(curl -s -w '\n%{http_code}' -X POST \
-            -H "Authorization: Bearer $oidc" \
-            https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/suiforge)
-          code=$(echo "$resp" | tail -1)
-          body=$(echo "$resp" | sed '$d')
-          echo "exchange HTTP $code"
-          token=$(echo "$body" | jq -r '.token // .access_token // empty')
-          if [ -z "$token" ]; then echo "exchange failed: $body"; exit 1; fi
-          echo "::add-mask::$token"
-          npm config set //registry.npmjs.org/:_authToken "$token"
-          rc=0
-          npm deprecate suiforge@0.0.0-stage "Name-reservation placeholder, not a release. Use suiforge@latest." || rc=1
-          npm deprecate suiforge@0.1.4 "Packaging defect: published without README/LICENSE. Upgrade to 0.1.6 (Node >=22)." || rc=1
-          exit $rc

@@ -30,9 +30,12 @@ export const MAX_TIMEOUT_MS = 86_400_000;
 export function assertTimeoutMs(
   value: number | undefined,
   label: string,
-  opts: { defaultMs: number; allowZeroDisable?: boolean },
+  opts: { defaultMs?: number; allowZeroDisable?: boolean } = {},
 ): number {
-  if (value === undefined) return opts.defaultMs;
+  if (value === undefined) {
+    if (opts.defaultMs === undefined) throw new Error(`SuiForge: ${label} is required`);
+    return opts.defaultMs;
+  }
   const zeroOk = opts.allowZeroDisable === true && value === 0;
   if (
     !zeroOk &&

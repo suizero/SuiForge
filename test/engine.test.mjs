@@ -87,7 +87,10 @@ test('assertLoopbackRpcAddr refuses non-loopback binds', () => {
 
 test('findBinary: explicit path and $SUIFORGE_ENGINE win; broken named binary -> null', () => {
   const dir = mkdtempSync(join(tmpdir(), 'suiforge-engine-test-'));
-  const fake = join(dir, 'sui-fork');
+  const fake = join(
+    dir,
+    process.platform === 'win32' ? 'sui-fork.exe' : 'sui-fork',
+  );
   writeFileSync(fake, '#!/bin/sh\necho sui-fork 1.85.3-test\n');
   chmodSync(fake, 0o755);
   const saved = process.env.SUIFORGE_ENGINE;
@@ -352,6 +355,7 @@ test('GAP 4: adopt + warp preserve pinTimestampMs/startedAt in state.json', asyn
 });
 
 test('stop() never drains the event loop silently (silent-0 regression)', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   // The engine child is unref'd (detached fork outlives `suiforge
   // start`); stop()'s grace timer was also unref'd, so awaiting stop
   // with nothing else pending drained the loop and the process exited

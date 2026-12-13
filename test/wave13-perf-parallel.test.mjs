@@ -35,6 +35,7 @@ const addr = (n) => '0x' + n.toString(16).padStart(64, '0');
 
 // ---- P-1 ---------------------------------------------------------------
 test('P-1: verified exec identity cache; swap and in-place rewrite still refused', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempDir(t);
   const bin = join(dir, 'sui-fork');
   writeFileSync(bin, '#!/bin/sh\necho ok-v1\nexit 0\n#' + 'x'.repeat(2 * 1024 * 1024));

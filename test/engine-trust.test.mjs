@@ -139,6 +139,8 @@ test('planted project binary: resolveBinary refuses, never executes', (t) => {
         home: join(project, 'no-home'),
         pathEnv: '',
         env: {},
+        platform: 'linux',
+        arch: 'x64',
       }),
     (err) =>
       err instanceof EngineTrustError &&
@@ -172,7 +174,15 @@ test('planted project binary: Engine.start refuses via threaded source, sentinel
 test('planted project binary: health board reports digest fail, does not execute', async (t) => {
   const project = tempDir(t);
   const sentinel = join(project, 'pwned');
-  writeExe(join(project, '.suiforge', 'bin', 'sui-fork'), sentinelScript(sentinel));
+  writeExe(
+    join(
+      project,
+      '.suiforge',
+      'bin',
+      process.platform === 'win32' ? 'sui-fork.exe' : 'sui-fork',
+    ),
+    sentinelScript(sentinel),
+  );
   const checks = await checkEngineHealth({
     cwd: project,
     home: join(project, 'no-home'),
@@ -191,7 +201,15 @@ test('planted project binary: health board reports digest fail, does not execute
 test('planted project binary: CLI doctor/engine status/status never execute it', async (t) => {
   const project = tempDir(t);
   const sentinel = join(project, 'pwned');
-  writeExe(join(project, '.suiforge', 'bin', 'sui-fork'), sentinelScript(sentinel));
+  writeExe(
+    join(
+      project,
+      '.suiforge',
+      'bin',
+      process.platform === 'win32' ? 'sui-fork.exe' : 'sui-fork',
+    ),
+    sentinelScript(sentinel),
+  );
   writeFileSync(
     join(project, 'suiforge.toml'),
     'network = "mainnet"\ncheckpoint = 354795672\nport = 19199\n',
@@ -259,7 +277,10 @@ test('explicit and env binaries run unverified-by-pin; sha256+source recorded', 
     'esac',
     '',
   ].join('\n');
-  const fake = writeExe(join(dir, 'my-sui-fork'), script);
+  const fake = writeExe(
+    join(dir, process.platform === 'win32' ? 'my-sui-fork.exe' : 'my-sui-fork'),
+    script,
+  );
 
   const explicit = resolveBinary(fake, { env: {} });
   assert.equal(explicit.source, 'explicit');
@@ -286,6 +307,11 @@ test('explicit and env binaries run unverified-by-pin; sha256+source recorded', 
     /invalid expected engine sha256/,
   );
 
+  // Resolve/sha assertions above are platform-independent and ran;
+  // executing the fixture needs a POSIX shebang interpreter.
+  if (process.platform === 'win32') {
+    return t.skip('shebang fixture is POSIX');
+  }
   const engine = new Engine({
     dataDir: join(dir, '.suiforge', 'data'),
     port: await freePort(),
@@ -318,6 +344,8 @@ test('ambient pin match passes; sidecar rules (absent ok, wrong refuses)', (t) =
     pathEnv: '',
     env: {},
     pins: pinsFor(script),
+    platform: 'linux',
+    arch: 'x64',
   };
   const resolved = resolveBinary(undefined, opts);
   assert.equal(resolved.path, planted);
@@ -362,6 +390,8 @@ test('no fallthrough: bad project binary refuses despite good PATH binary', (t) 
         pathEnv: pathDir,
         env: {},
         pins: pinsFor(goodScript),
+        platform: 'linux',
+        arch: 'x64',
       }),
     (err) => err instanceof EngineTrustError && err.source === 'project',
   );
@@ -378,6 +408,8 @@ test('relative PATH entry resolved absolute at discovery', (t) => {
     pathEnv: 'relbin',
     env: {},
     pins: pinsFor(script),
+    platform: 'linux',
+    arch: 'x64',
   });
   assert.equal(resolved.source, 'path');
   assert.equal(resolved.path, join(project, 'relbin', 'sui-fork'));
@@ -401,6 +433,8 @@ test(
       pathEnv: '',
       env: {},
       pins: pinsFor(script),
+      platform: 'linux',
+      arch: 'x64',
     };
     assert.throws(() => resolveBinary(undefined, opts), /is a symlink/);
 
@@ -427,6 +461,8 @@ test('home and PATH ambient mismatch refused with remedy', (t) => {
         home,
         pathEnv: '',
         env: {},
+        platform: 'linux',
+        arch: 'x64',
       }),
     (err) =>
       err instanceof EngineTrustError &&
@@ -443,6 +479,8 @@ test('home and PATH ambient mismatch refused with remedy', (t) => {
         home: join(dir, 'no-home'),
         pathEnv: pathDir,
         env: {},
+        platform: 'linux',
+        arch: 'x64',
       }),
     (err) => err instanceof EngineTrustError && err.source === 'path',
   );
@@ -505,6 +543,7 @@ test('spawn error (bad interpreter) rejects, parent survives', async (t) => {
 });
 
 test('immediate-exit fake: rejects with code + log tail', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const script = [
     '#!/bin/sh',
     'case "$*" in',
@@ -571,6 +610,7 @@ test(
 );
 
 test('concurrent start() coalesced: single spawn, same pid', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempDir(t);
   const marker = join(dir, 'started');
   const counter = join(dir, 'counter');
@@ -599,6 +639,7 @@ test('concurrent start() coalesced: single spawn, same pid', async (t) => {
 });
 
 test('hung status bounded by startTimeoutMs', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const script = [
     '#!/bin/sh',
     'case "$*" in',
@@ -717,6 +758,8 @@ test('pullEngine: verified install + sidecar, version probed after verify', asyn
     pathEnv: '',
     env: {},
     pins: { 'linux-x64': pin },
+    platform: 'linux',
+    arch: 'x64',
   });
   assert.equal(resolved.pinned, true);
   assert.equal(resolved.source, 'project');

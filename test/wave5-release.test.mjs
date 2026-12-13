@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Transaction } from '@mysten/sui/transactions';
 import {
   Actor,
@@ -342,9 +342,9 @@ test('gap12: acceptance excluded from default discovery, explicit opt-in works',
   await writeFile(join(dir, 'tests', 'acceptance', 'example-b.fork.js'), 'export default async () => {};\n');
 
   const def = await discoverForkTests(join(dir, 'tests'));
-  assert.deepEqual(def.map((f) => f.split('/').at(-1)), ['smoke.fork.js']);
+  assert.deepEqual(def.map((f) => basename(f)), ['smoke.fork.js']);
   const root = await discoverForkTests(dir);
-  assert.deepEqual(root.map((f) => f.split('/').at(-1)), ['smoke.fork.js']);
+  assert.deepEqual(root.map((f) => basename(f)), ['smoke.fork.js']);
 
   const explicit = await discoverForkTests(join(dir, 'tests', 'acceptance'));
   assert.equal(explicit.length, 2);

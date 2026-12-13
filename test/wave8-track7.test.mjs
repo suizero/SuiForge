@@ -135,6 +135,7 @@ test('wave8: upgrade preflight rejects fake cap type; unreadable cap is null', a
 });
 
 test('wave8: buildPackage fallback drops only the named flag; strict output', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = mkdtempSync(join(tmpdir(), 'suiforge-w8-pkg-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'Move.toml'), '[package]\nname="x"\nedition="2024"\n');

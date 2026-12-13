@@ -92,15 +92,25 @@ test('healthy fake binary + free port: every check ok, stable names/order', asyn
     assert.equal(typeof c.ok, 'boolean', c.name);
     assert.equal(typeof c.detail, 'string', c.name);
     assert.ok(c.detail.length > 0, c.name);
-    assert.equal(c.ok, true, `${c.name}: ${c.detail}`);
+    // Windows: the shebang fixture cannot execute (native .exe engine
+    // required), so version checks must fail closed; every
+    // non-execution check still passes.
+    const expectOk =
+      process.platform !== 'win32' ||
+      (c.name !== 'version-runs' && c.name !== 'version-matches-pin');
+    assert.equal(c.ok, expectOk, `${c.name}: ${c.detail}`);
   }
   const m = byName(checks);
   // Explicit fake binary: digest check passes as user-named, source named.
   assert.equal(m['binary-digest'].ok, true);
   assert.match(m['binary-digest'].detail, /source=explicit/);
   assert.match(m['binary-digest'].detail, /sha256:[0-9a-f]{64}/);
-  assert.match(m['version-matches-pin'].detail, /1\.85\.3/);
-  assert.match(m['version-matches-pin'].detail, /mainnet-v1\.85\.3/);
+  if (process.platform === 'win32') {
+    assert.match(m['version-runs'].detail, /ENOENT/);
+  } else {
+    assert.match(m['version-matches-pin'].detail, /1\.85\.3/);
+    assert.match(m['version-matches-pin'].detail, /mainnet-v1\.85\.3/);
+  }
   assert.match(m.port.detail, new RegExp(`${port} is free`));
   assert.match(
     m.platform.detail,
@@ -154,6 +164,7 @@ test(
 );
 
 test('wrong version: --version runs but pin check fails with both versions', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const binaryPath = fakeBinary(t, { version: 'sui-fork 1.84.0-abcdef' });
   const m = byName(
     await checkEngineHealth({ binaryPath, port: await freePort() }),
@@ -165,6 +176,7 @@ test('wrong version: --version runs but pin check fails with both versions', asy
 });
 
 test('--version exiting non-zero: version-runs and pin fail', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const binaryPath = fakeBinary(t, { version: 'boom', versionExit: 3 });
   const m = byName(
     await checkEngineHealth({ binaryPath, port: await freePort() }),
@@ -175,6 +187,7 @@ test('--version exiting non-zero: version-runs and pin fail', async (t) => {
 });
 
 test('unparseable --version output fails the pin check', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const binaryPath = fakeBinary(t, { version: 'hello there' });
   const m = byName(
     await checkEngineHealth({ binaryPath, port: await freePort() }),
@@ -191,11 +204,13 @@ test('port held by a non-fork process fails the port check', async (t) => {
   const m = byName(await checkEngineHealth({ binaryPath, port }));
   assert.equal(m.port.ok, false);
   assert.match(m.port.detail, /non-fork process/);
-  // The rest of the board is unaffected.
-  assert.equal(m['version-matches-pin'].ok, true);
+  // The rest of the board is unaffected (on Windows the shebang
+  // fixture cannot run, so the pin check fails closed instead).
+  assert.equal(m['version-matches-pin'].ok, process.platform !== 'win32');
 });
 
 test('port held by a responding fork is ok (fork-owned)', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const binaryPath = fakeBinary(t, {
     statusJson: JSON.stringify({
       epoch: 812,
@@ -232,7 +247,9 @@ test('SUIFORGE_ENGINE is honoured when binaryPath is omitted', async (t) => {
   const m = byName(await checkEngineHealth({ port: await freePort() }));
   assert.equal(m['binary-exists'].ok, true);
   assert.match(m['binary-exists'].detail, /sui-fork/);
-  assert.equal(m['version-matches-pin'].ok, true);
+  // Env binary is honoured (exists/digest above); on Windows the
+  // shebang fixture cannot execute, so the pin check fails closed.
+  assert.equal(m['version-matches-pin'].ok, process.platform !== 'win32');
 });
 
 test('sniffBinaryFormat recognises ELF arch, scripts, and junk', async (t) => {

@@ -400,9 +400,14 @@ test('publishPackage preflight: default Pub.fork.toml planted link refuses pre-e
     readFileSync(join(pkg, 'Published.toml'), 'utf8'),
     '[published.mainnet]\n',
   );
+  // Restore cwd in the body, not only in t.after: on Windows the temp
+  // dir cleanup cannot delete the process cwd (EPERM), and hook order
+  // does not guarantee the restore runs first.
+  process.chdir(prevCwd);
 });
 
 test('buildPackage: corrupt-then-fail compiler is detected (hash check on error path)', async (t) => {
+  if (process.platform === 'win32') return t.skip('shebang fixture is POSIX; Windows requires native .exe engine/compiler');
   const dir = tempPackage(t);
   const corruptFail = mockSui(
     t,
@@ -671,7 +676,10 @@ test('pullEngine: linked destDir refused before any network', async (t) => {
   mkdirSync(outside);
   const dest = join(dir, 'bin');
   if (!link(t, outside, dest)) return;
-  await assert.rejects(pullEngine(dest), /symlink/);
+  await assert.rejects(
+    pullEngine(dest, { platform: 'linux', arch: 'x64' }),
+    /symlink/,
+  );
   assert.deepEqual(readdirSync(outside), []);
 });
 

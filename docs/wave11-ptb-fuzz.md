@@ -1,5 +1,11 @@
 # PTB fuzzer (Wave 11, Track J)
 
+> Internal wave-11 process doc: kept in the repository, not shipped
+> in the npm tarball. Canonical user docs: [exploit-reproduction.md](exploit-reproduction.md) and
+> [security-evidence.md](security-evidence.md). Import surface is
+> `suiforge/exploit` / `suiforge/evidence` (shipped since 0.1.6).
+
+
 By SuiZero. Structured, deterministic, seeded mutation fuzzing over
 Programmable Transaction Blocks, for execution against **locally forked
 state** — never mainnet.
@@ -135,8 +141,8 @@ translate the same way.
 
 ## Fences
 
-- No SDK/CLI export wiring in this track (coordinator phase): import
-  from `src/exploit/ptb-fuzz.ts` / `dist/exploit/ptb-fuzz.js` directly.
+- Export wiring landed with integration: import from
+  `suiforge/exploit` (shipped since 0.1.6).
 - Real-protocol fork demonstration is coordinator phase: inject
   `executorFromActor(fork.as(addr))` with an invariant oracle over fork
   state reads. Unit tests here use mock executors only and prove the

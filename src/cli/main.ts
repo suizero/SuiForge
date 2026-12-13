@@ -1,8 +1,8 @@
 /**
  * suiforge CLI.
  *
- * Commands: init, start, stop, status, warp, advance, test, run, report,
- * doctor, engine pull|status. Global --json on every command (stdout stays
+ * Commands: init, start, stop, status, warp, advance, test, run, publish,
+ * report, verify, doctor, engine pull|status. Global --json on every command (stdout stays
  * machine-parseable; the fidelity banner moves to stderr in JSON mode).
  *
  * Exit codes: 0 ok · 1 test/script failure · 2 usage (incl. bad config)
@@ -70,7 +70,7 @@ import {
   SafeWriteError,
 } from '../fs/safe-write.js';
 
-export const VERSION = '0.1.5';
+export const VERSION = '0.1.6';
 
 export const FIDELITY_BANNER =
   'Exact state, exact execution — not exact network, time, randomness, or economics.';
@@ -293,7 +293,11 @@ function engineConfig(
 ) {
   const c = loaded.config;
   return {
-    network: c.network,
+    // Config network is a raw string; semantic validation gates
+    // start/test/run/publish, while stop/status/doctor must tolerate
+    // an invalid value — pass undefined (engine default) there rather
+    // than laundering an unchecked string into the typed config.
+    network: isNetwork(c.network) ? c.network : undefined,
     checkpoint: c.checkpoint,
     port: loaded.port,
     dataDir: loaded.dataDir,
@@ -756,7 +760,7 @@ async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
       const sdk = await loadSdk();
       if (sdk.checkPinFreshness) {
         pinFreshness = await sdk.checkPinFreshness(cfg.checkpoint as number, {
-          network: cfg.network,
+          network: isNetwork(cfg.network) ? cfg.network : undefined,
           probeAddresses: cfg.seedAddresses,
           // Archive-provider override; validated https/loopback inside
           // checkPinFreshness, verdict marked endpoint-asserted.
@@ -810,7 +814,7 @@ async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
       const sdk = await loadSdk();
       const fork = await sdk.createFork({
         rpcUrl: engine.rpcUrl,
-        network: cfg.network,
+        network: isNetwork(cfg.network) ? cfg.network : undefined,
         ...(cfg.checkpoint != null ? { checkpoint: cfg.checkpoint } : {}),
         attachIdentityVerified: true,
         binaryPath: binary?.path,
@@ -1242,7 +1246,7 @@ async function acquireFork(ctx: Ctx): Promise<Acquired> {
       warnUnknown: UNKNOWN_MANIFEST_WARNING,
     });    const fork = await sdk.createFork({
       rpcUrl: engine.rpcUrl, // attach; SDK asserts loopback (mainnet refusal)
-      network: c.network,
+      network: isNetwork(c.network) ? c.network : undefined,
       ...(c.checkpoint != null ? { checkpoint: c.checkpoint } : {}),
       ...(actual ? { attachIdentityVerified: true } : {}),
       whale: c.whale,
@@ -1326,6 +1330,7 @@ async function acquireFork(ctx: Ctx): Promise<Acquired> {
     );
   }
   banner(ctx);
+  if (!isNetwork(c.network)) throw usage(`invalid network in config: ${c.network}`);
   const fork = await sdk.createFork({
     network: c.network,
     checkpoint: c.checkpoint,
@@ -1661,6 +1666,10 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
   }
 
   await signingOptions(ctx); // fail on broken signing config pre-run
+  // Trust boundary (docs/security.md): test files are imported and run
+  // in-process, unsandboxed, with full process privileges. Say so at
+  // runtime, not only in docs — a cloned repo's tests are code exec.
+  ctx.err('note: fork tests run in-process, unsandboxed, with full process privileges (docs/security.md)');
   const startedAt = new Date();
   const acq = await acquireFork(ctx);
   try {
@@ -1681,9 +1690,10 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
       strictIsolation: !acq.attached,
       ...(testTimeoutMs !== undefined ? { testTimeoutMs } : {}),
     });
-    const tests =
+    const tests: RunRecord['tests'] =
       results.length > 0
-        ? results
+        ? // Runner gasUsed may be bigint; the run record stores string|number.
+          results.map((r) => ({ ...r, gasUsed: r.gasUsed?.toString() }))
         : [{ name: '(discovery)', ok: false, detail: `no *.fork.js tests found in ${dirArg}` }];
     const { recordPath, reportPath, record, stampLine } = await writeRecord(
       ctx,
@@ -1699,8 +1709,8 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
     emit(
       ctx,
       [
-        ...(runner.formatResults
-          ? runner.formatResults(tests).split('\n')
+        ...(results.length > 0
+          ? runner.formatResults(results).split('\n')
           : tests.map((t) => `${t.ok ? '✓' : '✗'} ${t.name}${t.detail ? ` — ${t.detail}` : ''}`)),
         stampLine,
         signatureSummary(record).line,
@@ -1749,6 +1759,9 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
   const preLoaded = loadCtx(ctx);
   assertValidConfig(preLoaded.config, preLoaded.configPath); // warnings: acquireFork prints them
   await signingOptions(ctx); // fail on broken signing config pre-run
+  // Trust boundary (docs/security.md): the module is imported and run
+  // in-process, unsandboxed; top-level code executes on import.
+  ctx.err('note: run files execute in-process, unsandboxed, with full process privileges (docs/security.md)');
 
   let mod: { default?: unknown };
   try {

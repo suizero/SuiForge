@@ -1,5 +1,11 @@
 # Liquidation boundary finder (Wave 11, Track A)
 
+> Internal wave-11 process doc: kept in the repository, not shipped
+> in the npm tarball. Canonical user docs: [exploit-reproduction.md](exploit-reproduction.md) and
+> [security-evidence.md](security-evidence.md). Import surface is
+> `suiforge/exploit` / `suiforge/evidence` (shipped since 0.1.6).
+
+
 By SuiZero. Module: `src/exploit/boundary.ts` · Tests:
 `test/wave11-boundary.test.mjs` (18 tests, fully offline).
 
@@ -48,7 +54,7 @@ import {
   forkBoundaryHooks,
   boundaryStampCap,
   formatBoundaryResult,
-} from 'suiforge'; // coordinator wires the export; today: dist/exploit/boundary.js
+} from 'suiforge/exploit';
 
 const result = await findLiquidationBoundary({
   probe,                 // async (value, ctx) => ({ liquidatable, evidence? } | boolean)

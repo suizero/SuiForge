@@ -3255,6 +3255,16 @@ export async function pullEngine(
         `SuiForge: manifest list for ${ENGINE_IMAGE}:${tag} has no linux/${registryArch} image`,
       );
     }
+    // The digest is registry-supplied and interpolated into the next
+    // request URL path. The fetched manifest must still match the pin
+    // below, so this is defence in depth: only a canonical sha256
+    // digest may reach the URL, never an arbitrary path segment.
+    if (!/^sha256:[0-9a-f]{64}$/.test(entry.digest)) {
+      throw new Error(
+        `SuiForge: manifest list for ${ENGINE_IMAGE}:${tag} has a malformed ` +
+          `linux/${registryArch} digest; refusing to follow it`,
+      );
+    }
     ({ bytes: manifestBytes, json: manifest } = await fetchManifest(entry.digest));
   }
   const manifestDigest = sha256Digest(manifestBytes);

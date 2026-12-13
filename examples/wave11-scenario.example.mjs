@@ -11,10 +11,10 @@
 // Run after `npm run build`:
 //   node examples/wave11-scenario.example.mjs
 //
-// Fence: `suiforge/exploit` is not yet a package export, so this
-// imports the built module by relative path.
+// Imports the shipped `suiforge/exploit` export (in-repo this resolves
+// via package self-reference to dist/; build first).
 
-import { runScenario } from '../dist/exploit/scenario.js';
+import { runScenario } from 'suiforge/exploit';
 
 const ATTACKER = '0xattacker';
 const SUI = '0x2::sui::SUI';

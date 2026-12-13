@@ -24,7 +24,9 @@ drives `sources/counter.move` through:
 
 Executed green at 0.1.0 against checkpoint 354795672 (part of the 39/39
 real-fork e2e run; package ID and digests from that run are fork-local
-artifacts, not mainnet facts).
+artifacts, not mainnet facts). That is a historical measurement, not a
+current-version claim: the pin has aged out, so rerunning today means
+re-pinning fresh and re-seeding the actor.
 
 ## Prerequisites
 

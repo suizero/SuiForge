@@ -30,7 +30,7 @@ the dependence it cannot.
 | 9 | Dynamic-field helpers are bounded | By-name works; enumeration local-writes-only |
 | 10 | `deal` is a transfer with hard caps | Funding needs a seeded whale; bounds named |
 | 11 | Oracles measured, off-chain systems untested | Stale-price aborts expected; permissionless refresh live-run (Navi/Suilend), not universal |
-| 12 | Protocol depth is partial | 11 protocol proofs PASS; liquidation, flash loans, composability unproven |
+| 12 | Protocol depth is partial | 23 acceptance proofs PASS at their pins; manufactured liquidation execution and cross-protocol composability unproven |
 | 13 | Package linkage traps | Original vs latest ID; superseded packages abort |
 | 14 | Chain identity is mainnet's | Fork-built transactions are replay-shaped |
 | 15 | Platform and binary trust | Linux engine; ambient binaries fail closed; git deps fetch |
@@ -322,23 +322,36 @@ abort 6 epoch fence); Scallop deposit/withdraw sSUI @354859942
 (borrow abort 1025 stale oracle); Suilend obligation
 deposit/borrow 1 USDC/repay/withdraw oracle-clean via Pyth refresh
 @354861236; Aftermath 20/80 weighted AMM swap both ways @354860400;
-Cetus aggregator current SDK partner route @354860000. Not proven:
+Cetus aggregator current SDK partner route @354860000. Proven since
+(waves 11/12/12B, Dec 12-13, 23 acceptance dirs total): real Scallop
+flash loan (10 SUI exact, under-repay aborts); Navi liquidation
+boundary bracket, oracle-prologue borrow, and real-liquidation
+event-capture replay; Suilend liquidation replay + 30d-warp interest
+boundary; DeepBook market order / DEEP fee / self-match; Aftermath
+LP + multi-asset/stable swaps; Scallop borrow success via xOracle
+prologue; Cetus LP fee/reward accrual; aggregator 2-hop route. See
+tests/acceptance/README.md and docs/protocol-fidelity.md for pins and
+fences. Not proven:
 
 - Price impact, depth, and fees **at size**; tick-crossing swaps;
-  LP fee/reward accrual over time. Aggregator: the current SDK route
+  organic (non-manufactured) LP fee/reward accrual over real time.
+  Aggregator: the current SDK route
   passes and a stale-package route aborts cleanly (code 10
   `checked_package_version`, engine alive) — the earlier claim that
   the aggregator route crashed the engine silently (exit 13) was
   **not reproduced** on retry and is withdrawn as a current claim;
-  the historical exit remains unexplained. Multi-hop/multi-DEX
-  aggregator routes unproven.
-- Market/swap orders, DEEP-denominated fees, self-match prevention.
-- Liquidation, health-factor boundary, interest accrual under warp
-  (interest is time-coupled; warp moves Clock, not accrual reality);
-  Scallop borrow success.
-- Flash loans against a real lender: template + unit tests, zero
-  real-lender fork runs; cross-protocol flash-loan composability
-  likewise zero-run. Composability seed closure grows with every
+  the historical exit remains unexplained; it was later explained as
+  a Node unsettled-top-level-await drain in the SDK script, not an
+  engine crash (wave 12B). Multi-DEX aggregator routes and routes at
+  size unproven.
+- Manufactured liquidation *execution*: boundaries are exact and real
+  liquidation PTBs replay with identical event sequences, but driving
+  a healthy position liquidatable on-fork and executing the
+  liquidation remains fenced (price-validity vs interest-decay
+  timescales). Interest accrual under warp is time-coupled; warp
+  moves Clock, not accrual reality.
+- Cross-protocol flash-loan composability: zero-run (single-lender
+  flash loan is proven). Composability seed closure grows with every
   protocol added; PTB command caps bound single-transaction shapes.
 - Discovery depends on indexers/registries off-fork; IDs must be
   verified on-chain, never guessed.

@@ -435,8 +435,10 @@ export const FIDELITY_FOOTER: string = [
     'never "latest"; persistent multi-transaction local writes, each sealed ' +
     'in a local checkpoint; mainnet ownership/capability semantics given an ' +
     'asserted sender (impersonation skips signature verification only, input ' +
-    'checks are preserved); deterministic replay given checkpoint + seed ' +
-    'manifest + engine digest.',
+    'checks are preserved); deterministic replay of state transitions/' +
+    'balances given checkpoint + seed manifest + engine digest + the ' +
+    'same test code (incl. generated addresses/keys); fork-local ' +
+    'digests and fresh identities differ per run.',
   '',
   'Explicit non-guarantees:',
   '',

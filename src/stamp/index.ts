@@ -77,6 +77,7 @@
 //    and the summary, GREEN and YELLOW included. Omitting the journal
 //    entirely remains the documented legacy taint-only call.
 
+import { escapeMarkdownInline } from '../markdown.js';
 import { isNetwork, type Network } from '../network.js';
 
 export type StampColor = 'GREEN' | 'YELLOW' | 'RED';
@@ -3336,7 +3337,7 @@ export function formatStamp(stamp: Stamp): string {
         .filter((d): d is string => typeof d === 'string' && d.trim() !== '')
         .map((d) => d.replace(/\s+/g, ' ').trim())
     : [];
-  const head = `${STAMP_EMOJI[color]} ${color} — ${summary}`;
+  const head = `${STAMP_EMOJI[color]} ${color} — ${escapeMarkdownInline(summary)}`;
   const rawCounts =
     stamp !== null && typeof stamp === 'object'
       ? (stamp as unknown as Record<string, unknown>).counts
@@ -3373,7 +3374,7 @@ export function formatStamp(stamp: Stamp): string {
     head,
     ...(disclosure ? [`  - ${disclosure}`] : []),
     ...tierLines,
-    ...reasons.map((r) => `  - ${r}`),
-    ...disclosures.map((d) => `  ~ disclosure: ${d}`),
+    ...reasons.map((r) => `  - ${escapeMarkdownInline(r)}`),
+    ...disclosures.map((d) => `  ~ disclosure: ${escapeMarkdownInline(d)}`),
   ].join('\n');
 }

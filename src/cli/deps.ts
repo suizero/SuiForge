@@ -57,6 +57,8 @@ export interface EngineInstance {
   start(): Promise<ForkStatus>;
   stop(): Promise<void>;
   status(): Promise<ForkStatus>;
+  /** All balance entries for an address (SDK Fork.balances). */
+  balances?(address: string): Promise<{ coinType: string; balance: bigint }[]>;
   warp(seconds: number): Promise<{ digest?: string; status: ForkStatus }>;
   advanceCheckpoint(): Promise<ForkStatus>;
   isRunning(): Promise<boolean>;
@@ -374,6 +376,10 @@ export interface ReportModule {
   ): string;
   readRunRecord(path: string, opts?: VerifyRecordSignatureOptions): RunRecord;
   generateReport(rec: RunRecord, opts?: VerifyRecordSignatureOptions & { legacyStampPolicy?: 'cap-yellow' | 'as-recorded' }): string;
+  deriveTrackedBalances(
+    journal: readonly JournalEntry[],
+    currentBalances: ReadonlyMap<string, bigint>,
+  ): { address: string; coinType: string; before: string; after: string }[];
   recordSigningOptionsFromEnv(
     env?: Record<string, string | undefined>,
   ): RecordSigningOptions | undefined;
@@ -397,6 +403,8 @@ export interface RunnerModule {
     fork: unknown;
     isolation?: boolean;
     attached?: boolean;
+    strictIsolation?: boolean;
+    testTimeoutMs?: number;
   }): Promise<{ name: string; ok: boolean; detail?: string; gasUsed?: string | number; durationMs?: number; warning?: string; provenance?: TestProvenance }[]>;
   formatResults?(results: { name: string; ok: boolean; detail?: string }[]): string;
 }

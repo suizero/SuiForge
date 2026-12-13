@@ -34,6 +34,8 @@
 // string inputs are parsed exactly; grouping is done by string surgery,
 // never via Number, so >2^53 MIST values render digit-for-digit.
 
+import { sanitizeTerminalText } from '../markdown.js';
+
 export interface TraceOptions {
   /** Show full addresses/object ids instead of 0x1234…cdef shortening. */
   fullIds?: boolean;
@@ -1203,7 +1205,9 @@ export function formatTrace(result: unknown, opts: TraceOptions = {}): string {
     if (hidden > 0) lines.push(`  … and ${hidden} more`);
   }
 
-  return lines.join('\n');
+  // Terminal safety (04 L5): abort/event strings are attacker-
+  // influenced; strip ANSI/control/bidi spoofing and cap line length.
+  return sanitizeTerminalText(lines.join('\n'));
 }
 
 // ---------------------------------------------------------------------------

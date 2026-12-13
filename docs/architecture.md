@@ -173,9 +173,12 @@ Discovers `*.fork.js` / `*.fork.mjs` / `*.fork.ts` and runs them
 sequentially against one fork, forge-test style. Each module
 default-exports `async (fork, t) => {}` or exports a named `tests`
 array. Per-test isolation (snapshot before / revert after) is on by
-default when the fork supports it; a snapshot failure warns loudly and
-runs un-isolated, a revert failure fails the test (the fork may be
-polluted for everything after). Helpers (`t.assert`, `t.expectAbort`,
+default when the fork supports it and is fail-closed: a snapshot
+failure fails the test without running it (attached forks are the
+disclosed warn-and-run exception, stamp YELLOW), a revert failure
+fails the test and every remaining test is reported not-run, and
+each test body is bounded by a per-test timeout (default 10
+minutes, `--test-timeout-ms`). Helpers (`t.assert`, `t.expectAbort`,
 `t.expectEvent`, `t.expectBalance`, …) delegate to the SDK where
 available. Results carry duration and summed gas from journal entries.
 `.fork.ts` relies on Node's native type stripping (erasable syntax

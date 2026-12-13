@@ -119,8 +119,11 @@ Commands:
   status                fork status (exit 3 when not running)
   warp <seconds>        advance fork clock
   advance               advance one checkpoint
-  test [dir] [--no-isolation]
-                        run *.fork.js tests (default: tests/ or .)
+  test [dir] [--no-isolation] [--test-timeout-ms N]
+                        run *.fork.js tests (default: tests/ or .);
+                        isolation snapshot failure fails the test
+                        without running it (attached forks warn);
+                        per-test timeout default 600000ms, 0 disables
   publish <dir> --as <addr>
                         publish a Move package onto the fork (never mainnet)
   run <file>            run a module: export default async (fork) => {}
@@ -1383,6 +1386,60 @@ async function writeRecord(
     attached: acq.attached,
     provenance: testProvenance,
   });
+  // Snapshot completeness BEFORE balance reads below: fork.balances()
+  // is an instrumented read and must not add its own unseeded-read
+  // warnings to the record it is helping to substantiate.
+  const stateCompletenessSnapshot = acq.fork.stateCompleteness
+    ? JSON.parse(JSON.stringify(acq.fork.stateCompleteness))
+    : undefined;
+  const seedVerificationSnapshot = acq.fork.seedVerification
+    ? [...acq.fork.seedVerification]
+    : undefined;
+  // Tracked balances (04 M4): the CLI record must carry the impact
+  // evidence, not leave the report's balance table empty. When no
+  // test was reverted, current balances minus net journal movement
+  // give exact before/after per address+coin. After an isolation
+  // revert the state was restored, so that arithmetic would lie —
+  // balances stay unset and generateReport shows the labelled
+  // journal-derived net movement instead. Query failure likewise
+  // leaves balances unset (disclosed by that fallback), never
+  // fabricated.
+  let trackedBalances: RunRecord['balances'];
+  const anyReverted = testProvenance.some((t) => t.reverted);
+  if (!anyReverted && typeof acq.fork.balances === 'function') {
+    try {
+      const addresses = [
+        ...new Set(
+          journal.flatMap((j) =>
+            (Array.isArray(j.balanceChanges) ? j.balanceChanges : [])
+              .map((b) => (b as { address?: unknown })?.address)
+              .filter((a): a is string => typeof a === 'string' && a !== ''),
+          ),
+        ),
+      ].slice(0, 50);
+      const current = new Map<string, bigint>();
+      for (const address of addresses) {
+        const entries = await Promise.race([
+          acq.fork.balances(address),
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(
+              () => reject(new Error('balance query timed out')),
+              10_000,
+            ).unref?.(),
+          ),
+        ]);
+        for (const e of entries) {
+          if (typeof e?.coinType === 'string' && typeof e?.balance === 'bigint') {
+            current.set(`${address}\0${e.coinType}`, e.balance);
+          }
+        }
+      }
+      const derived = report.deriveTrackedBalances(journal, current);
+      if (derived.length > 0) trackedBalances = derived;
+    } catch {
+      trackedBalances = undefined;
+    }
+  }
   const testsWithStamps = tests.map((t, i) => ({
     ...t,
     provenance: testProvenance[i],
@@ -1414,10 +1471,8 @@ async function writeRecord(
     seedObjects: acq.seedObjects,
     seedManifestVerified: acq.seedManifestVerified,
     customClientUsed,
-    seedVerification: acq.fork.seedVerification ? [...acq.fork.seedVerification] : undefined,
-    stateCompleteness: acq.fork.stateCompleteness
-      ? JSON.parse(JSON.stringify(acq.fork.stateCompleteness))
-      : undefined,
+    seedVerification: seedVerificationSnapshot,
+    stateCompleteness: stateCompletenessSnapshot,
     requestedSeedAddresses: acq.loaded.config.seedAddresses,
     requestedSeedObjects: acq.loaded.config.seedObjects,
     // Spread the frozen snapshot views into plain record arrays.
@@ -1427,6 +1482,7 @@ async function writeRecord(
     attached: acq.attached,
     isolationEnabled: opts.isolationEnabled,
     testProvenance,
+    ...(trackedBalances ? { balances: trackedBalances } : {}),
     command,
     phaseProvenance: equivalenceStamp.phaseProvenance,
     stamp: equivalenceStamp,
@@ -1489,8 +1545,23 @@ async function releaseFork(acq: Acquired): Promise<string | null> {
 }
 
 async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
-  const { flags, positionals } = parseArgs(args, { 'no-isolation': 'bool' }, 'test');
+  const { flags, positionals } = parseArgs(
+    args,
+    { 'no-isolation': 'bool', 'test-timeout-ms': 'value' },
+    'test',
+  );
   if (positionals.length > 1) throw usage('usage: suiforge test [dir]');
+  let testTimeoutMs: number | undefined;
+  if (flags['test-timeout-ms'] !== undefined) {
+    const raw = String(flags['test-timeout-ms']);
+    if (!/^\d+$/.test(raw) || Number(raw) > 86_400_000) {
+      throw usage(
+        `suiforge test: --test-timeout-ms must be an integer 0..86400000 ` +
+          `(0 disables), got ${JSON.stringify(raw)}`,
+      );
+    }
+    testTimeoutMs = Number(raw);
+  }
   const dirArg =
     positionals[0] ?? (existsSync(join(ctx.cwd, 'tests')) ? 'tests' : '.');
   const dir = isAbsolute(dirArg) ? dirArg : join(ctx.cwd, dirArg);
@@ -1520,6 +1591,10 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
       fork: acq.fork,
       isolation: isolationEnabled,
       attached: acq.attached,
+      // Fail-closed isolation on owned forks (08 M5); attached forks
+      // keep the disclosed warn-and-run degradation (stamp YELLOW).
+      strictIsolation: !acq.attached,
+      ...(testTimeoutMs !== undefined ? { testTimeoutMs } : {}),
     });
     const tests =
       results.length > 0

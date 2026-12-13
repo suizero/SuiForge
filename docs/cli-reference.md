@@ -24,7 +24,7 @@ Commands:
   status                fork status (exit 3 when not running)
   warp <seconds>        advance fork clock
   advance               advance one checkpoint
-  test [dir] [--no-isolation]
+  test [dir] [--no-isolation] [--test-timeout-ms N]
                         run *.fork.js tests (default: tests/ or .)
   publish <dir> --as <addr>
                         publish a Move package onto the fork (never mainnet)
@@ -260,8 +260,14 @@ Discovers and runs fork tests sequentially against one fork.
   record/report disclose `attached`, `isolationEnabled` (requested) and
   per-test isolation actually achieved. `--no-isolation` is the explicit
   opt-out (shared state, disclosed, no warning) — use it when entries
-  deliberately build on each other. A snapshot failure likewise runs the
-  test un-isolated with a warning; a revert failure fails the test.
+  deliberately build on each other. On an owned fork a snapshot
+  failure fails the test **without running it** (fail-closed: an
+  un-isolated pass would be a false green); a revert failure fails
+  the test and every remaining test is reported not-run instead of
+  running on polluted state. Each test body is bounded by
+  `--test-timeout-ms` (default 600000; 0 disables): a timeout fails
+  the test, still attempts revert, and stops the suite because the
+  body may still be mutating state.
 - **Stamps are per-test plus aggregate**: the record carries per-test
   provenance (`testProvenance`: journal/taint index + seq ranges, snapshot
   id, reverted, isolation requested/achieved) and a per-test stamp for

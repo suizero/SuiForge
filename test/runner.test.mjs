@@ -114,7 +114,7 @@ test('isolation opt-out: { isolation: false } never snapshots', async () => {
   assert.deepEqual(fork.reverts, []);
 });
 
-test('isolation default off when fork has no snapshot/revert; explicit true warns loudly', async () => {
+test('isolation default off when fork has no snapshot/revert; explicit true fails closed', async () => {
   const dir = writeTests({
     'plain.fork.js': 'export default async (fork, t) => t.assert(true);\n',
   });
@@ -122,13 +122,21 @@ test('isolation default off when fork has no snapshot/revert; explicit true warn
   assert.deepEqual(await runForkTests({ dir, fork: {} }), [
     { name: 'plain', ok: true },
   ]);
-  const [warned] = await runForkTests({ dir, fork: {}, isolation: true });
+  // Explicit isolation on a fork without snapshot/revert: fail-closed
+  // (08 M5) — the test must not run/pass un-isolated.
+  const [refused] = await runForkTests({ dir, fork: {}, isolation: true });
+  assert.equal(refused.ok, false);
+  assert.ok(refused.detail.includes('NOT run'), refused.detail);
+  // Warn-and-run remains available only as an explicit opt-out.
+  const [warned] = await runForkTests({
+    dir, fork: {}, isolation: true, strictIsolation: false,
+  });
   assert.equal(warned.ok, true);
   assert.ok(warned.warning.includes('WITHOUT isolation'), warned.warning);
   assert.ok(warned.detail.includes('WARNING'));
 });
 
-test('snapshot failure: test still runs, loud warning, no revert attempted', async () => {
+test('snapshot failure: test does NOT run and fails (fail-closed), no revert attempted', async () => {
   const dir = writeTests({
     'snapfail.fork.js': `export default async (fork, t) => {
        fork.order.push('test');
@@ -143,13 +151,24 @@ test('snapshot failure: test still runs, loud warning, no revert attempted', asy
     },
   });
   const [r] = await runForkTests({ dir, fork });
-  assert.equal(r.ok, true);
-  assert.deepEqual(fork.order, ['snapshot', 'test']);
+  assert.equal(r.ok, false);
+  assert.deepEqual(fork.order, ['snapshot']); // body never ran
   assert.deepEqual(fork.reverts, []);
-  assert.ok(r.warning.includes('isolation snapshot failed'), r.warning);
-  assert.ok(r.warning.includes('attach mode'), r.warning);
-  assert.ok(r.detail.includes('WARNING'), r.detail);
-  assert.ok(formatResults([r]).includes('WARNING'));
+  assert.ok(r.detail.includes('isolation snapshot failed'), r.detail);
+  assert.ok(r.detail.includes('attach mode'), r.detail);
+  assert.ok(r.detail.includes('NOT run'), r.detail);
+  assert.ok(formatResults([r]).includes('[FAIL]'));
+  // Explicit opt-out restores warn-and-run.
+  const fork2 = fakeFork({
+    async snapshot() {
+      fork2.order.push('snapshot');
+      throw new Error('attach mode: no owned engine');
+    },
+  });
+  const [warned] = await runForkTests({ dir, fork: fork2, strictIsolation: false });
+  assert.equal(warned.ok, true);
+  assert.deepEqual(fork2.order, ['snapshot', 'test']);
+  assert.ok(warned.warning.includes('isolation snapshot failed'), warned.warning);
 });
 
 test('revert failure fails a passing test and is never swallowed', async () => {

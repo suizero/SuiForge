@@ -116,10 +116,16 @@ const HEX64 = /^[0-9a-f]{64}$/;
 const TOP_KEYS = new Set([
   'format', 'version', 'bundleId', 'manifest', 'integrity', 'signature',
 ]);
-const MANIFEST_KEYS = new Set([
+const MANIFEST_KEYS_V1 = new Set([
   'runId', 'createdAt', 'runStartedAt', 'suiforgeVersion', 'network',
   'pin', 'config', 'seeds', 'engine', 'journal', 'taint', 'stamp',
   'provenance', 'transactions', 'tests', 'command',
+]);
+// v2 (04 M5) adds the substantiating fields v1 omitted.
+const MANIFEST_KEYS = new Set([
+  ...MANIFEST_KEYS_V1,
+  'balances', 'stateCompleteness', 'seedVerification',
+  'requestedSeeds', 'title', 'summary', 'sourceRecord',
 ]);
 const INTEGRITY_KEYS = new Set([
   'algorithm', 'version', 'journalChain', 'taintChain', 'journalHead',
@@ -134,9 +140,14 @@ const PIN_KEYS = new Set([
   'checkpoint', 'forkedAtCheckpoint', 'requestedCheckpoint',
   'pinTimestampMs',
 ]);
-const ENGINE_KEYS = new Set([
+const ENGINE_KEYS_V1 = new Set([
   'suiForkVersion', 'binarySha256', 'arch', 'platform', 'pinTrust',
   'binarySource',
+]);
+const ENGINE_KEYS = new Set([...ENGINE_KEYS_V1, 'binaryPath']);
+const SOURCE_RECORD_KEYS = new Set([
+  'integrityStatus', 'recordDigest', 'journalHead', 'taintHead',
+  'signatureStatus', 'signerFingerprint', 'signedAt',
 ]);
 const SEEDS_KEYS = new Set(['addresses', 'objects', 'manifestVerified']);
 const PROVENANCE_KEYS = new Set([
@@ -226,14 +237,19 @@ export function verifyEvidenceBundle(
           `"${EVIDENCE_BUNDLE_FORMAT}"`,
       );
     }
-    if (bundle.version !== EVIDENCE_BUNDLE_VERSION) {
+    // v1 bundles remain verifiable under their exact v1 shape; new
+    // bundles are v2. Any other version fails closed.
+    const bundleVersion = bundle.version;
+    if (bundleVersion !== 1 && bundleVersion !== EVIDENCE_BUNDLE_VERSION) {
       fail(
         'format.version',
         'version',
         `bundle version ${JSON.stringify(bundle.version)} is not ` +
-          `supported (${EVIDENCE_BUNDLE_VERSION})`,
+          `supported (1 or ${EVIDENCE_BUNDLE_VERSION})`,
       );
     }
+    const manifestKeys = bundleVersion === 1 ? MANIFEST_KEYS_V1 : MANIFEST_KEYS;
+    const engineKeys = bundleVersion === 1 ? ENGINE_KEYS_V1 : ENGINE_KEYS;
     const manifest = bundle.manifest;
     const integrity = bundle.integrity;
     if (!isObj(manifest)) {
@@ -245,11 +261,11 @@ export function verifyEvidenceBundle(
       return result({ signed: bundle.signature !== undefined });
     }
     for (const k of Object.keys(manifest)) {
-      if (!MANIFEST_KEYS.has(k)) {
+      if (!manifestKeys.has(k)) {
         fail('shape.unknown-field', `manifest.${k}`, `unknown manifest field "${k}"`);
       }
     }
-    for (const k of MANIFEST_KEYS) {
+    for (const k of manifestKeys) {
       if (!Object.hasOwn(manifest, k)) {
         fail('shape.missing-field', `manifest.${k}`, `manifest field "${k}" is missing — deleted fields fail closed`);
       }
@@ -353,7 +369,7 @@ export function verifyEvidenceBundle(
       fail('shape.engine', 'manifest.engine', 'engine identity is not an object');
     } else {
       for (const k of Object.keys(engine)) {
-        if (!ENGINE_KEYS.has(k)) {
+        if (!engineKeys.has(k)) {
           fail('shape.unknown-field', `manifest.engine.${k}`, `unknown engine field "${k}"`);
         }
       }
@@ -377,6 +393,9 @@ export function verifyEvidenceBundle(
       }
       if (engine.binarySource !== null && typeof engine.binarySource !== 'string') {
         fail('shape.engine-source', 'manifest.engine.binarySource', 'binarySource must be null or a string');
+      }
+      if (bundleVersion !== 1 && engine.binaryPath !== null && typeof engine.binaryPath !== 'string') {
+        fail('shape.engine-path', 'manifest.engine.binaryPath', 'binaryPath must be null or a string');
       }
       // Pin-trust semantics: the label must be backed by the pin table.
       if (
@@ -451,13 +470,110 @@ export function verifyEvidenceBundle(
     if (manifest.command !== null && typeof manifest.command !== 'string') {
       fail('shape.command', 'manifest.command', 'command must be null or a string');
     }
+    if (bundleVersion !== 1) {
+      for (const field of ['title', 'summary'] as const) {
+        if (manifest[field] !== null && typeof manifest[field] !== 'string') {
+          fail(`shape.${field}`, `manifest.${field}`, `${field} must be null or a string`);
+        }
+      }
+      if (manifest.balances !== null) {
+        if (!Array.isArray(manifest.balances)) {
+          fail('shape.balances', 'manifest.balances', 'balances must be null or an array');
+        } else {
+          manifest.balances.forEach((b, i) => {
+            if (!isObj(b) ||
+                Object.keys(b).some((k) => !['address', 'coinType', 'before', 'after'].includes(k)) ||
+                typeof b.address !== 'string' || b.address === '' ||
+                typeof b.coinType !== 'string' || b.coinType === '' ||
+                typeof b.before !== 'string' || !/^-?\d+$/.test(b.before) ||
+                typeof b.after !== 'string' || !/^-?\d+$/.test(b.after)) {
+              fail('shape.balances-row', `manifest.balances[${i}]`,
+                'balance row must be {address, coinType, before, after} with integer decimal-string amounts');
+            }
+          });
+        }
+      }
+      if (manifest.stateCompleteness !== null && !isObj(manifest.stateCompleteness)) {
+        fail('shape.state-completeness', 'manifest.stateCompleteness',
+          'stateCompleteness must be null or an object');
+      }
+      if (manifest.seedVerification !== null) {
+        if (!Array.isArray(manifest.seedVerification) ||
+            manifest.seedVerification.some((c) => !isObj(c) ||
+              typeof c.address !== 'string' ||
+              typeof c.empty !== 'boolean' ||
+              typeof c.unverifiable !== 'boolean')) {
+          fail('shape.seed-verification', 'manifest.seedVerification',
+            'seedVerification must be null or rows of {address, empty, unverifiable}');
+        }
+      }
+      const requested = manifest.requestedSeeds;
+      if (!isObj(requested)) {
+        fail('shape.requested-seeds', 'manifest.requestedSeeds', 'requestedSeeds must be an object');
+      } else {
+        for (const k of Object.keys(requested)) {
+          if (!SEEDS_KEYS.has(k)) {
+            fail('shape.unknown-field', `manifest.requestedSeeds.${k}`, `unknown requestedSeeds field "${k}"`);
+          }
+        }
+        if (!isStringArrayOrNull(requested.addresses) ||
+            !isStringArrayOrNull(requested.objects) ||
+            !isNullableBool(requested.manifestVerified)) {
+          fail('shape.requested-seeds', 'manifest.requestedSeeds',
+            'requestedSeeds addresses/objects must be null or string arrays, manifestVerified null or boolean');
+        }
+      }
+      const source = manifest.sourceRecord;
+      if (source !== null) {
+        if (!isObj(source)) {
+          fail('shape.source-record', 'manifest.sourceRecord', 'sourceRecord must be null or an object');
+        } else {
+          for (const k of Object.keys(source)) {
+            if (!SOURCE_RECORD_KEYS.has(k)) {
+              fail('shape.unknown-field', `manifest.sourceRecord.${k}`, `unknown sourceRecord field "${k}"`);
+            }
+          }
+          if (!['verified', 'legacy', 'failed', 'absent'].includes(source.integrityStatus as string)) {
+            fail('shape.source-record', 'manifest.sourceRecord.integrityStatus',
+              'integrityStatus must be verified | legacy | failed | absent');
+          }
+          if (!['signed-verified', 'unsigned', 'failed'].includes(source.signatureStatus as string)) {
+            fail('shape.source-record', 'manifest.sourceRecord.signatureStatus',
+              'signatureStatus must be signed-verified | unsigned | failed');
+          }
+          for (const f of ['recordDigest', 'journalHead', 'taintHead', 'signerFingerprint'] as const) {
+            if (source[f] !== null &&
+                (typeof source[f] !== 'string' || !HEX64.test(source[f] as string))) {
+              fail('shape.source-record', `manifest.sourceRecord.${f}`,
+                `${f} must be null or sha256 hex`);
+            }
+          }
+          if (source.signedAt !== null && typeof source.signedAt !== 'string') {
+            fail('shape.source-record', 'manifest.sourceRecord.signedAt',
+              'signedAt must be null or a string');
+          }
+          // A source record that FAILED integrity/signature at bundle
+          // time must not verify as clean evidence.
+          if (source.integrityStatus === 'failed' || source.signatureStatus === 'failed') {
+            fail('source-record.failed', 'manifest.sourceRecord',
+              'the source run record failed integrity/signature verification ' +
+                'when bundled — this bundle does not substantiate a clean run');
+          }
+        }
+      }
+    }
 
     // --- Transactions vs journal -----------------------------------------
     const journal = Array.isArray(manifest.journal) ? manifest.journal : [];
     const journalDigests: { digest: string; index: number }[] = [];
     journal.forEach((entry, i) => {
       if (isObj(entry) && typeof entry.digest === 'string' && entry.digest !== '') {
-        journalDigests.push({ digest: entry.digest, index: i });
+        const kind = typeof entry.kind === 'string'
+          ? entry.kind.trim().toLowerCase().replace(/_/g, '-')
+          : '';
+        if (kind === 'execute' || kind === 'move-publish' || kind === 'move-upgrade') {
+          journalDigests.push({ digest: entry.digest, index: i });
+        }
       }
     });
     if (!Array.isArray(manifest.transactions)) {

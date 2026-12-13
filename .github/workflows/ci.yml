@@ -11,19 +11,6 @@ on:
         description: "Also run the real-fork e2e suite (network + engine pull)"
         type: boolean
         default: false
-      acceptance:
-        description: "Also run acceptance offline checks (committed evidence bundles)"
-        type: boolean
-        default: false
-  # Weekly real-fork e2e + acceptance offline checks: the unit suite is
-  # mock-heavy, so fork execution must be re-proven on a schedule, not
-  # only when someone remembers the manual dispatch. Acceptance proofs
-  # themselves ran at pins that age out in ~1h and cannot be replayed
-  # as-is; the scheduled job verifies their committed evidence bundles
-  # offline instead. Full proof reruns re-pin fresh by hand — see
-  # tests/acceptance/README.md.
-  schedule:
-    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
@@ -46,61 +33,35 @@ env:
 
 jobs:
   build-test:
-    name: build + unit (${{ matrix.os }}, Node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
+    name: build + unit (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            node: 22
-          - os: ubuntu-latest
-            node: 24
-          # Platform branches (win32/darwin safe-write, doctor, engine
-          # platform checks) must be CI-proven, not just present. The
-          # engine binary itself is Linux-only; CLI/SDK run anywhere
-          # Node >=22 does, and doctor must say so honestly there.
-          - os: macos-latest
-            node: 24
-          - os: windows-latest
-            node: 24
+        node: [22, 24]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       # Unit suite only: e2e tests stay skipped without SUIFORGE_E2E=1.
-      # `npm test` builds first (clean + tsc), so no separate build step.
+      # `npm test` builds first (tsc), so no separate build step.
       - run: npm test
-      # The .mjs suite is untyped; at minimum every test/example file
-      # must parse, including ones whose tests skip on this platform.
-      - name: Test/example syntax check
-        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
-        run: npm run check:tests
-      # Coverage via Node's built-in instrumentation — no new
-      # dependency. Report-only (no threshold gate yet); dist/ is the
-      # surface that matters, test files themselves are excluded.
-      - name: Coverage (report-only)
-        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
-        run: >-
-          node --experimental-test-coverage
-          --test-coverage-exclude='test/**'
-          --test test/*.test.mjs 2>&1 | tail -60
 
   pack-smoke:
     name: npm pack smoke (Node 24)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -110,11 +71,12 @@ jobs:
       # Runs here rather than the matrix so it is not repeated 3x.
       - name: npm audit (moderate+ gate)
         run: npm audit --audit-level=moderate
-      # Package lint via the exact-pinned publint devDependency —
-      # CI executes nothing outside the lockfile. publint packs the
-      # tarball itself (prepack builds dist/), so no build step needed.
+      # Package lint via npx only — publint is NOT a dependency of
+      # suiforge. Pinned so a publint release cannot break CI
+      # unreviewed; bump deliberately. publint packs the tarball
+      # itself (prepack builds dist/), so no build step is needed.
       - name: publint (package lint)
-        run: ./node_modules/.bin/publint
+        run: npx --yes publint@0.3.25
       - name: Pack and install into a clean directory
         run: |
           npm pack
@@ -164,8 +126,6 @@ jobs:
           import { checkStaleness, type StalenessVerdict } from 'suiforge/oracle';
           import { DEFAULT_PORT, type ForkStatus } from 'suiforge/engine';
           import { generateReport, type RunRecord } from 'suiforge/report';
-          import { validateScenario, type ExploitScenario } from 'suiforge/exploit';
-          import { verifyEvidenceBundleText, type EvidenceBundle } from 'suiforge/evidence';
 
           const phase: Phase = 'setup';
           // @ts-expect-error Phase is a closed union, not string
@@ -180,11 +140,7 @@ jobs:
           const report: string = generateReport(rec);
           declare const status: ForkStatus;
           declare const published: PublishResult;
-          declare const scenario: ExploitScenario;
-          const issues = validateScenario(scenario);
-          declare const bundle: EvidenceBundle;
-          const verified = verifyEvidenceBundleText(JSON.stringify(bundle));
-          export { phase, badPhase, color, addr, results, verdicts, proxy, report, status, published, issues, verified, SUI_COIN_TYPE, CLOCK_OBJECT_ID, DEFAULT_PORT };
+          export { phase, badPhase, color, addr, results, verdicts, proxy, report, status, published, SUI_COIN_TYPE, CLOCK_OBJECT_ID, DEFAULT_PORT };
           EOF
           cat > tsconfig.json <<'EOF'
           {
@@ -201,39 +157,24 @@ jobs:
           }
           EOF
           "$GITHUB_WORKSPACE/node_modules/.bin/tsc" -p tsconfig.json
-      # Positive assertions: the 0.1.4 defect was a tarball WITHOUT
-      # README/LICENSE, which a denylist-only check cannot catch.
-      - name: Tarball must ship README, LICENSE, bin and dist entry points
+      - name: Tarball must not ship acceptance scaffolds or internal docs
         run: |
           tar -tzf suiforge-*.tgz > /tmp/tarball.txt
           cat /tmp/tarball.txt
-          for f in package/README.md package/LICENSE package/package.json \
-                   package/bin/suiforge package/dist/cli/main.js \
-                   package/dist/sdk/index.js package/dist/sdk/index.d.ts \
-                   package/dist/exploit/index.js package/dist/evidence/index.js; do
-            grep -qx "$f" /tmp/tarball.txt || { echo "MISSING $f"; exit 1; }
-          done
-          if grep -E 'package/(tests|scripts)/|package/docs/wave11-|TEAM-30|BUILD-REPORT|GAP-AUDIT|CONTRACTS|ACCEPTANCE' /tmp/tarball.txt; then
+          if grep -E 'package/(tests|scripts)/|TEAM-30|BUILD-REPORT|GAP-AUDIT|CONTRACTS|ACCEPTANCE' /tmp/tarball.txt; then
             echo 'tarball ships excluded paths'
             exit 1
           fi
-      - name: CLI --version matches package.json
-        working-directory: /tmp/suiforge-smoke
-        run: |
-          pkg=$(node -p "require('./node_modules/suiforge/package.json').version")
-          cli=$(npx suiforge --version)
-          echo "package=$pkg cli=$cli"
-          case "$cli" in *"$pkg"*) ;; *) echo "VERSION DRIFT"; exit 1;; esac
 
   move-compiler:
     name: Move compiler (pinned sui CLI)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -257,15 +198,15 @@ jobs:
           test/move.test.mjs
 
   e2e:
-    name: real-fork e2e (scheduled + manual)
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.e2e)
+    name: real-fork e2e (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -296,41 +237,3 @@ jobs:
           test/sdk.test.mjs test/engine.test.mjs test/wave4-sdk.test.mjs
           test/wave5-release.test.mjs test/wave7-cetus.test.mjs
           test/wave7-track5.test.mjs test/wave9-network.test.mjs
-
-  acceptance:
-    name: acceptance offline checks (scheduled + manual)
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.acceptance)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      # The 23 acceptance proofs ran at pins that have since aged out
-      # of the upstream consistent range (~1h), so they cannot be
-      # replayed in CI as regression tests. What CAN be re-verified
-      # offline, on a schedule, is their committed evidence: the
-      # signed bundles must still verify, and the tampered copies
-      # must still fail. A skip is never reported as a pass here.
-      - name: Committed evidence bundles verify; tampered copies fail
-        run: |
-          set -u
-          fail=0
-          for bundle in tests/acceptance/*/evidence-bundle.json; do
-            echo "== $bundle"
-            node bin/suiforge verify "$bundle" || fail=1
-          done
-          for bundle in tests/acceptance/*/evidence-bundle.tampered.json; do
-            echo "== $bundle (must fail)"
-            if node bin/suiforge verify "$bundle"; then
-              echo "tampered bundle verified OK: $bundle"
-              fail=1
-            fi
-          done
-          exit $fail

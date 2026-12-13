@@ -580,11 +580,15 @@ export function safeAppendFileSync(
   opts: SafePathOpts = {},
 ): void {
   const fd = safeOpenAppendSync(path, opts);
+  let appendErr: unknown;
   try {
     writeAllSync(fd, data);
-  } finally {
-    closeSync(fd);
+    fsyncSync(fd);
+  } catch (err) {
+    appendErr = err;
   }
+  try { closeSync(fd); } catch (e) { if (appendErr === undefined) appendErr = e; }
+  if (appendErr !== undefined) throw appendErr;
 }
 
 /** Async {@link safeAppendFileSync}. */
@@ -620,9 +624,12 @@ export async function safeAppendFile(
     }
     verifyOpenedLeaf(target, fdStat, opts, parentIdentity);
     await handle.appendFile(data);
-  } finally {
-    await handle.close();
+    await handle.sync();
+  } catch (err) {
+    try { await handle.close(); } catch { /* preserve write error */ }
+    throw err;
   }
+  await handle.close();
 }
 
 /**
@@ -658,14 +665,24 @@ export function safeWriteFileSync(
         ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW
         : fsConstants.O_WRONLY | fsConstants.O_CREAT | NOFOLLOW;
     const fd = openLeafSync(target, flags, 0o666);
+    let writeErr: unknown;
     try {
       verifyOpenedLeaf(target, fstatSync(fd), opts, parentIdentity);
       applyChmodSync(fd, opts.chmod);
       if (mode === 'replace') ftruncateSync(fd, 0);
       writeAllSync(fd, data);
-    } finally {
-      closeSync(fd);
+      // 08 L5: replace/create fsync like atomic (durability parity).
+      fsyncSync(fd);
+    } catch (err) {
+      writeErr = err;
     }
+    try {
+      closeSync(fd);
+    } catch (closeErr) {
+      // Close failure must not mask the real write error.
+      if (writeErr === undefined) writeErr = closeErr;
+    }
+    if (writeErr !== undefined) throw writeErr;
     return;
   }
 
@@ -708,11 +725,16 @@ export function safeWriteFileSync(
     writeAllSync(fd, data);
     fsyncSync(fd);
   } catch (err) {
-    closeSync(fd);
+    try { closeSync(fd); } catch { /* preserve write error */ }
     removeTmp();
     throw err;
   }
-  closeSync(fd);
+  try {
+    closeSync(fd);
+  } catch (err) {
+    removeTmp();
+    throw err;
+  }
   try {
     // Re-verify immediately before rename: parent identity, anchor
     // walk, and that the tmp path still names our inode.

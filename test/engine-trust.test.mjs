@@ -615,7 +615,7 @@ test('hung status bounded by startTimeoutMs', async (t) => {
     startTimeoutMs: 1_000,
   });
   const t0 = Date.now();
-  await assert.rejects(engine.start(), /did not answer status/);
+  await assert.rejects(engine.start(), /adopt-probe status.*timed out.*wedged fork/s);
   const elapsed = Date.now() - t0;
   assert.ok(elapsed < 4_000, `hung start took ${elapsed}ms (timeout 1000ms)`);
 });

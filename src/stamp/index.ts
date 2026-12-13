@@ -772,6 +772,9 @@ export const RECOGNISED_JOURNAL_KINDS: readonly string[] = Object.freeze([
   'signed-actor', 'custom-client', 'raw-client',
   'seed-check', 'unseeded-read', 'dynamic-field-limit', 'tracking-failed',
   'flash-loan', 'oracle-manipulation', 'note',
+  'execute-prepare', 'restart', 'pin-freshness',
+  'dynamic-field-empty-seeded', 'state-verification',
+  'state-verification-unverified',
 ]);
 const CAP_JOURNAL_KINDS = new Set(['flash-loan', 'oracle-manipulation']);
 
@@ -2242,6 +2245,13 @@ function computeStampInner(
         continue;
       }
     }
+    // 01 F2: unverified starting state caps YELLOW; verified is neutral.
+    if (e.kind === 'state-verification-unverified') {
+      add('yellow:state-unverified', 'YELLOW',
+        'starting state was not independently spot-verified against upstream at the pin — exactness is engine-asserted; stamp capped at YELLOW');
+      continue;
+    }
+    if (e.kind === 'state-verification') continue;
     if (e.customClient === 'invalid') {
       add('yellow:custom-client', 'YELLOW',
         'custom RPC client flag on a journal entry is malformed — cannot verify the evidence was engine-verified; stamp capped at YELLOW, rerun with the stock client for GREEN');

@@ -93,8 +93,10 @@ test('phase bound at submission: flip during pending RPC cannot downgrade', asyn
   }) } };
   fork.phase('exploit');
   const pending = fork.as(sender).execute(bytes);
-  // Flip back to setup while the RPC is still pending.
+  // Flip back to setup while the RPC is still pending (prepare is
+  // async: wait until submission actually starts).
   fork.phase('setup');
+  for (let i = 0; i < 50 && !release; i++) await new Promise((r) => setImmediate(r));
   release();
   await pending;
   const journal = fork.journal.find((e) => e.kind === 'execute');
@@ -113,6 +115,7 @@ test('phase bound at submission: flip during pending RPC cannot downgrade', asyn
   fork.phase('exploit');
   const warping = fork.warp(3600);
   fork.phase('setup');
+  for (let i = 0; i < 50 && !releaseWarp; i++) await new Promise((r) => setImmediate(r));
   releaseWarp();
   await warping;
   assert.equal(fork.taint.find((e) => e.kind === 'warp').phase, 'exploit');

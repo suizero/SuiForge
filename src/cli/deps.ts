@@ -227,6 +227,7 @@ export interface SdkModule {
     network?: string;
     probeAddresses?: readonly string[];
     graphqlUrl?: string;
+    allowLoopbackGraphql?: boolean;
   }): Promise<{
     consistentRange: 'in' | 'out' | 'unknown';
     detail: string | null;
@@ -415,6 +416,7 @@ export interface SuiCompilerInfo {
   version: string | null;
   raw: string | null;
   error?: string;
+  notExecuted?: boolean;
 }
 
 export interface MoveModule {

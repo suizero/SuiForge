@@ -25,11 +25,18 @@ The lie SuiForge never tells:
   checkpoint's protocol version. This is not a reimplementation, not
   `devInspect`, and not simulation of a single transaction: writes
   persist and later transactions see them.
-- **G2 — Byte-identical starting objects.** An object fetched by ID at
-  the pin has the mainnet ID, version, digest, owner, and contents at
-  that checkpoint, via checkpoint-pinned lazy fetch — never "latest".
-  Note the boundary: this guarantee is about objects referenced by ID.
-  Enumeration is seed-bounded (N8).
+- **G2 — Pin-fetched starting objects, spot-verified by default.** An
+  object fetched by ID at the pin is served by the digest-pinned
+  engine via checkpoint-pinned lazy fetch — never "latest" — with the
+  mainnet ID, version, digest, owner, and contents at that checkpoint.
+  Honesty boundary (01 F2): the engine/upstream fetch itself is
+  trusted, so `createFork` independently spot-verifies Clock `0x6` +
+  seed objects (sampled, cap 16) against upstream GraphQL
+  `object(atCheckpoint: pin)` version+digest by default; a proven
+  mismatch refuses the boot, and unreachable/skipped verification is
+  journalled `state-verification-unverified` and caps the stamp at
+  YELLOW. Spot verification covers the sampled objects, not all
+  state. Enumeration is seed-bounded (N8).
 - **G3 — Persistent multi-transaction writes.** Local transactions
   persist across the run (and across stop/start on the same
   `.suiforge/data/`), and each is sealed in a local checkpoint, so

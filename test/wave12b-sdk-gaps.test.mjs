@@ -118,7 +118,7 @@ test('startTimeoutMs: invalid values rejected before boot, both modes', async ()
   // Engine layer keeps the same rule/message shape.
   assert.throws(
     () => new Engine({ dataDir: '/tmp/x', startTimeoutMs: 0 }),
-    /invalid startTimeoutMs 0 \(expected a finite number of milliseconds, 1\.\.86400000\)/,
+    /invalid startTimeoutMs 0 \(expected an integer number of milliseconds, 1\.\.86400000\)/,
   );
 });
 

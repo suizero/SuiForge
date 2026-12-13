@@ -36,6 +36,7 @@ import {
   graphqlUrlForNetwork,
   type Network,
 } from '../network.js';
+import { assertTimeoutMs } from '../timeouts.js';
 
 /**
  * Measured address-enumeration consistent-range window (public
@@ -130,6 +131,8 @@ export async function checkPinFreshness(
     probeAddresses?: readonly string[];
     /** Override GraphQL endpoint (e.g. an archive provider). */
     graphqlUrl?: string;
+    /** Explicit opt-in for loopback http GraphQL (local archive/test). */
+    allowLoopbackGraphql?: boolean;
     fetchFn?: typeof fetch;
     nowMs?: number;
     timeoutMs?: number;
@@ -141,20 +144,21 @@ export async function checkPinFreshness(
         `got ${JSON.stringify(checkpoint)}`,
     );
   }
-  const timeoutMs = opts?.timeoutMs ?? 5_000;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86_400_000) {
-    // Programmer error, not "probe unreachable": masking an invalid
-    // timeout as a network verdict hides the bug (08 L1).
-    throw new Error(
-      `SuiForge: pin-freshness timeoutMs must be an integer 1-86400000, ` +
-        `got ${JSON.stringify(opts?.timeoutMs)}`,
-    );
-  }
+  // 08 L1: invalid timeoutMs is a programmer error and throws, never
+  // masked as "probe unreachable".
+  const timeoutMs = assertTimeoutMs(opts?.timeoutMs, 'timeoutMs', {
+    defaultMs: 5_000,
+  });
   const network = assertNetwork(opts?.network, 'pin-freshness network');
+  // 05 L3: validate override before any fetch; loopback http only
+  // with explicit opt-in; non-default endpoint is endpoint-asserted.
   const endpoint =
     opts?.graphqlUrl !== undefined
-      ? assertGraphqlUrl(opts.graphqlUrl, network)
-      : { url: graphqlUrlForNetwork(network), isDefaultEndpoint: true };
+      ? assertGraphqlUrl(opts.graphqlUrl, {
+          network,
+          allowLoopbackHttp: opts.allowLoopbackGraphql === true,
+        })
+      : { url: graphqlUrlForNetwork(network), isDefaultEndpoint: true, endpointAsserted: false };
   const graphqlUrl = endpoint.url;
   // Probe every seed address (capped): probing only the first missed
   // per-address upstream failures. The consistent range is global, so

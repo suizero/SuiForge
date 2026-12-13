@@ -114,7 +114,7 @@ what SuiForge is for.
 
 | Capability | Detail |
 |---|---|
-| **Checkpoint-pinned fork** | Mainnet state lazy-fetched byte-identically (object ID, version, digest, owner, contents) at a pinned checkpoint — never "latest" |
+| **Checkpoint-pinned fork** | Mainnet state lazy-fetched at a pinned checkpoint by the digest-pinned engine (object ID, version, digest, owner, contents) — never "latest"; spot-verified against upstream by default (Clock + seed sample), unverified runs cap at YELLOW |
 | **Multi-network** | `network = "mainnet" \| "testnet" \| "devnet"` forks that chain's state end-to-end (per-network GraphQL verification, explorer links, gas price, Move build env). Only mainnet carries the GREEN equivalence stamp — testnet/devnet cap at YELLOW and prove nothing about mainnet; devnet resets and the pinned engine's protocol ceiling bound them (see [Limitations](docs/limitations.md#23-multi-network-bounds-testnetdevnet)) |
 | **Persistent writes** | Every transaction executes in Mysten's Move VM and is sealed in a local checkpoint; multi-transaction sequences carry state across local checkpoints |
 | **Impersonation** | Act as any address — multisig, zkLogin, and UpgradeCap holders included. Signature verification is skipped; Move input checks, ownership, and capability semantics are not |

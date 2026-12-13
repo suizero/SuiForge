@@ -310,7 +310,8 @@ function tempPackage(t) {
 function mockSui(t, body) {
   const dir = tempDir(t, 'suiforge-mock-sui-');
   const bin = join(dir, 'sui');
-  writeFileSync(bin, `#!/bin/sh\n${body}\n`);
+  const vh = body.includes('--version') ? '' : 'if [ "$1" = "--version" ]; then echo "sui 1.85.3"; exit 0; fi\n';
+  writeFileSync(bin, `#!/bin/sh\n${vh}${body}\n`);
   chmodSync(bin, 0o755);
   return bin;
 }
@@ -325,6 +326,7 @@ function countingActor() {
       return {
         digest: 'Digest111',
         effects: {
+          status: { success: true },
           changedObjects: [
             { objectId: PKG_ID, inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } },
             { objectId: CAP_ID, inputState: 1, outputState: 2, idOperation: 2, outputOwner: { kind: 1, address: ACTOR }, objectType: '0x2::package::UpgradeCap' },
@@ -344,6 +346,7 @@ test('publishPackage preflight: recordPath=Published.toml refuses before compile
     publishPackage(null, actor, dir, {
       suiBin,
       recordPath: join(dir, 'Published.toml'),
+      allowForeignActor: true,
     }),
     /REFUSING.*Published\.toml/s,
   );
@@ -369,6 +372,7 @@ test('publishPackage preflight: recordPath=Published.toml refuses before compile
     publishPackage(null, actor, dir, {
       built,
       recordPath: join(dir, 'published.toml'),
+      allowForeignActor: true,
     }),
     /REFUSING/,
   );
@@ -387,7 +391,7 @@ test('publishPackage preflight: default Pub.fork.toml planted link refuses pre-e
   process.chdir(project);
   t.after(() => process.chdir(prevCwd));
   await assert.rejects(
-    publishPackage(null, actor, pkg, { suiBin }),
+    publishPackage(null, actor, pkg, { suiBin, allowForeignActor: true }),
     /REFUSING|symlink/,
   );
   assert.equal(actor.state.executes, 0);
@@ -402,7 +406,7 @@ test('buildPackage: corrupt-then-fail compiler is detected (hash check on error 
   const dir = tempPackage(t);
   const corruptFail = mockSui(
     t,
-    `while [ $# -gt 0 ]; do if [ "$1" = "--path" ]; then echo corrupted >> "$2/Published.toml"; fi; shift; done\n` +
+    `echo corrupted >> ${JSON.stringify(join(dir, 'Published.toml'))}\n` +
       `echo 'error[E03001]: boom' >&2; exit 1`,
   );
   await assert.rejects(
@@ -415,8 +419,8 @@ test('buildPackage: corrupt-then-fail compiler is detected (hash check on error 
   const dir2 = tempPackage(t);
   const corruptRetry = mockSui(
     t,
-    `case " $* " in *" --build-env "*) ` +
-      `while [ $# -gt 0 ]; do if [ "$1" = "--path" ]; then echo corrupted >> "$2/Published.toml"; fi; shift; done; ` +
+    `case " $* " in *"--build-env="*) ` +
+      `echo corrupted >> ${JSON.stringify(join(dir2, 'Published.toml'))}; ` +
       `echo "error: unexpected argument '--build-env'" >&2; exit 2;; esac\n` +
       `echo 'error: real failure' >&2; exit 1`,
   );
@@ -453,6 +457,7 @@ test('upgradePackage preflight: Published.toml record refuses (throw, not warn) 
       },
       recordPath: join(dir, 'Published.toml'),
       onWarn: (m) => warnings.push(m),
+      allowForeignActor: true,
     }),
     /REFUSING.*Published\.toml/s,
   );
@@ -679,7 +684,7 @@ test('engine start: planted engine.log link refused, victim not appended', async
   writeFileSync(victim, 'victim\n');
   if (!link(t, victim, join(stateDir, 'engine.log'))) return;
   const bin = join(root, 'sui-fork');
-  writeFileSync(bin, '#!/bin/sh\nexit 1\n');
+  writeFileSync(bin, '#!/bin/sh\necho "connection refused: fork not running" >&2\nexit 1\n');
   chmodSync(bin, 0o755);
   const engine = new Engine({ dataDir, binaryPath: bin, port: 19098 });
   await assert.rejects(engine.start(), /symlink/);

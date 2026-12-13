@@ -337,6 +337,7 @@ const MAX_GRAPH_DEPTH = 4;
 export async function analyzePackageDependencies(
   txDataOrTargets: any,
   fetchLinkage: PackageLinkageFetcher,
+  opts?: { timeoutMs?: number },
 ): Promise<DependencyProvenance> {
   const calledPackages = opaqueCalledPackages(txDataOrTargets);
   if (calledPackages.length === 0) {
@@ -355,21 +356,43 @@ export async function analyzePackageDependencies(
   // BFS with the called package that (transitively) reaches each node,
   // so sensitive evidence names the opaque entry point.
   let frontier = calledPackages.map((id) => ({ id, root: id, depth: 0 }));
+  // 09 P-5: fetch each BFS frontier concurrently (bounded 8, like
+  // fetchObjects) instead of strictly sequentially — cold worst case
+  // was 32 x 2.5s = ~80s after the tx already executed. An overall
+  // deadline bounds the whole analysis regardless of graph shape.
+  const deadline = Date.now() + (opts?.timeoutMs ?? 30_000);
   while (frontier.length > 0) {
     const next: typeof frontier = [];
+    const batch: typeof frontier = [];
     for (const node of frontier) {
       if (visited.has(node.id)) continue;
-      if (visited.size >= MAX_GRAPH_PACKAGES) {
+      if (visited.size + batch.length >= MAX_GRAPH_PACKAGES) {
         if (!unknownPackages.includes(node.id)) unknownPackages.push(node.id);
         continue;
       }
       visited.add(node.id);
-      let deps: string[] | null;
-      try {
-        deps = await fetchLinkage(node.id);
-      } catch {
-        deps = null;
-      }
+      batch.push(node);
+    }
+    const results: (string[] | null)[] = new Array(batch.length).fill(null);
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(8, batch.length) },
+      async () => {
+        while (cursor < batch.length) {
+          const i = cursor++;
+          if (Date.now() > deadline) { results[i] = null; continue; }
+          try {
+            results[i] = await fetchLinkage((batch[i] as typeof frontier[number]).id);
+          } catch {
+            results[i] = null;
+          }
+        }
+      },
+    );
+    await Promise.all(workers);
+    for (let i = 0; i < batch.length; i++) {
+      const node = batch[i] as typeof frontier[number];
+      const deps = results[i] ?? null;
       if (deps === null) {
         if (!unknownPackages.includes(node.id)) unknownPackages.push(node.id);
         continue;
@@ -392,7 +415,7 @@ export async function analyzePackageDependencies(
               kind: sensitiveKind,
             });
           }
-          continue; // system packages are leaves; do not fetch them
+          continue;
         }
         if (
           !FRAMEWORK_PACKAGES.has(short) &&
@@ -421,41 +444,65 @@ export async function analyzePackageDependencies(
   };
 }
 
-// Per-client linkage cache: one fetch per package per client (the
-// stock client is per-fork; a custom client already caps YELLOW).
+// Linkage cache (09 P-5 / 08 L7): keyed by caller-supplied stable key
+// (fork rpcUrl+network+pin) when given so it survives stock-client
+// recreation across snapshot/revert, else per-client. Failures (null)
+// are NOT cached forever — a transient timeout must not permanently
+// mark provenance unknown; the entry is dropped once it settles null.
+// Capped FIFO so a long-lived process cannot grow it unboundedly.
 const linkageCaches = new WeakMap<object, Map<string, Promise<string[] | null>>>();
+const linkageCachesByKey = new Map<string, Map<string, Promise<string[] | null>>>();
+const MAX_LINKAGE_CACHE_ENTRIES = 4096;
 
 const FETCH_TIMEOUT_MS = 2500;
 
 function withTimeout<T>(p: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     p,
     new Promise<T>((_, reject) => {
-      const timer = setTimeout(
+      // Ref'd + cleared (08 L7): an unref'd, never-cleared timer is
+      // the silent-exit shape timeouts.ts warns against.
+      timer = setTimeout(
         () => reject(new Error('package linkage fetch timed out')),
         FETCH_TIMEOUT_MS,
       );
-      (timer as any)?.unref?.();
     }),
-  ]);
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 
-/**
- * Linkage fetcher over a fork client: MovePackageService.getPackage
- * (stock gRPC client), then core.getMovePackage / JSON-RPC getObject
- * when a client exposes them. No service = null (unknown), never a
- * fabricated empty linkage.
- */
-export function packageLinkageFetcher(client: any): PackageLinkageFetcher {
+export function packageLinkageFetcher(
+  client: any,
+  cacheKey?: string | object,
+): PackageLinkageFetcher {
   return (packageId: string) => {
-    const cacheKey =
-      client !== null && (typeof client === 'object' || typeof client === 'function')
-        ? client
-        : null;
-    let cache = cacheKey ? linkageCaches.get(cacheKey) : undefined;
-    if (cacheKey && !cache) {
-      cache = new Map();
-      linkageCaches.set(cacheKey, cache);
+    let cache: Map<string, Promise<string[] | null>> | undefined;
+    if (typeof cacheKey === 'string' && cacheKey) {
+      cache = linkageCachesByKey.get(cacheKey);
+      if (!cache) {
+        cache = new Map();
+        linkageCachesByKey.set(cacheKey, cache);
+      }
+    } else if (cacheKey && typeof cacheKey === 'object') {
+      // Fork-scoped cache: survives stock-client recreation across
+      // snapshot/revert, never leaks across Fork instances that
+      // happen to share an rpcUrl (different pin/state).
+      cache = linkageCaches.get(cacheKey);
+      if (!cache) {
+        cache = new Map();
+        linkageCaches.set(cacheKey, cache);
+      }
+    } else if (
+      client !== null &&
+      (typeof client === 'object' || typeof client === 'function')
+    ) {
+      cache = linkageCaches.get(client as object);
+      if (!cache) {
+        cache = new Map();
+        linkageCaches.set(client as object, cache);
+      }
     }
     const cached = cache?.get(packageId);
     if (cached) return cached;
@@ -490,7 +537,18 @@ export function packageLinkageFetcher(client: any): PackageLinkageFetcher {
       }
       return null;
     })();
-    cache?.set(packageId, promise);
+    if (cache) {
+      if (cache.size >= MAX_LINKAGE_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(packageId, promise);
+      void promise.then((v) => {
+        if (v === null && cache.get(packageId) === promise) {
+          cache.delete(packageId);
+        }
+      });
+    }
     return promise;
   };
 }

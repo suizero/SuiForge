@@ -41,13 +41,14 @@
  * economics. A package published here exists only on the fork; its ID,
  * versions and digests are fork-local artifacts.
  */
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants as fsConstants, existsSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, delimiter, isAbsolute, join, resolve, sep } from 'node:path';
 import { Transaction } from '@mysten/sui/transactions';
-import { runChildProcess } from '../child-process.js';
+import { killChildEscalating } from '../child-process.js';
 import {
   SUI_COIN_TYPE,
   fetchBalance,
@@ -59,9 +60,14 @@ import {
   boundPhaseOf,
   clientOfFork,
   executeAtBoundPhase,
+  isSdkActor,
+  isSdkFork,
   runForkOperation,
 } from '../sdk/internal.js';
-import { INTERNAL, forkOfSdkActor, isSdkActor, isSdkFork } from '../sdk/internal.js';
+import { INTERNAL, forkOfSdkActor } from '../sdk/internal.js';
+import { assertLoopbackRpc } from '../engine/index.js';
+import { assertTimeoutMs } from '../timeouts.js';
+import { defaultGasPriceForNetwork, isNetwork } from '../network.js';
 import {
   guardGitDependencies,
   hasMoveToml,
@@ -123,7 +129,15 @@ export interface BuildPackageOptions {
    *  must equal this (a `-<suffix>` build suffix on the probed version
    *  still matches, e.g. expected `1.85.3` accepts `1.85.3-abc123`), or
    *  buildPackage throws before compiling. Unset = record + proceed. */
-  expectedSuiVersion?: string;
+  expectedSuiVersion?: string | null;
+  /** Explicit opt-in to execute an ambient PATH-discovered compiler.
+   *  Default false: ambient compilers are never executed (06 SC-1) —
+   *  name the binary (suiBin/$SUIFORGE_SUI) or set
+   *  SUIFORGE_ALLOW_AMBIENT_SUI=1. */
+  allowAmbientSui?: boolean;
+  /** Expected sha256 of the sui binary; verified before any exec.
+   *  Also SUIFORGE_SUI_SHA256. Mismatch refuses (06 SC-1). */
+  expectedSuiSha256?: string;
   /** Build environment passed as --build-env. Default: the fork's
    *  network in publishPackage/upgradePackage, else 'mainnet' for a
    *  bare buildPackage. Pass null to never pass the flag. */
@@ -180,9 +194,18 @@ export interface BuiltPackage {
    *  local path dependencies) found by the pre-build scan. Non-empty
    *  means the compiler may have fetched code from the network. */
   gitDependencies: GitDependency[];
+  /** Non-fatal build disclosures (dropped compiler flags, buildEnv
+   *  mismatch). Surfaced in publish/upgrade result warnings (02 L3). */
+  warnings?: string[];
+  /** 'compiler' = produced by buildPackage here; 'caller-asserted' =
+   *  opts.built supplied by the caller, provenance unverified (02 L4). */
+  provenance?: 'compiler' | 'caller-asserted';
 }
 
 export interface PublishOptions extends BuildPackageOptions {
+  /** Explicit opt-in for foreign duck-typed actor/fork (02 M2).
+   *  Default false: only genuine SDK Actor/Fork are accepted. */
+  allowForeignActor?: boolean;
   /** Pre-built package (skip compilation). */
   built?: BuiltPackage;
   /** Where to append the publish record. Default:
@@ -248,15 +271,18 @@ export const CLOCK_OBJECT_ID =
 // ---------------------------------------------------------------------------
 
 /**
- * Dev fallback, documented per task spec: the toolchain binary used by
- * this repo's own e2e in the dev VM. It is only used when $SUIFORGE_SUI is
- * unset and no `sui` is on PATH, and only if the file actually exists —
- * on a user machine this path simply won't be there.
+ * Ambient compiler policy (06 SC-1 / 05 L2): a `sui` found on PATH is
+ * ambient code — under npm/npx, node_modules/.bin precedes the system
+ * PATH, so any installed package shipping a `sui` bin would otherwise
+ * be executed by doctor/builds. Therefore:
+ *  - PATH search skips relative entries and node_modules/.bin dirs;
+ *  - the old dev-VM fallback path is REMOVED from shipped code;
+ *  - an ambient PATH compiler is never executed without explicit
+ *    opt-in (allowAmbientSui / SUIFORGE_ALLOW_AMBIENT_SUI=1);
+ *  - a named binary (explicit/$SUIFORGE_SUI) is executed only after
+ *    optional sha256 verification, with a sanitized environment, and
+ *    buildPackage enforces the version pin by default.
  */
-const DEV_FALLBACK_SUI = join(
-  homedir(),
-  'workspace/bug-bounty/cetus/toolchain/sui',
-);
 
 function isExecutable(path: string): boolean {
   try {
@@ -271,12 +297,71 @@ function onPath(
   name: string,
   env: Record<string, string | undefined>,
 ): string | null {
-  for (const dir of (env.PATH ?? '').split(':')) {
-    if (!dir) continue;
+  for (const dir of (env.PATH ?? '').split(delimiter)) {
+    if (!dir || !isAbsolute(dir)) continue; // relative PATH = cwd shadowing
+    const segments = dir.split(sep);
+    if (segments.includes('node_modules')) continue; // npm bin shadowing
     const candidate = join(dir, name);
     if (isExecutable(candidate)) return candidate;
   }
   return null;
+}
+
+/** Sanitized environment for compiler execution: allowlist only, so
+ *  parent secrets/keys never reach the compiler process. */
+export function sanitizedCompilerEnv(
+  env: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of ['HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME']) {
+    if (env[key]) out[key] = env[key] as string;
+  }
+  const path = (env.PATH ?? '')
+    .split(delimiter)
+    .filter((d) => d && isAbsolute(d) && !d.split(sep).includes('node_modules'))
+    .join(delimiter);
+  out.PATH = path || '/usr/bin:/bin';
+  return out;
+}
+
+function ambientAllowed(
+  opts: { allowAmbientSui?: boolean; env?: Record<string, string | undefined> },
+): boolean {
+  if (opts.allowAmbientSui === true) return true;
+  const env = opts.env ?? process.env;
+  return env.SUIFORGE_ALLOW_AMBIENT_SUI === '1';
+}
+
+function expectedSha256(
+  opts: { expectedSuiSha256?: string; env?: Record<string, string | undefined> },
+): string | undefined {
+  const raw = opts.expectedSuiSha256 ?? (opts.env ?? process.env).SUIFORGE_SUI_SHA256;
+  if (raw === undefined) return undefined;
+  const norm = raw.trim().toLowerCase().replace(/^0x/, '');
+  if (!/^[0-9a-f]{64}$/.test(norm)) {
+    throw new Error(
+      'SuiForge: expectedSuiSha256/SUIFORGE_SUI_SHA256 must be 64 hex chars',
+    );
+  }
+  return norm;
+}
+
+/** Verify binary digest before exec; returns error string or null. */
+function verifyCompilerDigest(
+  path: string,
+  opts: { expectedSuiSha256?: string; env?: Record<string, string | undefined> },
+): string | null {
+  const expected = expectedSha256(opts);
+  if (!expected) return null;
+  let actual: string;
+  try {
+    actual = createHash('sha256').update(readFileSync(path)).digest('hex');
+  } catch (err) {
+    return `cannot read sui binary for digest check: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  return actual === expected
+    ? null
+    : `sui binary sha256 mismatch: got ${actual}, expected ${expected} — refusing to execute`;
 }
 
 /**
@@ -285,19 +370,19 @@ function onPath(
  * framework linkage and fork protocol tell one story. Duplicated as a
  * literal — importing the engine here risks a cycle and pulls the
  * engine module into every move consumer; a sync test pins the two
- * together. Builds with another compiler still work and are recorded;
- * bytecode reproducibility is only claimed against this version.
+ * together. Enforced by default in buildPackage (06 SC-1): another
+ * compiler requires explicit expectedSuiVersion (or null to opt out).
  */
 export const SUI_COMPILER_PIN = '1.85.3';
 
 export type SuiBinarySource = 'explicit' | 'env' | 'path' | 'dev-fallback';
 
 export interface FindSuiBinaryOptions {
-  /** Environment to consult for SUIFORGE_SUI / PATH (default process.env).
-   *  Threading this makes doctor testable without mutating process.env. */
   env?: Record<string, string | undefined>;
-  /** Set false to disable the dev-VM fallback (tests). Default true. */
+  /** @deprecated dev fallback removed (06 SC-1); ignored. */
   allowDevFallback?: boolean;
+  allowAmbientSui?: boolean;
+  expectedSuiSha256?: string;
 }
 
 export function findSuiBinaryWithSource(
@@ -305,33 +390,13 @@ export function findSuiBinaryWithSource(
   opts: FindSuiBinaryOptions = {},
 ): { path: string; source: SuiBinarySource } | null {
   const env = opts.env ?? process.env;
-  // Explicit/env values are returned unverified, deliberately: a binary
-  // the user named must be reported broken, never silently replaced by
-  // a different compiler (same rule as SUIFORGE_ENGINE). Probe/build
-  // surface the ENOENT with the named path.
   if (explicit) return { path: explicit, source: 'explicit' };
   if (env.SUIFORGE_SUI) return { path: env.SUIFORGE_SUI, source: 'env' };
   const pathHit = onPath('sui', env);
   if (pathHit) return { path: pathHit, source: 'path' };
-  if (
-    opts.allowDevFallback !== false &&
-    existsSync(DEV_FALLBACK_SUI) &&
-    isExecutable(DEV_FALLBACK_SUI)
-  ) {
-    return { path: DEV_FALLBACK_SUI, source: 'dev-fallback' };
-  }
   return null;
 }
 
-/**
- * Discover the sui CLI used as compiler. Order:
- *   1. explicit argument, 2. $SUIFORGE_SUI, 3. `sui` on PATH,
- *   4. documented dev fallback ~/workspace/bug-bounty/cetus/toolchain/sui
- *      (only if it exists; never on end-user machines).
- * Returns null when nothing is found — buildPackage turns that into an
- * actionable error. The binary is only ever invoked as `sui move build`;
- * see the module header for why `sui client …` is never run.
- */
 export function findSuiBinary(
   explicit?: string,
   opts: FindSuiBinaryOptions = {},
@@ -342,22 +407,117 @@ export function findSuiBinary(
 export interface SuiCompilerInfo {
   path: string;
   source: SuiBinarySource;
-  /** Parsed version (e.g. `1.85.3` or `1.85.3-abc123`), null when the
-   *  binary could not be run or its output carried no version. */
   version: string | null;
-  /** First line of `--version` output (truncated), null when it did not run. */
   raw: string | null;
-  /** Why probing failed (spawn error / non-zero exit / unparseable). */
   error?: string;
+  /** True when the binary was NOT executed (ambient, no opt-in). */
+  notExecuted?: boolean;
 }
 
 /**
- * Probe the sui compiler's version. Never throws: returns null when no
- * binary is discoverable (compiler not installed — only needed for Move
- * publish/upgrade), otherwise an info object whose `version` is null
- * with `error` set when the named/discovered binary is broken. A
- * set-but-broken SUIFORGE_SUI is reported as that binary broken; it does
- * NOT fall through to PATH.
+ * Run a process argv-only with timeout kill escalation
+ * (SIGTERM -> grace -> SIGKILL -> await close; 08 M3 shape) and a
+ * sanitized environment. Never rejects on non-zero exit.
+ */
+export function runBoundedProcess(
+  bin: string,
+  args: string[],
+  opts: {
+    timeoutMs: number;
+    env?: Record<string, string | undefined>;
+    killGraceMs?: number;
+    maxBuffer?: number;
+  },
+): Promise<{ code: number | null; signal: string | null; stdout: string; stderr: string; timedOut: boolean; spawnError?: string; killUnconfirmed?: boolean }> {
+  const timeoutMs = assertTimeoutMs(opts.timeoutMs, 'timeoutMs', {
+    defaultMs: opts.timeoutMs,
+  });
+  return new Promise((resolvePromise) => {
+    let child;
+    try {
+      child = spawn(bin, args, {
+        env: sanitizedCompilerEnv(opts.env ?? process.env),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolvePromise({
+        code: null, signal: null, stdout: '', stderr: '',
+        timedOut: false,
+        spawnError: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    const out: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    const MAX = opts.maxBuffer ?? 64 * 1024 * 1024;
+    let timedOut = false;
+    let settled = false;
+    let killing = false;
+    const finish = (r: {
+      code: number | null; signal: string | null; spawnError?: string;
+      killUnconfirmed?: boolean;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise({
+        code: r.code, signal: r.signal,
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+        timedOut,
+        ...(r.spawnError !== undefined ? { spawnError: r.spawnError } : {}),
+        ...(r.killUnconfirmed ? { killUnconfirmed: true } : {}),
+      });
+    };
+    // SIGTERM -> grace -> SIGKILL -> await close (08 M3); if even
+    // SIGKILL does not confirm exit, disclose killUnconfirmed instead
+    // of claiming the child is dead.
+    const beginKill = () => {
+      if (killing || settled) return;
+      killing = true;
+      void killChildEscalating(child, opts.killGraceMs).then((kill) => {
+        finish({
+          code: kill.closeCode,
+          signal: kill.closeSignal ?? kill.signalSent,
+          killUnconfirmed: !kill.closed,
+        });
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      beginKill();
+    }, timeoutMs);
+    child.stdout?.on('data', (c: Buffer) => {
+      outBytes += c.length;
+      if (outBytes > MAX) { beginKill(); return; }
+      out.push(c);
+    });
+    child.stderr?.on('data', (c: Buffer) => {
+      errBytes += c.length;
+      if (errBytes > MAX) { beginKill(); return; }
+      errChunks.push(c);
+    });
+    child.once('error', (err) => {
+      if (killing) return; // beginKill settles with the kill outcome
+      finish({
+        code: null, signal: null,
+        spawnError: (err as NodeJS.ErrnoException).code ?? err.message,
+      });
+    });
+    child.once('close', (code, signal) => {
+      if (killing) return; // beginKill settles (close awaited there)
+      finish({ code, signal });
+    });
+  });
+}
+
+/**
+ * Probe the sui compiler's version. Ambient PATH compilers are NOT
+ * executed without explicit opt-in (doctor must not run whatever
+ * `sui` resolves first). Named binaries are digest-checked when a
+ * sha256 is configured, then probed with sanitized env.
  */
 export async function probeSuiCompiler(
   explicit?: string,
@@ -365,44 +525,47 @@ export async function probeSuiCompiler(
 ): Promise<SuiCompilerInfo | null> {
   const found = findSuiBinaryWithSource(explicit, opts);
   if (!found) return null;
-  const timeoutMs = opts.timeoutMs ?? 5_000;
-  // Escalating kill on timeout (SIGTERM -> SIGKILL -> await close):
-  // a SIGTERM-ignoring compiler must not keep running after the probe
-  // reports it timed out.
-  const run = await runChildProcess(found.path, ['--version'], {
-    timeoutMs,
-    maxBuffer: 1024 * 1024,
-    killGraceMs: opts.killGraceMs,
-  }).then(
-    ({ stdout, stderr }) => ({
-      ok: true,
-      output: `${stdout ?? ''}${stderr ? `\n${stderr}` : ''}`.trim(),
-      error: undefined as string | undefined,
-    }),
-    (err: unknown) => {
-      const e = err as NodeJS.ErrnoException & {
-        killed?: boolean;
-        signal?: string;
-        stdout?: string;
-        stderr?: string;
-      };
-      const output = `${e.stdout ?? ''}${e.stderr ? `\n${e.stderr}` : ''}`.trim();
-      const why = e.killed
-        ? `timed out after ${timeoutMs}ms`
-        : e.signal
-          ? `killed by signal ${e.signal}`
-          : typeof e.code === 'number'
-            ? `exited with code ${e.code}`
-            : (e.code ?? e.message);
-      return { ok: false, output, error: String(why) };
-    },
-  );
-  const first = run.output.split('\n')[0]?.trim() ?? '';
-  const raw = first ? (first.length > 200 ? `${first.slice(0, 200)}…` : first) : null;
-  if (!run.ok) {
-    return { path: found.path, source: found.source, version: null, raw, error: run.error };
+  const timeoutMs = assertTimeoutMs(opts.timeoutMs, 'timeoutMs', {
+    defaultMs: 5_000,
+  });
+  if (found.source === 'path' && !ambientAllowed(opts)) {
+    return {
+      path: found.path,
+      source: found.source,
+      version: null,
+      raw: null,
+      notExecuted: true,
+      error:
+        'ambient sui on PATH not executed (06 SC-1): set SUIFORGE_SUI ' +
+        'to the compiler path, or SUIFORGE_ALLOW_AMBIENT_SUI=1 to opt in',
+    };
   }
-  const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(run.output);
+  const digestError = verifyCompilerDigest(found.path, opts);
+  if (digestError) {
+    return {
+      path: found.path, source: found.source, version: null, raw: null,
+      notExecuted: true, error: digestError,
+    };
+  }
+  const run = await runBoundedProcess(found.path, ['--version'], {
+    timeoutMs,
+    env: opts.env,
+    killGraceMs: opts.killGraceMs,
+  });
+  const output = `${run.stdout}${run.stderr ? `\n${run.stderr}` : ''}`.trim();
+  const first = output.split('\n')[0]?.trim() ?? '';
+  const raw = first ? (first.length > 200 ? `${first.slice(0, 200)}…` : first) : null;
+  if (run.spawnError || run.code !== 0) {
+    const why = run.timedOut
+      ? run.killUnconfirmed
+        ? `timed out after ${timeoutMs}ms (SIGTERM+SIGKILL sent, exit UNCONFIRMED)`
+        : `timed out after ${timeoutMs}ms (kill escalated, exit confirmed)`
+      : run.signal
+        ? `killed by signal ${run.signal}`
+        : run.spawnError ?? `exited with code ${run.code}`;
+    return { path: found.path, source: found.source, version: null, raw, error: String(why) };
+  }
+  const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(output);
   if (!match) {
     return {
       path: found.path,
@@ -432,18 +595,33 @@ export function suiVersionMatches(
 // buildPackage
 // ---------------------------------------------------------------------------
 
-function runCompiler(
+async function runCompiler(
   suiBin: string,
   args: string[],
   timeoutMs: number,
+  env?: Record<string, string | undefined>,
 ): Promise<{ stdout: string; stderr: string }> {
-  // argv-only; timeout escalates SIGTERM -> SIGKILL and awaits close
-  // before rejecting, so a timed-out compiler is not still writing
-  // build artifacts when the caller retries.
-  return runChildProcess(suiBin, args, {
-    timeoutMs,
-    maxBuffer: 64 * 1024 * 1024,
-  });
+  // argv-only, sanitized env; timeout escalates SIGTERM -> SIGKILL
+  // and awaits close before rejecting, so a timed-out compiler is
+  // not still writing build artifacts when the caller retries.
+  const run = await runBoundedProcess(suiBin, args, { timeoutMs, env });
+  if (run.spawnError || run.code !== 0) {
+    const err: any = new Error(
+      run.timedOut
+        ? run.killUnconfirmed
+          ? `compiler timed out after ${timeoutMs}ms (SIGTERM+SIGKILL sent, exit UNCONFIRMED — it may still be running)`
+          : `compiler timed out after ${timeoutMs}ms (kill escalated, exit confirmed)`
+        : run.spawnError ?? `compiler exited with code ${run.code}`,
+    );
+    err.stdout = run.stdout;
+    err.stderr = run.stderr;
+    err.code = run.spawnError ?? run.code;
+    err.killed = run.timedOut;
+    err.killUnconfirmed = run.killUnconfirmed;
+    err.signal = run.signal;
+    throw err;
+  }
+  return { stdout: run.stdout, stderr: run.stderr };
 }
 
 /** sha256 of a file, or null when it does not exist. */
@@ -601,43 +779,85 @@ export async function buildPackage(
       ? (detail) => journal(opts.fork, 'move-build', detail, undefined, opts.journalPhase)
       : undefined,
   });
-  const suiBin = findSuiBinary(opts.suiBin);
-  if (!suiBin) {
+  const found = findSuiBinaryWithSource(opts.suiBin, opts);
+  if (!found) {
     throw new Error(
       'SuiForge buildPackage: no sui CLI found (needed only to compile ' +
         'Move for publish/upgrade). Install the pinned Sui CLI ' +
         `${SUI_COMPILER_PIN} ` +
-        '(https://docs.sui.io/guides/developer/getting-started/sui-install), ' +
-        'put `sui` on PATH, or set SUIFORGE_SUI=/path/to/sui. ' +
+        '(https://docs.sui.io/guides/developer/getting-started/sui-install) ' +
+        'and set SUIFORGE_SUI=/path/to/sui (ambient PATH compilers are ' +
+        'not executed without SUIFORGE_ALLOW_AMBIENT_SUI=1). ' +
         'SuiForge uses it as a compiler only (`sui move build`), never ' +
         '`sui client publish`.',
     );
   }
-  const buildEnv = opts.buildEnv === undefined ? 'mainnet' : opts.buildEnv;
-  const timeoutMs = opts.timeoutMs ?? 300_000;
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+  const suiBin = found.path;
+  if (found.source === 'path' && !ambientAllowed(opts)) {
     throw new Error(
-      `SuiForge buildPackage: timeoutMs must be a positive number, got ${opts.timeoutMs} ` +
-        '(0 would disable the compiler timeout entirely).',
+      `SuiForge buildPackage: refusing to execute ambient sui compiler ` +
+        `found on PATH (${suiBin}) — PATH shadowing (node_modules/.bin) ` +
+        'makes ambient execution unsafe (06 SC-1). Set ' +
+        'SUIFORGE_SUI=/path/to/sui to name the compiler, or ' +
+        'SUIFORGE_ALLOW_AMBIENT_SUI=1 / { allowAmbientSui: true } to opt in.',
     );
   }
-  // Probe BEFORE compiling (GAP 10): strict-mode mismatch must fail
-  // before any bytecode is produced, and existing mock compilers that
-  // record their last invocation's args keep seeing the build args.
-  // Probe failure alone never fails the build — version records as null.
-  const compiler = await probeSuiCompiler(suiBin);
+  const digestError = verifyCompilerDigest(suiBin, opts);
+  if (digestError) {
+    throw new Error(`SuiForge buildPackage: ${digestError} (binary: ${suiBin})`);
+  }
+  const buildEnv = opts.buildEnv === undefined ? 'mainnet' : opts.buildEnv;
+  // 05 L6: buildEnv allowlist (argv flag-confusion hardening).
   if (
-    opts.expectedSuiVersion !== undefined &&
-    !suiVersionMatches(compiler?.version ?? null, opts.expectedSuiVersion)
+    buildEnv !== null &&
+    buildEnv !== 'mainnet' &&
+    buildEnv !== 'testnet' &&
+    buildEnv !== 'devnet'
   ) {
+    throw new Error(
+      `SuiForge buildPackage: invalid buildEnv ${JSON.stringify(buildEnv)} ` +
+        '(expected mainnet | testnet | devnet | null)',
+    );
+  }
+  const timeoutMs = assertTimeoutMs(opts.timeoutMs, 'timeoutMs', {
+    defaultMs: 300_000,
+  });
+  const buildWarnings: string[] = [];
+  if (
+    buildEnv !== null &&
+    opts.fork?.network &&
+    isNetwork(opts.fork.network) &&
+    buildEnv !== opts.fork.network
+  ) {
+    buildWarnings.push(
+      `SuiForge buildPackage: buildEnv ${buildEnv} differs from fork ` +
+        `network ${opts.fork.network} — linkage may not match the fork`,
+    );
+  }
+  // Probe BEFORE compiling; version pin enforced BY DEFAULT (06 SC-1).
+  // expectedSuiVersion: undefined = pin, string = that version,
+  // null = explicit unpinned opt-out (recorded, warned).
+  const compiler = await probeSuiCompiler(suiBin, opts);
+  const expectedVersion =
+    opts.expectedSuiVersion === undefined
+      ? SUI_COMPILER_PIN
+      : opts.expectedSuiVersion;
+  if (expectedVersion === null) {
+    buildWarnings.push(
+      'SuiForge buildPackage: compiler version pin explicitly disabled ' +
+        `(expectedSuiVersion: null); probed ${compiler?.version ?? 'unknown'} ` +
+        `vs pin ${SUI_COMPILER_PIN} — bytecode reproducibility not claimed`,
+    );
+  } else if (!suiVersionMatches(compiler?.version ?? null, expectedVersion)) {
     throw new Error(
       `SuiForge buildPackage: sui compiler version ` +
         `${compiler?.version ?? 'unknown'} does not match expected ` +
-        `${opts.expectedSuiVersion} (binary: ${suiBin}` +
+        `${expectedVersion} (binary: ${suiBin}` +
         `${compiler?.error ? `, probe: ${compiler.error}` : ''}); install ` +
-        'the pinned Sui CLI or unset expectedSuiVersion — bytecode ' +
-        'reproducibility is only claimed against the pinned compiler ' +
-        `(${SUI_COMPILER_PIN})`,
+        'the pinned Sui CLI (set SUIFORGE_SUI=/path/to/sui), pass expectedSuiVersion for another ' +
+        'compiler, or expectedSuiVersion: null to explicitly opt out — ' +
+        'bytecode reproducibility is only claimed against the pinned ' +
+        `compiler (${SUI_COMPILER_PIN})`,
     );
   }
   const publishedToml = join(absDir, 'Published.toml');
@@ -654,15 +874,15 @@ export async function buildPackage(
   // named as unknown. Dropping --client.config isolation because
   // --build-env was rejected (or because a compile error mentioned
   // "unexpected argument") would let the compiler load real keys.
+  // --flag=value form for free-string values (05 L6 argv hardening).
   const makeArgs = (isolated: boolean, withBuildEnv: boolean): string[] => [
     'move',
-    ...(isolated ? ['--client.config', join(configDir, 'client.yaml')] : []),
+    ...(isolated ? [`--client.config=${join(configDir, 'client.yaml')}`] : []),
     'build',
     '--dump-bytecode-as-base64',
     '--no-tree-shaking',
-    '--path',
-    absDir,
-    ...(withBuildEnv && buildEnv !== null ? ['--build-env', buildEnv] : []),
+    `--path=${absDir}`,
+    ...(withBuildEnv && buildEnv !== null ? [`--build-env=${buildEnv}`] : []),
   ];
   let stdout = '';
   let stderr = '';
@@ -671,12 +891,20 @@ export async function buildPackage(
   try {
     let isolated = true;
     let withBuildEnv = buildEnv !== null;
+    // Total deadline across flag-drop retries (08 L1: previously each
+    // retry re-armed the full timeout, worst case ~3x).
+    const deadline = Date.now() + timeoutMs;
     for (;;) {
       try {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`compiler timed out after ${timeoutMs}ms (total, incl. retries)`);
+        }
         ({ stdout, stderr } = await runCompiler(
           suiBin,
           makeArgs(isolated, withBuildEnv),
-          timeoutMs,
+          remaining,
+          opts.env,
         ));
         usedBuildEnv = withBuildEnv;
         compileFailure = null;
@@ -687,10 +915,20 @@ export async function buildPackage(
         if (unsupported.has('--build-env') && withBuildEnv) {
           withBuildEnv = false;
           dropped = true;
+          // 02 L3: never silent — wrong-environment linkage risk.
+          buildWarnings.push(
+            'SuiForge buildPackage: compiler rejected --build-env; ' +
+              'retried without it — linkage environment is unverified',
+          );
         }
         if (unsupported.has('--client.config') && isolated) {
           isolated = false;
           dropped = true;
+          buildWarnings.push(
+            'SuiForge buildPackage: compiler rejected --client.config; ' +
+              'retried WITHOUT config isolation — the compiler may load ' +
+              'your real sui config/keys',
+          );
         }
         if (dropped) continue;
         compileFailure = compilerError(suiBin, absDir, err);
@@ -748,6 +986,8 @@ export async function buildPackage(
     buildEnv,
     stderr,
     gitDependencies: dependencyScan.gitDependencies,
+    warnings: buildWarnings,
+    provenance: 'compiler',
   };
 }
 
@@ -1058,12 +1298,33 @@ function actorProvenance(
   return { impersonated: true, foreign: true };
 }
 
+/** Pre-execute journal (08 L6): failure refuses the execute — a
+ *  publish must never execute unjournalled on a genuine Fork. The
+ *  entry is SDK-internal (provenance 'sdk', High1) and carries
+ *  sender/impersonation grading (High2). */
+function journalPreExecute(
+  fork: MoveFork | null | undefined,
+  kind: string,
+  detail: string,
+  phase?: 'setup' | 'exploit',
+  extra?: { sender?: string; impersonated?: boolean },
+): void {
+  if (!fork || typeof fork.logJournal !== 'function') return;
+  const ok = journal(fork, kind, detail, undefined, phase, extra);
+  if (!ok) {
+    throw new Error(
+      'SuiForge publishPackage: pre-execute journal entry failed; ' +
+        'refusing to execute unjournalled. Nothing was submitted.',
+    );
+  }
+}
+
 
 /** Failure embedded in a returned (non-throwing) execute result. */
 function publishEffectsFailure(result: any): string | undefined {
   const status = result?.effects?.status ?? result?.status;
   if (status && typeof status === 'object') {
-    if (status.success === false || status.status === 'failure') {
+    if (status.success === false || status.status === 'failure' || status.status === 'failed') {
       const err = status.error;
       return typeof err === 'string'
         ? err
@@ -1071,9 +1332,15 @@ function publishEffectsFailure(result: any): string | undefined {
           ? JSON.stringify(err, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))
           : 'transaction effects report failure';
     }
+    if (status.success === true || status.status === 'success') {
+      if (typeof result?.error === 'string' && result.error) return result.error;
+      return undefined;
+    }
   }
   if (typeof result?.error === 'string' && result.error) return result.error;
-  return undefined;
+  // 02 L9: absent/unrecognized status is NOT success — fabricated
+  // minimal effects must not yield a "published" result.
+  return 'effects carry no recognizable success status (refusing to treat unknown outcome as published)';
 }
 
 /**
@@ -1134,6 +1401,9 @@ function validateBuiltForPublish(built: BuiltPackage): BuiltPackage {
     dependencies: deps,
     digest,
     digestHex: `0x${Buffer.from(digest).toString('hex')}`,
+    // 02 L4: caller-supplied built is author-asserted provenance
+    // unless it came from buildPackage in this process.
+    provenance: built.provenance === 'compiler' ? 'compiler' : 'caller-asserted',
   };
 }
 
@@ -1205,6 +1475,41 @@ async function appendPublishRecord(
  * artifact; linkage is against the real mainnet framework (0x1/0x2) and
  * any mainnet dependencies the package was built against.
  */
+/**
+ * 02 M2 brand/loopback gate shared by publish/upgrade/moveCall.
+ * Genuine SDK Actor/Fork only by default; foreign duck-typed shapes
+ * require explicit allowForeignActor opt-in (their execute could be
+ * a mainnet signer — none of the SDK safety properties apply).
+ * A fork rpcUrl, when present, must be loopback regardless.
+ */
+export function assertMoveActorFork(
+  fork: MoveFork | null | undefined,
+  actor: MoveActor,
+  opts: { allowForeignActor?: boolean },
+  context: string,
+): void {
+  if (fork && typeof fork.rpcUrl === 'string' && fork.rpcUrl !== '') {
+    assertLoopbackRpc(fork.rpcUrl);
+  }
+  if (opts.allowForeignActor === true) return;
+  if (!isSdkActor(actor)) {
+    throw new Error(
+      `SuiForge ${context}: refusing foreign duck-typed actor — pass a ` +
+        'genuine SDK Actor (fork.as/ephemeral/signedActor), or ' +
+        '{ allowForeignActor: true } if you accept that its execute() ' +
+        'carries none of the SDK loopback/journal/taint guarantees ' +
+        '(a foreign signer could publish/upgrade/call on a real network).',
+    );
+  }
+  if (fork !== null && fork !== undefined && !isSdkFork(fork)) {
+    throw new Error(
+      `SuiForge ${context}: refusing foreign duck-typed fork — pass a ` +
+        'genuine SDK Fork (createFork), null, or ' +
+        '{ allowForeignActor: true } to opt in explicitly.',
+    );
+  }
+}
+
 export async function publishPackage(
   fork: MoveFork | null,
   actor: MoveActor,
@@ -1241,6 +1546,7 @@ async function publishPackageLocked(
         '(fork.as(address) / fork.ephemeral()) with address + execute().',
     );
   }
+  assertMoveActorFork(fork, actor, opts, 'publishPackage');
   const boundPhase = phase;
   if (!/^0x[0-9a-fA-F]{1,64}$/.test(actor.address) || /^0x0+$/.test(actor.address)) {
     throw new Error(
@@ -1287,6 +1593,26 @@ async function publishPackageLocked(
             : 'mainnet'),
       })),
   );
+  if (opts.built) built.provenance = 'caller-asserted';
+  const publishWarnings: string[] = [...(built.warnings ?? [])];
+  if (
+    opts.buildEnv !== undefined &&
+    opts.buildEnv !== null &&
+    fork?.network &&
+    isNetwork(fork.network) &&
+    opts.buildEnv !== fork.network
+  ) {
+    publishWarnings.push(
+      `SuiForge publishPackage: buildEnv ${opts.buildEnv} differs from ` +
+        `fork network ${fork.network} — linkage may not match the fork`,
+    );
+  }
+  if (built.provenance === 'caller-asserted') {
+    publishWarnings.push(
+      'SuiForge publishPackage: opts.built provenance is caller-asserted ' +
+        '(digest/dir/compiler version not independently verified)',
+    );
+  }
 
   const tx = new Transaction();
   const [upgradeCap] = tx.publish({
@@ -1331,6 +1657,14 @@ async function publishPackageLocked(
           available > 0n && available < desiredBudget
             ? available
             : desiredBudget;
+        if (opts.gasBudget !== undefined && budget < desiredBudget) {
+          // 02 L2: explicit budget silently capped -> warn loudly.
+          publishWarnings.push(
+            `SuiForge publishPackage: explicit gasBudget ${desiredBudget} ` +
+              `capped at readable balance ${available} — publish may abort ` +
+              'InsufficientGas; fund the actor or lower gasBudget',
+          );
+        }
         tx.setGasPayment(
           coins.slice(0, 256).map((c) => ({
             objectId: c.objectId,
@@ -1338,7 +1672,11 @@ async function publishPackageLocked(
             digest: c.digest,
           })),
         );
-        tx.setGasPrice(100);
+        tx.setGasPrice(
+          isNetwork(fork?.network)
+            ? defaultGasPriceForNetwork(fork.network)
+            : 100,
+        );
         tx.setGasBudget(budget);
       }
     } catch {
@@ -1357,25 +1695,17 @@ async function publishPackageLocked(
       { phase: phase ?? 'setup', _internal: INTERNAL },
     );
   }
-  const journalled = journal(
+  journalPreExecute(
     fork,
     'move-publish',
     `publishing ${basename(built.dir)} (${built.modules.length} module(s), ` +
       `deps ${built.dependencies.join(',') || 'none'}, digest ${built.digestHex}, ` +
-      `compiler sui ${built.suiVersion ?? 'unknown'}) ` +
+      `compiler sui ${built.suiVersion ?? 'unknown'}, ` +
+      `provenance ${built.provenance ?? 'caller-asserted'}) ` +
       `as ${actor.address}`,
-    undefined,
     phase,
     { sender: actor.address, impersonated: provenance.impersonated },
   );
-  if (!journalled && typeof fork?.logJournal === 'function') {
-    // 08L6: pre-execute journal failure refuses — executing
-    // unjournalled would under-report provenance.
-    throw new Error(
-      'SuiForge publishPackage: pre-execute journal entry failed; ' +
-        'refusing to execute unjournalled. Nothing was submitted.',
-    );
-  }
 
   // Foreign-actor phase-flip guard: SDK Actors taint under the bound
   // phase via executeAtBoundPhase; a foreign MoveActor may not, so if
@@ -1384,7 +1714,7 @@ async function publishPackageLocked(
   if (
     boundPhase === 'exploit' &&
     (fork as any)?.currentPhase === 'setup' &&
-    (actor as any).impersonated === undefined
+    !isSdkActor(actor)
   ) {
     if (typeof fork?.logTaint !== 'function') {
       throw new Error(
@@ -1452,7 +1782,7 @@ async function publishPackageLocked(
     { sender: actor.address, impersonated: provenance.impersonated, status: 'success' },
   );
 
-  const warnings: string[] = [];
+  const warnings: string[] = [...publishWarnings];
   if (!upgradeCapId) {
     warnings.push(
       'SuiForge publishPackage: published ' + packageId + ' but no ' +
@@ -1484,6 +1814,7 @@ async function publishPackageLocked(
         publisher: actor.address,
         digest,
         build_digest: built.digestHex,
+        build_provenance: built.provenance ?? 'caller-asserted',
         compiler_version: built.suiVersion ?? 'unknown',
         compiler_build_env:
           built.usedBuildEnv === undefined
@@ -1613,11 +1944,12 @@ export function buildMoveCallTx(
 export async function moveCall(
   actor: MoveActor,
   spec: MoveCallSpec,
-  opts?: { gasBudget?: bigint | number },
+  opts?: { gasBudget?: bigint | number; allowForeignActor?: boolean },
 ): Promise<any> {
   if (!actor || typeof actor.execute !== 'function') {
     throw new Error('SuiForge moveCall: actor must have execute() (SDK Actor).');
   }
+  assertMoveActorFork(null, actor, opts ?? {}, 'moveCall');
   const tx = buildMoveCallTx(spec);
   return actor.execute(tx, opts);
 }

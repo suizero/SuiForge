@@ -28,7 +28,7 @@
  * Reads only: no taint, no stamp effect.
  */
 import { deriveDynamicFieldID } from '@mysten/sui/utils';
-import { clientOfFork } from './internal.js';
+import { boundedClient, clientOfFork } from './internal.js';
 import {
   contentUidOffset,
   fetchObjects,
@@ -103,7 +103,7 @@ const MAX_LIST_PAGES = 100;
 function clientOf(fork: any): any {
   // Real Fork: #private client via the internal registry (SFR-01).
   // Foreign { client } mocks: their own property. Bare client: itself.
-  return clientOfFork(fork) ?? fork;
+  return clientOfFork(fork) ?? boundedClient(fork);
 }
 
 function bcsBytes(value: any): Uint8Array {

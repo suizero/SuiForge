@@ -100,7 +100,7 @@ test('AddressOwner fragment address.address parsed and compared', async () => {
 });
 
 test('package (asMoveObject: null) handled explicitly, not thrown/matched blindly', async () => {
-  const pkgFork = forkWith({ Immutable: true }, null);
+  const pkgFork = forkWith({ Immutable: true }, 'package');
   const r = await verifyObjectAtCheckpoint(pkgFork, '0x6', 100, {
     fetchFn: fetchReturning({
       version: 1069079502,
@@ -126,6 +126,46 @@ test('package (asMoveObject: null) handled explicitly, not thrown/matched blindl
     },
   );
   assert.equal(typed.matches, false);
+  // Fork type-unknown (no type) is NOT a package match.
+  const unknown = await verifyObjectAtCheckpoint(
+    forkWith({ Immutable: true }, null),
+    '0x6',
+    100,
+    {
+      fetchFn: fetchReturning({
+        version: 1069079502,
+        digest: DIGEST,
+        owner: { __typename: 'Immutable' },
+        asMoveObject: null,
+      }),
+    },
+  );
+  assert.equal(unknown.matches, false);
+});
+
+test('consensus startVersion compared like shared initialSharedVersion', async () => {
+  const fork = forkWith({
+    ConsensusAddressOwner: { owner: ADDR, startVersion: '5' },
+  });
+  const base = {
+    ...liveClock,
+    owner: {
+      __typename: 'ConsensusAddressOwner',
+      startVersion: 5,
+      address: { address: ADDR },
+    },
+  };
+  const ok = await verifyObjectAtCheckpoint(fork, '0x6', 100, {
+    fetchFn: fetchReturning(base),
+  });
+  assert.equal(ok.matches, true);
+  const bad = await verifyObjectAtCheckpoint(fork, '0x6', 100, {
+    fetchFn: fetchReturning({
+      ...base,
+      owner: { ...base.owner, startVersion: 9 },
+    }),
+  });
+  assert.equal(bad.matches, false);
 });
 
 test('unknown/missing owner __typename fails closed', async () => {

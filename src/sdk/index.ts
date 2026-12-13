@@ -1853,7 +1853,7 @@ export async function verifyObjectAtCheckpoint(
             'owner { __typename ' +
             '... on AddressOwner { address { address } } ' +
             '... on ObjectOwner { address { address } } ' +
-            '... on ConsensusAddressOwner { address { address } } ' +
+            '... on ConsensusAddressOwner { startVersion address { address } } ' +
             '... on Shared { initialSharedVersion } } ' +
             'asMoveObject { contents { type { repr } } } } }',
         }),
@@ -1930,7 +1930,8 @@ export async function verifyObjectAtCheckpoint(
   const upstreamTypeRaw: string | null =
     upstream.asMoveObject === null
       ? null
-      : typeof upstream.asMoveObject?.contents?.type?.repr === 'string'
+      : typeof upstream.asMoveObject?.contents?.type?.repr === 'string' &&
+          upstream.asMoveObject.contents.type.repr.length > 0
         ? upstream.asMoveObject.contents.type.repr
         : (() => {
             throw new Error(
@@ -1945,6 +1946,7 @@ export async function verifyObjectAtCheckpoint(
   let upstreamOwnerKind: string;
   let upstreamOwnerRaw: string | null;
   let upstreamInitialSharedVersion: string | null = null;
+  let upstreamStartVersion: string | null = null;
   switch (ownerTypename) {
     case 'AddressOwner':
     case 'ObjectOwner':
@@ -1963,6 +1965,25 @@ export async function verifyObjectAtCheckpoint(
         );
       }
       upstreamOwnerRaw = addr;
+      if (ownerTypename === 'ConsensusAddressOwner') {
+        // startVersion is part of consensus-owner identity (live
+        // schema: ConsensusAddressOwner.startVersion: UInt53);
+        // compare it like Shared initialSharedVersion.
+        const sv = upstream.owner?.startVersion;
+        upstreamStartVersion =
+          typeof sv === 'number' && Number.isSafeInteger(sv) && sv >= 0
+            ? String(sv)
+            : typeof sv === 'string' && /^\d+$/.test(sv)
+              ? sv
+              : null;
+        if (upstreamStartVersion === null) {
+          throw new Error(
+            `SuiForge verify: malformed upstream ConsensusAddressOwner ` +
+              `startVersion ${JSON.stringify(sv)} from ${graphqlUrl} ` +
+              `for ${id}; refusing partial verification`,
+          );
+        }
+      }
       break;
     }
     case 'Shared': {
@@ -2043,9 +2064,17 @@ export async function verifyObjectAtCheckpoint(
     matches:
       forkVersion === upstreamVersion &&
       obj.digest === upstreamDigest &&
-      // Type must agree exactly; both-null is the package case
-      // (asMoveObject: null upstream, no Move type on the fork).
-      forkType === upstreamType &&
+      // Type must agree exactly. Upstream null is a package
+      // (asMoveObject: null) and requires the fork's positive
+      // package signal (type 'package') — a fork object with no /
+      // conflicting type aliases is type-unknown, never a package
+      // match. Malformed types (invalid: prefix) never match.
+      (upstreamType === null
+        ? obj.type === 'package'
+        : forkType !== null &&
+          !forkType.startsWith('invalid:') &&
+          !upstreamType.startsWith('invalid:') &&
+          forkType === upstreamType) &&
       forkOwner === upstreamOwner &&
       // Owner kind compared explicitly: shared and immutable both
       // have owner null and must never match each other. Unknown
@@ -2056,7 +2085,11 @@ export async function verifyObjectAtCheckpoint(
       (upstreamOwnerKind !== 'shared' ||
         (obj.owner.kind === 'shared' &&
           String(obj.owner.initialSharedVersion) ===
-            upstreamInitialSharedVersion)),
+            upstreamInitialSharedVersion)) &&
+      // Consensus owners also agree on startVersion.
+      (upstreamOwnerKind !== 'consensus' ||
+        (obj.owner.kind === 'consensus' &&
+          String(obj.owner.startVersion) === upstreamStartVersion)),
   };
 }
 

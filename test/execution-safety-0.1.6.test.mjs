@@ -426,3 +426,32 @@ test('02 L6: invalid gasPrice rejected before submission', async () => {
   );
   assert.equal(calls.execute.length, 0);
 });
+
+test('02 L2/L3: network gas price; dropped --build-env warns', async (t) => {
+  let seenTx;
+  const actor = {
+    address: ACTOR,
+    execute: async (tx) => { seenTx = tx; return publishResult(); },
+  };
+  const fork = {
+    rpcUrl: 'http://127.0.0.1:19000', network: 'testnet',
+    logJournal: () => {}, logTaint: () => {},
+    client: mockClient().client,
+    status: async () => ({ forkedAtCheckpoint: 100 }),
+  };
+  await publishPackage(fork, actor, '/tmp/pkg', {
+    built: BUILT, recordPath: null, allowForeignActor: true,
+  });
+  assert.equal(String(seenTx.getData().gasData.price), '1000',
+    'testnet RGP, not hardcoded mainnet 100');
+
+  const dir = tempPackage(t);
+  const bin = fakeBinary(t,
+    'if [ "$1" = "--version" ]; then echo "sui 1.85.3"; exit 0; fi\n' +
+    'case " $* " in *"--build-env="*) echo "error: unexpected argument \'--build-env\'" >&2; exit 2;; esac\n' +
+    `printf '%s' '${BUILD_JSON}'`);
+  const built = await buildPackage(dir, { suiBin: bin });
+  assert.equal(built.usedBuildEnv, false);
+  assert.ok(built.warnings?.some((w) => /build-env/.test(w)),
+    `dropped flag warned: ${JSON.stringify(built.warnings)}`);
+});

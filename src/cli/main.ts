@@ -1801,8 +1801,9 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
         name: 'sui compiler',
         status: 'warn',
         detail:
-          `${compiler.path} (source=${compiler.source}) could not be ` +
-          `probed: ${compiler.error ?? 'unknown error'} — Move ` +
+          `${compiler.path} (source=${compiler.source}) ` +
+          `${compiler.notExecuted ? 'was not executed' : 'could not be probed'}: ` +
+          `${compiler.error ?? 'unknown error'} — Move ` +
           'publish/upgrade will fail until this is fixed; a named ' +
           'SUIFORGE_SUI is reported broken, not replaced via PATH',
       });
@@ -1811,8 +1812,8 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
         compiler.version === move.SUI_COMPILER_PIN ||
         compiler.version.startsWith(`${move.SUI_COMPILER_PIN}-`);
       const fallbackNote =
-        compiler.source === 'dev-fallback'
-          ? ' (dev-VM fallback path — set SUIFORGE_SUI or install sui on PATH for a portable setup)'
+        compiler.source === 'path'
+          ? ' (ambient PATH compiler, explicitly opted in)'
           : '';
       checks.push(
         matchesPin
@@ -1828,9 +1829,10 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
               status: 'warn',
               detail:
                 `${compiler.path} (sui ${compiler.version}; pinned ` +
-                `compiler is ${move.SUI_COMPILER_PIN} — builds still ` +
-                'work, bytecode reproducibility is claimed against the ' +
-                `pin)${fallbackNote}`,
+                `compiler is ${move.SUI_COMPILER_PIN} — builds refuse ` +
+                'this compiler by default (version pin enforced); pass ' +
+                'expectedSuiVersion or install the pin' +
+                `)${fallbackNote}`,
             },
       );
     }

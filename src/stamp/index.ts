@@ -1997,6 +1997,13 @@ function computeStampInner(
       // fidelity markers on it must stay RED).
       if (e.kind === 'custom-client' || e.kind === 'raw-client') continue;
     }
+    // 01 F2: unverified starting state caps YELLOW; verified is neutral.
+    if (e.kind === 'state-verification-unverified') {
+      add('yellow:state-unverified', 'YELLOW',
+        'starting state was not independently spot-verified against upstream at the pin — exactness is engine-asserted; stamp capped at YELLOW');
+      continue;
+    }
+    if (e.kind === 'state-verification') continue;
     if (e.customClient === 'invalid') {
       add('yellow:custom-client', 'YELLOW',
         'custom RPC client flag on a journal entry is malformed — cannot verify the evidence was engine-verified; stamp capped at YELLOW, rerun with the stock client for GREEN');

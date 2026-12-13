@@ -4797,10 +4797,8 @@ export class Fork {
       const stdout = await this.runBinaryCli([
         '--json',
         'advance-clock',
-        '--rpc-addr',
-        this.rpcAddr(),
-        '--duration-ms',
-        String(durationMs),
+        `--rpc-addr=${this.rpcAddr()}`,
+        `--duration-ms=${durationMs}`,
       ]);
       const after = await this.status();
       const delta = after.timestampMs - before.timestampMs;
@@ -4867,8 +4865,7 @@ export class Fork {
       await this.runBinaryCli([
         '--json',
         'advance-checkpoint',
-        '--rpc-addr',
-        this.rpcAddr(),
+        `--rpc-addr=${this.rpcAddr()}`,
       ]);
       const after = await this.status();
       if (!(after.checkpoint > before.checkpoint)) {
@@ -4908,8 +4905,7 @@ export class Fork {
     const stdout = await this.runBinaryCli([
       '--json',
       'status',
-      '--rpc-addr',
-      this.rpcAddr(),
+      `--rpc-addr=${this.rpcAddr()}`,
     ]);
     return parseStatus(stdout, this.rpcUrl);
   }
@@ -5551,21 +5547,27 @@ export class Fork {
           `snapshot destination ${dest} already exists; refusing to reuse snapshot id ${id}`,
         );
       }
-      await cp(dataDir, staging, {
-        recursive: true,
-        dereference: false,
-        errorOnExist: true,
-        force: false,
-      });
+      await withTimeout(
+        cp(dataDir, staging, {
+          recursive: true,
+          dereference: false,
+          errorOnExist: true,
+          force: false,
+        }),
+        600_000,
+        () => new ReadTimeoutError('snapshot copy', 600_000),
+      );
       await assertSafeTree(staging);
       await rename(staging, dest);
     } catch (err) {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
-      await this.restartEngine().catch(() => undefined);
+      const restarted = await this.restartEngine()
+        .then(() => true)
+        .catch(() => false);
       throw new Error(
         `SuiForge: snapshot copy ${dataDir} -> ${dest} failed: ` +
           `${err instanceof Error ? err.message : String(err)} ` +
-          '(engine restart attempted)',
+          (restarted ? '(engine restarted)' : '(engine restart ALSO failed)'),
       );
     }
     // Taint before restart: the snapshot exists on disk even if the
@@ -5668,12 +5670,16 @@ export class Fork {
       assertSafeDir(snapRoot);
       await assertSafeTree(src);
       assertSafeDir(dataDir, { allowMissing: true });
-      await cp(src, staging, {
-        recursive: true,
-        dereference: false,
-        errorOnExist: true,
-        force: false,
-      });
+      await withTimeout(
+        cp(src, staging, {
+          recursive: true,
+          dereference: false,
+          errorOnExist: true,
+          force: false,
+        }),
+        600_000,
+        () => new ReadTimeoutError('revert copy', 600_000),
+      );
       await assertSafeTree(staging);
       let movedAside = false;
       try {
@@ -5767,17 +5773,34 @@ export class Fork {
   private async restartEngine(): Promise<void> {
     const engine = this.engine as Engine;
     const cfg = engine.config;
+    let swapped: Engine | null = null;
     if (cfg.seedAddresses?.length || cfg.seedObjects?.length) {
-      this.engine = new Engine({
+      swapped = new Engine({
         ...cfg,
         seedAddresses: undefined,
         seedObjects: undefined,
       });
-      // Snapshot/revert may hold the lifecycle lock across this
-      // restart; the replacement engine reenters that hold.
-      this.engine.inheritLifecycleHoldFrom(engine);
+      swapped.inheritLifecycleHoldFrom(engine);
+      this.engine = swapped;
+      // 08 L7: disclose the seedless swap (state.json seed lists are
+      // rewritten empty by the resumed engine) in the journal.
+      this.logJournal(
+        'restart',
+        'engine restarted seedless for snapshot/revert resume; ' +
+          'state.json seed lists rewritten empty (manifest in dataDir ' +
+          'still carries seed scope)',
+        undefined,
+        undefined,
+        { _internal: INTERNAL },
+      );
     }
-    await (this.engine as Engine).start();
+    try {
+      await (this.engine as Engine).start();
+    } catch (err) {
+      // Restore the seeded engine config so a retry is not seedless.
+      if (swapped) this.engine = engine;
+      throw err;
+    }
     this.recreateClient();
   }
 

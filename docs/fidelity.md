@@ -121,11 +121,23 @@ Printed in every report. Read before you file.
 - **N9 — Post-fork versions, digests, and checkpoints are fork-local
   artifacts**, not mainnet identifiers. Never quote them as mainnet
   facts.
-- **N10 — Retention window, no archive knob.** Upstream retention is
-  roughly 2-5 epochs; no archive/custom endpoint config exists today,
-  so aged pins become unforkable and unactionable. Pin recently,
-  re-pin before filing. Engine protocol-version ceiling (1.85.3)
-  applies to newer pins.
+- **N10 — Retention window, no archive knob.** What expires first is
+  not the checkpoint: measured 2026-12-13 on public mainnet GraphQL,
+  checkpoint metadata and object-by-id reads at a ~20 h-old pin still
+  worked, but ADDRESS enumeration/balance at the pin failed with
+  "Request is outside consistent range" — the consistent-range
+  boundary was ~1.0-1.1 h old (~15-17k checkpoints), not 2-5 epochs.
+  Address seeding therefore silently seeds EMPTY at pins only hours
+  old (measured 2026-12-12: pin 355050000 at 6.67 h, same epoch,
+  whale enumerated empty; fresh pin passed exact) — far inside the
+  24 h stale-pin stamp budget, which is a freshness rule, not a
+  seeding guarantee. `createFork` now preflights address enumeration
+  at an explicit pin + seedAddresses and refuses an aged-out pin
+  loudly (`PinAgedOutError`; `allowAgedPin`/`pinPreflight: false`
+  for archive upstreams); seed object IDs (`seedObjects`) for older
+  pins. No archive/custom endpoint config exists today. Pin
+  recently, re-pin before filing. Engine protocol-version ceiling
+  (1.85.3) applies to newer pins.
 - **N11 — External systems are not forked:** bridges, the Walrus
   epoch/committee, oracle keepers, Seal key servers, anything
   off-chain. Oracle prices in particular go stale at the pin — see
@@ -278,7 +290,7 @@ never claimed as support.
 | Single MoveCall, SplitCoins→call/transfer, gas input | SUPPORTED | e2e + unit |
 | Multi-MoveCall / result chaining / NestedResult / MakeMoveVec / MergeCoins | PARTIAL | raw PTB works; no helpers, unit-only |
 | Bare `tx.object(id)` in execute | PARTIAL | auto-resolves against fork state in `actor.execute`; e2e bare `tx.object(0x6)` executed @354795672 (mutability derived from MoveCall params); owned/Receiving unit-proven |
-| Owned objects (seeded / by-id) | SUPPORTED | explicit `seedObjects` exact; address seeding can silently return empty at old pins (upstream retention, reproduced 2026-12-11) |
+| Owned objects (seeded / by-id) | SUPPORTED | explicit `seedObjects` exact; address seeding enumerates empty once the pin leaves the upstream consistent range (measured ~1 h, 2026-12-13; reproduced at 6.67 h pin age 2026-12-12) — preflight now refuses aged-out pins loudly |
 | Shared mutable / immutable / initialSharedVersion | SUPPORTED | lazy fetch + e2e clock |
 | Wrapped / Receiving / party objects | MISSING | no helpers |
 | Dynamic fields read/list/closure | PARTIAL | helpers shipped; singular read e2e-proven (0x5 u64=2 field @354795672); enumeration is local-writes-only (0x5/DenyList mainnet children enumerate empty even seeded; probe @354826136), by-name read is the mainnet path |

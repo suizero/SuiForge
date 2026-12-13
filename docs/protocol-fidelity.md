@@ -59,13 +59,13 @@ on the fork is profitable on mainnet.
 
 | Protocol | Pin | Proven exactly | Fence |
 |---|---|---|---|
-| Navi (`navi`, `navi-withdraw`) | 354854233 / 354861165 | deposit ×2; deposit/withdraw/borrow/repay; live-mainnet dry-run deposit exact match (balanceChange, gas, events) | abort 1502 frozen oracle without mainnet oracle prologue; liquidation unproven |
+| Navi (`navi`, `navi-withdraw`, `navi-oracle-prologue`, `navi-liquidation-replay`) | 354854233 / 354861165 / 355364973 / 355353188 | deposit x2; deposit/withdraw/borrow/repay; dry-run exact match; oracle prologue replicated (control abort 1502, borrow 4,300,000 USDC exact, liquidate-healthy 1606); real liquidation PTB replay, event type sequence 14/14 | liquidation payload amounts are mainnet source-event values (fork capture: types + balanceChanges); gas differs |
 | Cetus CLMM LP (`cetus-lp`) | 354861484 | position NFT open/add/remove/collect/close lifecycle, 1-unit-per-leg rounding | fee/reward accrual over time unproven |
-| DeepBook fill (`deepbook-fill`) | 354860595 | crossing partial fill (half of 2 SUI ask), taker fee 144 quote units | market/swap, DEEP fees, self-match unproven |
+| DeepBook (`deepbook-fill`, `deepbook-market`) | 354860595 / 355362744 | crossing partial fill, taker fee 144; market order exact @584200, DEEP fee 12,329 is_deep, self-match 0/1/2 exact (1 = abort 8), swap vs real book exact | post-only/flash-loan/governance unproven |
 | Haedal (`haedal`) | 354859925 | stake, instant + delayed unstake, rate 1 haSUI = 1.085013340 SUI | claim abort 6 epoch fence; ticket redemption/rewards unproven |
 | Scallop (`scallop`) | 354859942 | deposit/withdraw sSUI roundtrip (1 MIST rounding) | borrow abort 1025 stale xOracle; borrow success unproven |
-| Suilend (`suilend`) | 354861236 | obligation deposit/borrow 1 USDC/repay/withdraw, oracle-clean via permissionless Pyth refresh | liquidation/interest accrual unproven |
-| Aftermath (`aftermath`) | 354860400 | 20/80 weighted AMM swap both ways, fee split exact | LP/multi-asset/stable pools unproven |
+| Suilend (`suilend`, `suilend-liquidation-replay`, `suilend-interest-boundary`) | 354861236 / 355312040 / 355365715 | obligation deposit/borrow/repay/withdraw; real liquidation PTB replay, event type sequence 22/22, AUSD +435,467 exact; boundary 2,033,202/2,039,062; 30d-warp interest 4,877 on 1M USDC vs ~592bps model (RED warp) | liquidation payloads are source-event values; gas differs |
+| Aftermath (`aftermath`, `aftermath-lp`) | 354860400 / 355364529 | 20/80 swap both ways fee split exact; LP deposit 838,748,952 + half withdraw exact; 4-asset swap 57,464 exact; 5-stable 291,635 -> 291,619 exact | router/aggregator, deposit_1_coin imbalance pricing unproven |
 | Cetus aggregator (`aggregator`) | 354860000 | current SDK partner route ×2 exact | stale package abort 10, engine alive; historical silent exit-13 not reproduced; multi-hop unproven |
 
 Stamp note: Navi/Haedal/Suilend canonical paths pass `0x5`
@@ -96,10 +96,10 @@ proves SuiForge handles the *shape*; it is not protocol evidence.
 | CLMM LP lifecycle | `cetus-lp` open/add/remove/collect/close | — | position NFT create/mutate/delete, fee-collect event/balances | fee/reward accrual over time unproven |
 | Aggregator route | `aggregator` single SDK partner route ×2 | — | multi-hop PTB targets, slippage-abort step counting | multi-hop/multi-DEX live route unproven |
 | Orderbook place/cancel | DeepBook (see fidelity.md) | — | place/cancel targets, balance-manager input | — |
-| Orderbook fill | `deepbook-fill` crossing partial fill | — | partial-fill balance changes, `OrderFilled`, self-match abort shape | market/swap, DEEP fees, self-match live unproven |
-| Lending deposit/withdraw/borrow/repay | `navi`, `navi-withdraw`, `scallop` (deposit/withdraw), `suilend` obligation | — | validator-read YELLOW grading, stale-oracle abort shape | liquidation live unproven (Navi/Suilend); Scallop borrow success unproven |
+| Orderbook fill | `deepbook-fill` crossing partial fill | — | partial-fill balance changes, `OrderFilled`, self-match abort shape | post-only/flash-loan live unproven (market/swap/DEEP/self-match: deepbook-market) |
+| Lending deposit/withdraw/borrow/repay | `navi`, `navi-withdraw`, `scallop` (deposit/withdraw), `suilend` obligation | — | validator-read YELLOW grading, stale-oracle abort shape | Scallop borrow success unproven (Navi/Suilend liquidation: event-capture replay proofs) |
 | LST stake/unstake | `haedal` stake, instant + delayed unstake | — | 0x5 stake YELLOW, epoch-fence RED | ticket redemption/rewards unproven (epoch fence) |
-| Weighted AMM swap | `aftermath` 20/80 both ways | — | — | LP/multi-asset/stable pools unproven |
+| Weighted AMM swap | `aftermath` 20/80 both ways; `aftermath-lp` LP + 4-asset + 5-stable | — | — | router/aggregator unproven |
 | Regulated coin / DenyList | — | — | 0x403 grading YELLOW | live regulated-coin path unproven |
 | Bridge-dependent path | — | — | 0x9 grading RED (stamp tests) | by design: fork bridge committee is fictional (N11) |
 

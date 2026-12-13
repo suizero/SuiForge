@@ -1,0 +1,6 @@
+network = "mainnet"
+checkpoint = 355362744
+port = 19241
+seed_addresses = ["0xcde6dbe01902be1f200ff03dbbd149e586847be8cee15235f82750d9b06c0e04"]
+seed_objects = ["0xe05dafb5133bcffb8d59f4e12465dc0e9faeaa05e3e342a08fe135800e3e4407", "0xb663828d6217467c8a1838a03793da896cbe745b150ebd57d82f814ca579fc22", "0x6"]
+whale = "0xcde6dbe01902be1f200ff03dbbd149e586847be8cee15235f82750d9b06c0e04"

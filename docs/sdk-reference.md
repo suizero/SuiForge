@@ -669,6 +669,21 @@ upstreamVersion, upstreamDigest, matches }` (`mainnetVersion`/
 `mainnetDigest` remain as deprecated aliases of the upstream values — on
 a testnet/devnet fork they hold that network's values, not mainnet's).
 
+#### `checkPinFreshness(checkpoint, opts?)`
+
+Probe whether address enumeration at a pin is still inside the
+upstream consistent range — the surface that expires first (measured
+~1.0–1.1 h on public mainnet GraphQL, 2026-12-13; checkpoint and
+object-by-id reads survive far longer). Read-only GraphQL; returns
+`{ checkpoint, network, graphqlUrl, checkpointTimestampMs, ageMs,
+consistentRange: 'in' | 'out' | 'unknown', probeAddress, detail,
+checkedAtMs }` and never throws for network/upstream errors
+(`'unknown'`). `createFork` runs this preflight automatically for an
+explicit `checkpoint` + `seedAddresses` and refuses an aged-out pin
+with `PinAgedOutError` (remedy: re-pin recent or seed object IDs);
+`{ allowAgedPin: true }` proceeds anyway (archive upstream),
+`{ pinPreflight: false }` skips the probe.
+
 #### `extractAbort(result)`
 
 ```ts

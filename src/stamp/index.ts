@@ -2001,6 +2001,46 @@ function computeStampInner(
       add('yellow:custom-client', 'YELLOW',
         'custom RPC client flag on a journal entry is malformed — cannot verify the evidence was engine-verified; stamp capped at YELLOW, rerun with the stock client for GREEN');
     }
+    // State-completeness disclosures (Wave 12 Track E): the SDK journals
+    // 'seed-check' / 'unseeded-read' / 'dynamic-field-limit' itself.
+    // These are reads/disclosures, not privileged steps, so they must
+    // never grade as unrecognised kinds (setup YELLOW noise on every
+    // successful run, exploit RED for a mere read). A seed-check that
+    // positively enumerated every seeded address non-empty is neutral;
+    // an EMPTY/UNVERIFIABLE seed-check, an unseeded read, or a truncated
+    // dynamic-field walk means seed-bounded state may differ from the
+    // pin, so each caps at YELLOW in any phase (like custom-client).
+    // Fail-closed: a seed-check whose detail is not the exact success
+    // phrasing caps YELLOW rather than passing as neutral.
+    if (
+      e.kind === 'seed-check' ||
+      e.kind === 'unseeded-read' ||
+      e.kind === 'dynamic-field-limit'
+    ) {
+      const seedCheckOk =
+        e.kind === 'seed-check' &&
+        /^seed-check: \d+ seeded address\(es\) enumerated non-empty$/.test(
+          e.detailRaw.trim(),
+        );
+      if (!seedCheckOk) {
+        add(
+          e.kind === 'seed-check'
+            ? 'yellow:seed-check-empty'
+            : `yellow:${e.kind}`,
+          'YELLOW',
+          e.kind === 'seed-check'
+            ? `seeded address enumerated EMPTY/UNVERIFIABLE at the pin — address seeding may have silently seeded nothing (pin aged out of the upstream consistent range for address enumeration, measured ~1 h on public GraphQL 2026-12-13; or wrong/unseeded address); seed-bounded reads prove nothing, stamp capped at YELLOW — re-pin to a recent checkpoint or seed object IDs and rerun${e.detailSuffix}`
+            : e.kind === 'unseeded-read'
+              ? `unseeded read recorded — that read is seed-bounded (0/empty does not prove the account/object holds nothing at the pin, false-zero risk); stamp capped at YELLOW — seed the address/object and rerun${e.detailSuffix}`
+              : `dynamic-field walk hit a limit — enumeration is truncated/partial, so completeness is unproven; stamp capped at YELLOW — narrow the walk or seed the children and rerun${e.detailSuffix}`,
+        );
+      }
+      if (e.phaseSeqInvalid) {
+        add('red:phase-seq-invalid', 'RED',
+          'journal entry carries a malformed phaseSeq — bound-phase provenance cannot be verified');
+      }
+      continue;
+    }
     // Sensitive linkage / unknown provenance (Wave 10). Only
     // execution entries carry dependency provenance.
     if (JOURNAL_EXEC_KINDS.has(e.kind)) {

@@ -521,6 +521,23 @@ export function classifyError(err: unknown, opts: ClassifyOptions = {}): Classif
   if (hasName('BalanceProxyUnavailableError')) {
     return make('infra', msg, defaultFix('infra'));
   }
+  if (hasName('PinAgedOutError')) {
+    // Pin aged out of the address-enumeration consistent range
+    // (measured ~1 h): seed-scope failure, remedy is re-pin or
+    // object-ID seeds — not a generic infra error.
+    return make(
+      'seed',
+      msg,
+      [
+        'Address seeding only works while the pin is inside the upstream',
+        'consistent range for address enumeration (measured ~1 h on public',
+        'GraphQL, 2026-12-13). Re-pin to a recent checkpoint in suiforge.toml',
+        '(or omit `checkpoint` to fork latest), or seed specific object IDs',
+        'via seed_objects instead of seed_addresses, then restart with a',
+        'fresh data dir.',
+      ].join('\n'),
+    );
+  }
 
   // 2. Missing / unusable / untrusted engine binary.
   if (

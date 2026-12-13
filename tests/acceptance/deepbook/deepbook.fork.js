@@ -1,6 +1,7 @@
 // SuiForge proof vs REAL DeepBook V3 SUI/USDC pool — benign interaction.
 // Package v9 / pool IDs verified on-chain via GraphQL + DeepBook indexer.
 import { Transaction } from '@mysten/sui/transactions';
+import { fetchObjects } from 'suiforge';
 
 const PKG = '0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8';
 const ORIG = '0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809';
@@ -46,9 +47,11 @@ export default async (fork, t) => {
   console.log('r2 effects', J(r2.effects).slice(0,2500));
   const bmId = created[0];
   t.assert(bmId, 'balance manager created');
-  const bmObj = await fork.client.core.getObjects({ objectIds: [bmId] });
-  console.log('BM object', JSON.stringify(bmObj.objects[0]).slice(0, 500));
-  t.assert(bmObj.objects[0].type.includes('BalanceManager'), 'BM type');
+  // Instrumented read (fork.client is private; rawClient would cap YELLOW).
+  const bmFetch = await fetchObjects(fork, [bmId]);
+  const bmObj = bmFetch.objects.get(bmId);
+  console.log('BM object', JSON.stringify(bmObj).slice(0, 500));
+  t.assert(bmObj && bmObj.type.includes('BalanceManager'), 'BM type');
   const balAfterDeposit = await fork.balance(actor.address);
   console.log('actor SUI before/after deposit', balBefore.toString(), balAfterDeposit.toString());
 

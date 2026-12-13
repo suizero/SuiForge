@@ -14,7 +14,7 @@ const SUI = '0x2::sui::SUI';
 const ONE = 1_000_000_000n;
 
 async function poolBalance(fork) {
-  const res = await fetchObjects(fork.client, [POOL_SUI]);
+  const res = await fetchObjects(fork, [POOL_SUI]);  // instrumented read (fork.client is private)
   console.log('pool fetch:', JSON.stringify(res, (k, v) => (v instanceof Uint8Array ? `bytes(${v.length})` : typeof v === 'bigint' ? String(v) : v)).slice(0, 900));
   return res;
 }

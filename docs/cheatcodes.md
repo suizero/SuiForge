@@ -361,7 +361,11 @@ proves.
   updates/activation are frozen at the pin so who is denied may
   differ; re-pin + rerun either way); pin freshness that is
   stale or not positively verifiable (age over `staleAfterMs`, default 24h,
-  or an unparseable/negative/infinite/far-future pin age — when both
+  an unparseable/negative/infinite/far-future pin age, or neither
+  `pinnedAt` nor `checkpointAgeMs` supplied — the reason then names the
+  missing inputs and states unverified freshness does not mean the pin
+  is stale; pass the pin time from the run record / fork status, and
+  re-pin + rerun only if it is genuinely unknown — when both
   `pinnedAt`/`checkpointAgeMs` are supplied the staler source wins; the
   CLI captures the pinned checkpoint's timestamp at acquire, persists it
   in the run record, and judges age at run start, so stale or unknown

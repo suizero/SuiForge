@@ -140,6 +140,38 @@ export const CONFIG_SCHEMA = Object.freeze({
       example: 'seed_objects = ["0x123..."]',
     }),
     Object.freeze({
+      tomlKey: 'start_timeout_ms',
+      configKey: 'startTimeoutMs',
+      type: 'integer',
+      required: false,
+      default: 180_000,
+      min: 1,
+      max: 86_400_000,
+      description:
+        'How long engine boot (including address/object seeding) may ' +
+        'take before start fails. Raise it when seeding a large ' +
+        'address at a fresh pin legitimately takes longer than 180s ' +
+        '(or seed specific object IDs instead). No disable value: a ' +
+        'boot that never answers must fail, not hang.',
+      example: 'start_timeout_ms = 600000',
+    }),
+    Object.freeze({
+      tomlKey: 'execute_timeout_ms',
+      configKey: 'executeTimeoutMs',
+      type: 'integer',
+      required: false,
+      default: 120_000,
+      min: 0,
+      max: 86_400_000,
+      description:
+        'Timeout for the execute submission RPC. On timeout the ' +
+        'execute throws ExecuteTimeoutError (executedMaybe: the tx ' +
+        'may have executed — never blindly retry). 0 disables the ' +
+        'timeout (unbounded wait). Per-call ' +
+        'ExecuteOptions.executeTimeoutMs overrides in SDK code.',
+      example: 'execute_timeout_ms = 120000',
+    }),
+    Object.freeze({
       tomlKey: 'whale',
       configKey: 'whale',
       type: 'string',
@@ -171,6 +203,10 @@ const ALIASES: Record<string, keyof SuiForgeConfig> = {
   seed_objects: 'seedObjects',
   seedObjects: 'seedObjects',
   whale: 'whale',
+  start_timeout_ms: 'startTimeoutMs',
+  startTimeoutMs: 'startTimeoutMs',
+  execute_timeout_ms: 'executeTimeoutMs',
+  executeTimeoutMs: 'executeTimeoutMs',
 };
 
 /** Display name for messages: always the TOML spelling users edit. */
@@ -181,6 +217,8 @@ const TOML_NAME: Record<keyof SuiForgeConfig, string> = {
   seedAddresses: 'seed_addresses',
   seedObjects: 'seed_objects',
   whale: 'whale',
+  startTimeoutMs: 'start_timeout_ms',
+  executeTimeoutMs: 'execute_timeout_ms',
 };
 
 function describe(value: unknown): string {
@@ -230,7 +268,8 @@ export function validateConfig(cfg: unknown): ValidationResult {
     if (configKey === undefined) {
       errors.push(
         `unknown key "${key}" (known: network, checkpoint, port, ` +
-          `seed_addresses, seed_objects, whale) — a typo here silently ` +
+          `seed_addresses, seed_objects, whale, start_timeout_ms, ` +
+          `execute_timeout_ms) — a typo here silently ` +
           `unseeds the fork, so it is an error, not ignored`,
       );
     } else if (fields.has(configKey)) {
@@ -307,6 +346,24 @@ export function validateConfig(cfg: unknown): ValidationResult {
         `port ${port} is privileged (<1024): binding may fail without ` +
           `elevated permissions; prefer a high port such as 9000`,
       );
+    }
+  }
+
+  // --- timeouts ----------------------------------------------------------
+  for (const [key, min, hint] of [
+    ['startTimeoutMs', 1, 'omit it for the 180000 (180s) default; there is no disable value'],
+    ['executeTimeoutMs', 0, 'omit it for the 120000 (120s) default; 0 disables the timeout'],
+  ] as const) {
+    if (!present(key)) continue;
+    const v = get(key);
+    const name = TOML_NAME[key];
+    if (typeof v !== 'number' || !Number.isSafeInteger(v)) {
+      errors.push(
+        `${name} must be an integer ${min}-86400000, got ` +
+          (typeof v === 'number' ? String(v) : describe(v)),
+      );
+    } else if (v < min || v > 86_400_000) {
+      errors.push(`${name} must be ${min}-86400000, got ${v}; ${hint}`);
     }
   }
 

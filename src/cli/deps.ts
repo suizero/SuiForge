@@ -36,6 +36,7 @@ export interface ForkConfig {
   binaryPath?: string;
   binarySource?: BinarySource;
   binarySha256?: string;
+  startTimeoutMs?: number;
 }
 
 export interface ForkStatus {
@@ -210,6 +211,8 @@ export interface SdkModule {
     rpcUrl?: string;
     whale?: string;
     start?: boolean;
+    startTimeoutMs?: number;
+    executeTimeoutMs?: number;
   }): Promise<ForkHandle>;
 }
 

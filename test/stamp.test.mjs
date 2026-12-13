@@ -279,7 +279,7 @@ test('formatStamp: emoji + summary + bulleted reasons', () => {
   const yellow = formatStamp(
     computeStamp([entry('deal', 'setup'), exploitTx()]),
   );
-  assert.match(yellow, /^🟡 YELLOW — real path, but setup cheatcodes\/stale pin\/validator-system read/);
+  assert.match(yellow, /^🟡 YELLOW — real path, but setup cheatcodes\/pin freshness\/validator-system read/);
   assert.match(yellow, /\n {2}- setup-phase deal/);
 
   const red = formatStamp(

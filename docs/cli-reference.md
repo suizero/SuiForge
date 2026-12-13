@@ -116,7 +116,7 @@ human mode the error goes to stderr; stdout is left for results.
 
 ## Commands
 
-### `suiforge init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet] [--force]`
+### `suiforge init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet] [--start-timeout-ms N] [--execute-timeout-ms N] [--force]`
 
 Writes `suiforge.toml` in the current directory, creates the `.suiforge/`
 layout (`data/`, `runs/`, `bin/`, plus a `.suiforge/.gitignore` containing
@@ -128,6 +128,8 @@ smoke test at `tests/smoke.fork.js`.
 | `--checkpoint N` | safe integer, `> 0` | *(omitted)* | Pin for reproducible reports. `0` is rejected (exit 2, nothing written). Omitted = a commented-out example line is written and the engine forks the latest checkpoint at boot. |
 | `--port P` | integer 1–65535 | `9000` | Loopback RPC port written to the config. |
 | `--network X` | `mainnet`\|`testnet`\|`devnet` | `"mainnet"` | Validated against the enum before anything is written — a typo (or a custom GraphQL URL, which upstream accepts but SuiForge fences out) exits 2 with no config/layout created. Non-mainnet prints its caveat: stamp capped at YELLOW, protocol-ceiling/devnet-reset bounds (see [configuration.md](configuration.md#network), [limitations §23](limitations.md#23-multi-network-bounds-testnetdevnet)). |
+| `--start-timeout-ms N` | integer 1–86400000 | *(omitted: 180000 default)* | Boot/seeding bound written as `start_timeout_ms`. Raise for large seed addresses. Invalid values exit 2, nothing written. |
+| `--execute-timeout-ms N` | integer 0–86400000 | *(omitted: 120000 default)* | Execute RPC bound written as `execute_timeout_ms`; `0` disables. Invalid values exit 2, nothing written. |
 | `--force` | boolean | off | Overwrite an existing `suiforge.toml`. Without it, an existing file is an **infra error (exit 3)**: `suiforge.toml already exists (use --force to overwrite)`. |
 
 Seeds and whale are always written empty/commented — edit the file to add

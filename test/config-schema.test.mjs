@@ -182,11 +182,11 @@ test('CONFIG_SCHEMA describes every key and is JSON-serializable', () => {
   assert.equal(CONFIG_SCHEMA.additionalProperties, false);
   assert.deepEqual(
     CONFIG_SCHEMA.fields.map((f) => f.tomlKey),
-    ['network', 'checkpoint', 'port', 'seed_addresses', 'seed_objects', 'whale'],
+    ['network', 'checkpoint', 'port', 'seed_addresses', 'seed_objects', 'start_timeout_ms', 'execute_timeout_ms', 'whale'],
   );
   assert.deepEqual(
     CONFIG_SCHEMA.fields.map((f) => f.configKey),
-    ['network', 'checkpoint', 'port', 'seedAddresses', 'seedObjects', 'whale'],
+    ['network', 'checkpoint', 'port', 'seedAddresses', 'seedObjects', 'startTimeoutMs', 'executeTimeoutMs', 'whale'],
   );
   const byKey = Object.fromEntries(CONFIG_SCHEMA.fields.map((f) => [f.tomlKey, f]));
   assert.deepEqual([...byKey.network.enum], ['mainnet', 'testnet', 'devnet']);
@@ -200,5 +200,9 @@ test('CONFIG_SCHEMA describes every key and is JSON-serializable', () => {
     assert.match(f.example, new RegExp(`^${f.tomlKey} = `));
     if (f.pattern) assert.ok(new RegExp(f.pattern).test(WHALE), f.tomlKey);
   }
-  assert.deepEqual(JSON.parse(JSON.stringify(CONFIG_SCHEMA)).fields.length, 6);
+  assert.deepEqual([byKey.start_timeout_ms.min, byKey.start_timeout_ms.max], [1, 86400000]);
+  assert.equal(byKey.start_timeout_ms.default, 180000);
+  assert.deepEqual([byKey.execute_timeout_ms.min, byKey.execute_timeout_ms.max], [0, 86400000]);
+  assert.equal(byKey.execute_timeout_ms.default, 120000);
+  assert.deepEqual(JSON.parse(JSON.stringify(CONFIG_SCHEMA)).fields.length, 8);
 });

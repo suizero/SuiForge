@@ -646,7 +646,7 @@ export const STAMP_SUMMARIES: Record<StampColor, string> = {
   GREEN:
     'permissionless exploit at pinned checkpoint, no cheatcodes and no detected randomness/system/epoch dependence (transitive dependence checked via post-execution effects/events and package linkage; traceless reads such as ctx.epoch() inside a package remain undetectable — see fidelity footer)',
   YELLOW:
-    'real path, but setup cheatcodes/stale pin/validator-system read — amounts/timing may differ; re-pin + rerun',
+    'real path, but setup cheatcodes/pin freshness/validator-system read — amounts/timing may differ; re-pin + rerun',
   RED: 'payout path only — privileged exploit steps, not proven permissionless',
 };
 
@@ -2364,7 +2364,12 @@ function computeStampInner(
   }
   if (checkpointAgeRaw === undefined && pinnedAtRaw === undefined) {
     add('yellow:pin-unverified', 'YELLOW',
-      'pin freshness was not supplied — cannot verify the pin is fresh; re-pin + rerun');
+      'pin freshness was not supplied to computeStamp (neither pinnedAt ' +
+        'nor checkpointAgeMs) — freshness is unverified, so the stamp ' +
+        'caps at YELLOW; this does not mean the pin is stale. Pass ' +
+        'pinnedAt (the pinned checkpoint\'s timestamp) or checkpointAgeMs ' +
+        'from the run record / fork status; re-pin + rerun only if the ' +
+        'pin time is genuinely unknown');
   }
   const pinAgeMs = pinAges.length > 0 ? Math.max(...pinAges) : null;
   if (pinAgeMs !== null && pinAgeMs > staleAfterMs) {

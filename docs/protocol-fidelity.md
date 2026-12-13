@@ -60,13 +60,13 @@ on the fork is profitable on mainnet.
 | Protocol | Pin | Proven exactly | Fence |
 |---|---|---|---|
 | Navi (`navi`, `navi-withdraw`, `navi-oracle-prologue`, `navi-liquidation-replay`) | 354854233 / 354861165 / 355364973 / 355353188 | deposit x2; deposit/withdraw/borrow/repay; dry-run exact match; oracle prologue replicated (control abort 1502, borrow 4,300,000 USDC exact, liquidate-healthy 1606); real liquidation PTB replay, event type sequence 14/14 | liquidation payload amounts are mainnet source-event values (fork capture: types + balanceChanges); gas differs |
-| Cetus CLMM LP (`cetus-lp`) | 354861484 | position NFT open/add/remove/collect/close lifecycle, 1-unit-per-leg rounding | fee/reward accrual over time unproven |
+| Cetus CLMM LP (`cetus-lp`, `cetus-lp-fees`) | 354861484 / 355373125 | position NFT lifecycle, 1-unit rounding; fee accrual exact (11 micro-USDC + 22,140 MIST collected = floor(Lp*dGrowth/2^64)); reward accrual exact after 86400s warp (CETUS 73,801,542 + SUI 64,465,647, RED warp) | organic flow/profitability, real-day emissions, tick-crossing/out-of-range unproven |
 | DeepBook (`deepbook-fill`, `deepbook-market`) | 354860595 / 355362744 | crossing partial fill, taker fee 144; market order exact @584200, DEEP fee 12,329 is_deep, self-match 0/1/2 exact (1 = abort 8), swap vs real book exact | post-only/flash-loan/governance unproven |
-| Haedal (`haedal`) | 354859925 | stake, instant + delayed unstake, rate 1 haSUI = 1.085013340 SUI | claim abort 6 epoch fence; ticket redemption/rewards unproven |
-| Scallop (`scallop`) | 354859942 | deposit/withdraw sSUI roundtrip (1 MIST rounding) | borrow abort 1025 stale xOracle; borrow success unproven |
+| Haedal (`haedal`) | 354859925 | stake, instant + delayed unstake, rate 1 haSUI = 1.085013340 SUI; claim dual gate per Wave 12B bytecode read (ctx.epoch + ctx.epoch_timestamp_ms, abort 6; amount fixed at request, no holder reward accrual; bytecode evidence not filed as artifact) | ticket redemption unproven: warp moves Clock only, fork-minted tickets cannot mature (no epoch advance in pinned sui-fork); matured-ticket redemption run pending founder approval |
+| Scallop (`scallop`, `scallop-borrow`) | 354859942 / 355371567 | deposit/withdraw roundtrip; borrow success with replicated xOracle refresh prologue (control abort 1025; borrow 1 USDC (1,000,000 micro-USDC, fee 2,999, net +997,001 micro-USDC); repay + withdraw exact, YELLOW) | Pyth VAA leg not executed on fork (PriceInfoObjects fresh at pin); interest-over-time/liquidation unproven |
 | Suilend (`suilend`, `suilend-liquidation-replay`, `suilend-interest-boundary`) | 354861236 / 355312040 / 355365715 | obligation deposit/borrow/repay/withdraw; real liquidation PTB replay, event type sequence 22/22, AUSD +435,467 exact; boundary 2,033,202/2,039,062; 30d-warp interest 4,877 on 1M USDC vs ~592bps model (RED warp) | liquidation payloads are source-event values; gas differs |
 | Aftermath (`aftermath`, `aftermath-lp`) | 354860400 / 355364529 | 20/80 swap both ways fee split exact; LP deposit 838,748,952 + half withdraw exact; 4-asset swap 57,464 exact; 5-stable 291,635 -> 291,619 exact | router/aggregator, deposit_1_coin imbalance pricing unproven |
-| Cetus aggregator (`aggregator`) | 354860000 | current SDK partner route ×2 exact | stale package abort 10, engine alive; historical silent exit-13 not reproduced; multi-hop unproven |
+| Cetus aggregator (`aggregator`, `aggregator-multihop`) | 354860000 / 355371922 | partner route x2 exact; multi-hop 1 SUI -> 933,913,031 vSUI -> 584,505,482 BUCK exact vs live quote (YELLOW); exit-13 explained as Node unsettled-top-level-await drain, not reproduced under stale/513-command/aged-pin conditions (named errors) | multi-DEX/at-size/FlowX unproven; SDK scripts need keepalive pattern; post-start engine death not yet named EngineDiedError |
 
 Stamp note: Navi/Haedal/Suilend canonical paths pass `0x5`
 SuiSystemState permissionlessly. Those runs stamped RED under the
@@ -93,12 +93,12 @@ proves SuiForge handles the *shape*; it is not protocol evidence.
 | Impersonate / deal / warp | setup legs of proofs | `impersonate-warp.fork.js` | stamp sweep (Wave 10) | — |
 | Move publish + call vs Clock | — | `move-counter/` | — | upgrade-on-fork live proof is gated e2e, not acceptance |
 | CLMM swap (flash + repay) | Cetus (Wave 7 proof above) | `cetus-swap.fork.js` | aggregator hop targets | tick-crossing at size unproven |
-| CLMM LP lifecycle | `cetus-lp` open/add/remove/collect/close | — | position NFT create/mutate/delete, fee-collect event/balances | fee/reward accrual over time unproven |
-| Aggregator route | `aggregator` single SDK partner route ×2 | — | multi-hop PTB targets, slippage-abort step counting | multi-hop/multi-DEX live route unproven |
+| CLMM LP lifecycle | `cetus-lp` lifecycle; `cetus-lp-fees` fee+reward accrual exact (RED warp) | — | position NFT create/mutate/delete, fee-collect event/balances | organic flow/real-day emissions unproven |
+| Aggregator route | `aggregator` partner route x2; `aggregator-multihop` 2-hop exact | — | multi-hop PTB targets, slippage-abort step counting | multi-DEX/at-size live route unproven |
 | Orderbook place/cancel | DeepBook (see fidelity.md) | — | place/cancel targets, balance-manager input | — |
 | Orderbook fill | `deepbook-fill` crossing partial fill | — | partial-fill balance changes, `OrderFilled`, self-match abort shape | post-only/flash-loan live unproven (market/swap/DEEP/self-match: deepbook-market) |
-| Lending deposit/withdraw/borrow/repay | `navi`, `navi-withdraw`, `scallop` (deposit/withdraw), `suilend` obligation | — | validator-read YELLOW grading, stale-oracle abort shape | Scallop borrow success unproven (Navi/Suilend liquidation: event-capture replay proofs) |
-| LST stake/unstake | `haedal` stake, instant + delayed unstake | — | 0x5 stake YELLOW, epoch-fence RED | ticket redemption/rewards unproven (epoch fence) |
+| Lending deposit/withdraw/borrow/repay | `navi`, `navi-withdraw`, `scallop` (deposit/withdraw), `suilend` obligation | — | validator-read YELLOW grading, stale-oracle abort shape | Scallop interest-over-time/liquidation unproven (borrow success: scallop-borrow) |
+| LST stake/unstake | `haedal` stake, instant + delayed unstake | — | 0x5 stake YELLOW, epoch-fence RED | ticket redemption unproven (dual epoch gate; no epoch advance in pinned engine) |
 | Weighted AMM swap | `aftermath` 20/80 both ways; `aftermath-lp` LP + 4-asset + 5-stable | — | — | router/aggregator unproven |
 | Regulated coin / DenyList | — | — | 0x403 grading YELLOW | live regulated-coin path unproven |
 | Bridge-dependent path | — | — | 0x9 grading RED (stamp tests) | by design: fork bridge committee is fictional (N11) |

@@ -37,6 +37,17 @@ address enumeration leaves the upstream consistent range after
 | [deepbook-market](deepbook-market/) | 355362744 | YELLOW | Market order exact @584200; DEEP fee 12,329 is_deep=true; self-match options 0/1/2 exact (option 1 abort 8); swap vs real book exact | closed |
 | [aftermath-lp](aftermath-lp/) | 355364529 | YELLOW | LP deposit 838,748,952 exact, half withdraw exact; 4-asset swap 57,464 exact; 5-stable swap 291,635 -> 291,619 exact | closed |
 
-Still open (not attempted this wave): Cetus LP fee/reward accrual,
-Haedal claim/ticket redemption, Scallop borrow success, Cetus
-aggregator multi-hop.
+## Wave 12B fence-closure proofs (2026-12-13, By SuiZero)
+
+| Proof | Pin | Stamp | Result | Fence |
+|---|---|---|---|---|
+| [scallop-borrow](scallop-borrow/) | 355371567 | YELLOW | Control borrow abort 1025; with replicated xOracle refresh prologue borrow 1 USDC / 1,000,000 micro-USDC (fee 2,999, net +997,001 micro-USDC), repay + withdraw exact | closed (Pyth VAA leg not executed on fork) |
+| [cetus-lp-fees](cetus-lp-fees/) | 355373125 | RED (warp) | Fee accrual exact (11 micro-USDC + 22,140 MIST); reward accrual exact after 86400s warp (CETUS 73,801,542 + SUI 64,465,647); 58/58 checks | closed (manufactured flow; real-day emissions unproven) |
+| [aggregator-multihop](aggregator-multihop/) | 355371922 | YELLOW | 2-hop 1 SUI -> 933,913,031 vSUI -> 584,505,482 BUCK exact vs live quote; exit-13 explained (Node unsettled-await drain), not reproduced under stale/large/aged conditions | closed (multi-DEX/at-size unproven) |
+
+Still open: Haedal ticket redemption — claim is dual-gated on
+`ctx.epoch()` and `ctx.epoch_timestamp_ms()` (abort 6, verified from
+v9 bytecode); SuiForge warp moves the Clock only and pinned sui-fork
+exposes no epoch advance, so fork-minted tickets cannot mature.
+Closure needs an epoch cheatcode or a founder-approved matured-ticket
+redemption run (impersonated owner, RED).

@@ -50,6 +50,20 @@ import { Ed25519Keypair } from '@mysten/sui/keypairs/ed25519';
 import { Inputs, Transaction } from '@mysten/sui/transactions';
 import { fromBase64 } from '@mysten/sui/utils';
 import type { ExecutionTier } from '../stamp/index.js';
+import {
+  assertTimeoutMs,
+  DEFAULT_EXECUTE_TIMEOUT_MS,
+  DEFAULT_START_TIMEOUT_MS,
+  ExecuteTimeoutError,
+  withTimeout,
+} from '../timeouts.js';
+
+export {
+  DEFAULT_EXECUTE_TIMEOUT_MS,
+  DEFAULT_START_TIMEOUT_MS,
+  ExecuteTimeoutError,
+  MAX_TIMEOUT_MS,
+} from '../timeouts.js';
 
 export type { ExecutionTier } from '../stamp/index.js';
 export {
@@ -381,6 +395,26 @@ export interface CreateForkOptions {
   /** Owned mode only: set false to construct without starting the engine. */
   start?: boolean;
   /**
+   * Owned mode only: how long engine boot (including address/object
+   * seeding) may take before start fails. Default 180_000 (180s);
+   * finite, 1..86_400_000, no disable value. Raise it when seeding a
+   * large address at a fresh pin legitimately takes longer (or seed
+   * specific object IDs via seedObjects instead). Refused in attach
+   * mode (rpcUrl set): a running fork's boot already happened, and
+   * silently ignoring the option would claim a bound that never
+   * applied. Threaded to the engine's ForkConfig.startTimeoutMs.
+   */
+  startTimeoutMs?: number;
+  /**
+   * Default timeout for the execute submission RPC (Actor.execute),
+   * both modes. Default 120_000 (120s); 0 disables (unbounded wait).
+   * Per-call ExecuteOptions.executeTimeoutMs overrides. On timeout
+   * execute throws ExecuteTimeoutError with executedMaybe=true: the
+   * tx may have executed, so never blindly retry. See
+   * ExecuteOptions.executeTimeoutMs for the full semantics.
+   */
+  executeTimeoutMs?: number;
+  /**
    * Inject a custom RPC client (tests / advanced use). DISCLOSED, never
    * silent: journal-logged as kind 'custom-client', latched on
    * `fork.customClientUsed`, carried into the run record, and the stamp
@@ -419,9 +453,31 @@ export interface ForkOptions {
   /** Strict seeds: balance assertions on unseeded / seed-status-unknown
    *  addresses throw instead of warning (also SUIFORGE_STRICT_SEEDS=1). */
   strictSeeds?: boolean;
+  /** Default execute submission RPC timeout; see
+   *  CreateForkOptions.executeTimeoutMs. Default 120_000; 0 disables. */
+  executeTimeoutMs?: number;
 }
 
 export interface ExecuteOptions {
+  /**
+   * Timeout for the execute submission RPC only (build/gas/signing
+   * before it and post-execution analysis after it are not bounded
+   * by this). Overrides the fork default (createFork/Fork
+   * executeTimeoutMs, itself defaulting to 120_000). 0 disables the
+   * timeout for this call (unbounded wait). Finite values must be
+   * 1..86_400_000; anything else throws before anything is built or
+   * sent. On timeout, execute throws ExecuteTimeoutError
+   * (executedMaybe=true): the request was sent and only the response
+   * is missing, so the tx may have executed — never blindly retry
+   * (double-execute risk); check fork state/journal first. The
+   * timeout bounds the caller's wait, not the engine: the underlying
+   * RPC is not cancelled and the fork operation lock is released
+   * when execute() throws, so later operations may run while the
+   * submission is still in flight; a late settlement is
+   * journalled/tainted then, in the phase bound at submission.
+   * Internal SDK executes (deal/publish/…) inherit the fork default.
+   */
+  executeTimeoutMs?: number;
   gasBudget?: bigint | number;
   gasPrice?: bigint | number;
   /**
@@ -2434,6 +2490,15 @@ export class Actor {
     // inline under the outer op's hold). User code cannot forge the
     // token, so a nested execute from a build-plugin callback fails
     // fast instead of interleaving or deadlocking.
+    // Validate the per-call timeout at submission, before enqueueing:
+    // an invalid value must throw before anything is built or sent,
+    // never after queueing behind another operation.
+    if (opts?.executeTimeoutMs !== undefined) {
+      assertTimeoutMs(opts.executeTimeoutMs, 'executeTimeoutMs', {
+        defaultMs: DEFAULT_EXECUTE_TIMEOUT_MS,
+        allowZeroDisable: true,
+      });
+    }
     const phase: Phase =
       internalToken === INTERNAL && opts?._phase ? opts._phase : fork.currentPhase;
     return runForkOperation(
@@ -2646,35 +2711,112 @@ export class Actor {
         'SuiForge: client has no transactionExecutionService.executeTransaction',
       );
     }
+    const executeTimeoutMs = opts?.executeTimeoutMs ?? fork.executeTimeoutMs;
     let raw: any;
     try {
-      if (client?.transactionExecutionService?.executeTransaction) {
-        const res = await client.transactionExecutionService.executeTransaction({
-          transaction: { bcs: { value: bytes } },
-          // Signed tier: one real Ed25519 signature (BCS bytes:
-          // flag || signature || public key), same field the stock
-          // gRPC client fills. Otherwise empty = asserted sender.
-          signatures: signedSignature
-            ? [{ bcs: { value: fromBase64(signedSignature) }, signature: { oneofKind: undefined } }]
-            : [],
-          readMask: {
-            paths: [
-              'digest',
-              'effects',
-              'events',
-              'balance_changes',
-              'checkpoint',
-              'timestamp',
-            ],
-          },
-        });
-        raw = res?.response ?? res;
-      } else if (typeof coreOf(client)?.executeTransaction === 'function') {
-        raw = await coreOf(client).executeTransaction({
+      const submission: Promise<any> = (async () => {
+        if (client?.transactionExecutionService?.executeTransaction) {
+          const res: any =
+            await client.transactionExecutionService.executeTransaction({
+              transaction: { bcs: { value: bytes } },
+              // Signed tier: one real Ed25519 signature (BCS bytes:
+              // flag || signature || public key), same field the stock
+              // gRPC client fills. Otherwise empty = asserted sender.
+              signatures: signedSignature
+                ? [{ bcs: { value: fromBase64(signedSignature) }, signature: { oneofKind: undefined } }]
+                : [],
+              readMask: {
+                paths: [
+                  'digest',
+                  'effects',
+                  'events',
+                  'balance_changes',
+                  'checkpoint',
+                  'timestamp',
+                ],
+              },
+            });
+          return res?.response ?? res;
+        }
+        return coreOf(client).executeTransaction({
           transaction: bytes,
           signatures: signedSignature ? [signedSignature] : [],
         });
-      }
+      })();
+      // Timeout semantics: the race bounds the caller's wait, it does
+      // not cancel the RPC (no abort on this call) and the fork lock
+      // is released when execute() throws — later operations may run
+      // while this submission is still in flight. Provenance must
+      // still catch up: if the submission settles after the timeout,
+      // its outcome is journalled then (bound phase/sender/tier), so
+      // a late-landing impersonated drain cannot vanish from the
+      // record behind the execute-error entry logged at timeout.
+      let timedOut = false;
+      submission.then(
+        (lateRaw) => {
+          if (!timedOut) return;
+          const lateResult = lateRaw?.transaction ?? lateRaw;
+          const lateAbort = extractAbort(lateResult);
+          fork.logJournal(
+            'execute',
+            `sender=${effectiveSender} impersonated=${effectiveImpersonated} ` +
+              `tier=${executionTier} status=${lateAbort ? 'abort' : 'success'} ` +
+              `(late settlement after executeTimeoutMs=${executeTimeoutMs} timeout)`,
+            lateResult?.digest,
+            undefined,
+            {
+              phase,
+              _internal: INTERNAL,
+              sender: effectiveSender,
+              impersonated: effectiveImpersonated,
+              executionTier,
+              signed: signedSignature !== null,
+              ...(signedSignature
+                ? { signatureScheme: 'ed25519' as const, signer: this.address }
+                : {}),
+              status: lateAbort ? 'abort' : 'success',
+              ...(viaCustomClient ? { customClient: true } : {}),
+              ...provenanceFromTxData(txData),
+              ...provenanceFromResult(lateResult),
+            },
+          );
+          if (this.impersonated && !suppressExecuteTaint) {
+            fork.logTaint(
+              'execute',
+              `impersonated execute as ${effectiveSender}` +
+                (lateResult?.digest ? ` digest=${lateResult.digest}` : '') +
+                ' (late settlement after execute timeout)',
+              { phase, _internal: INTERNAL },
+            );
+          }
+        },
+        (lateErr) => {
+          if (!timedOut) return;
+          fork.logJournal(
+            'execute-error',
+            `sender=${effectiveSender} tier=${executionTier} ` +
+              `(late settlement after executeTimeoutMs=${executeTimeoutMs} ` +
+              `timeout) error=${lateErr instanceof Error ? lateErr.message : String(lateErr)}`,
+            undefined,
+            undefined,
+            {
+              phase,
+              _internal: INTERNAL,
+              sender: effectiveSender,
+              impersonated: effectiveImpersonated,
+              executionTier,
+              signed: signedSignature !== null,
+              status: 'error',
+              ...(viaCustomClient ? { customClient: true } : {}),
+              ...provenanceFromTxData(txData),
+            },
+          );
+        },
+      );
+      raw = await withTimeout(submission, executeTimeoutMs, () => {
+        timedOut = true;
+        return new ExecuteTimeoutError(executeTimeoutMs);
+      });
     } catch (err) {
       // The submission itself failed: the tx may or may not have
       // executed on the fork (connection reset after submit, timeout).
@@ -3139,6 +3281,7 @@ export class Fork {
   #knownSeededObjects = new Set<string>();
   #seededObjectsVerified: boolean | null = null;
   #strictSeeds = false;
+  #executeTimeoutMs: number;
   #unseededReads = new Map<string, UnseededReadWarning>();
   #dynamicFieldLimits = new Map<string, DynamicFieldLimitHit>();
   #unknownSeedStatusReads = new Map<string, UnknownSeedStatusRead>();
@@ -3183,6 +3326,13 @@ export class Fork {
     this.binarySha256 = opts.binarySha256;
     this.#strictSeeds =
       opts.strictSeeds === true || process.env.SUIFORGE_STRICT_SEEDS === '1';
+    // Validated eagerly: an invalid timeout must fail at construction,
+    // not surface (or silently default) at the first execute.
+    this.#executeTimeoutMs = assertTimeoutMs(
+      opts.executeTimeoutMs,
+      'executeTimeoutMs',
+      { defaultMs: DEFAULT_EXECUTE_TIMEOUT_MS, allowZeroDisable: true },
+    );
     if (this.whale) this.#knownSeededAddresses.add(this.whale);
     if (this.treasuryCapId) this.#knownSeededObjects.add(this.treasuryCapId);
     if (opts.seedAddresses !== undefined || opts.seedObjects !== undefined) {
@@ -3319,6 +3469,18 @@ export class Fork {
   /** True while the currently installed client is a custom one. */
   get customClientActive(): boolean {
     return this.#customClientActive;
+  }
+
+  /** Effective default execute submission RPC timeout (ms);
+   *  0 = disabled (unbounded). Per-call opts override. */
+  get executeTimeoutMs(): number {
+    return this.#executeTimeoutMs;
+  }
+
+  /** Effective engine boot timeout (ms) in owned mode; undefined in
+   *  attach mode (no engine was booted by this Fork). */
+  get startTimeoutMs(): number | undefined {
+    return this.engine?.config.startTimeoutMs;
   }
 
   /** Verified engine binary (path/source/sha256/pinned) once resolved. */
@@ -5332,8 +5494,31 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
         '(checkpoint must be positive (> 0); omit it to fork the latest checkpoint)',
     );
   }
+  // Timeouts validated before any client/engine exists, in both
+  // modes: an invalid value must never be silently defaulted.
+  if (opts.startTimeoutMs !== undefined) {
+    assertTimeoutMs(opts.startTimeoutMs, 'startTimeoutMs', {
+      defaultMs: DEFAULT_START_TIMEOUT_MS,
+    });
+  }
+  if (opts.executeTimeoutMs !== undefined) {
+    assertTimeoutMs(opts.executeTimeoutMs, 'executeTimeoutMs', {
+      defaultMs: DEFAULT_EXECUTE_TIMEOUT_MS,
+      allowZeroDisable: true,
+    });
+  }
   if (opts.rpcUrl !== undefined) {
     assertLoopbackRpc(opts.rpcUrl);
+    // Boot timeout is a boot-time property, like seeds: refusing
+    // loudly beats silently ignoring a bound that never applied.
+    if (opts.startTimeoutMs !== undefined) {
+      throw new Error(
+        'SuiForge: startTimeoutMs cannot be applied when attaching ' +
+          'to a running fork (rpcUrl set) — boot already happened. ' +
+          'Restart the fork with that startTimeoutMs (owned mode or ' +
+          'start_timeout_ms in suiforge.toml), or omit it to attach.',
+      );
+    }
     // Attach cannot change a running fork's seed manifest (seeds are a
     // boot-time property). Silently ignoring requested seeds made
     // reports claim a manifest the fork never had — refuse loudly.
@@ -5355,6 +5540,7 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       whale: opts.whale,
       treasuryCapId: opts.treasuryCapId,
       strictSeeds: opts.strictSeeds,
+      executeTimeoutMs: opts.executeTimeoutMs,
       network,
       binaryPath: opts.binaryPath,
       binarySource: opts.binarySource,
@@ -5415,6 +5601,7 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     binaryPath: opts.binaryPath,
     binarySource: opts.binarySource,
     binarySha256: opts.binarySha256,
+    startTimeoutMs: opts.startTimeoutMs,
   });
   assertLoopbackRpc(engine.rpcUrl);
   const fork = new Fork({
@@ -5428,6 +5615,7 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     seedAddresses: opts.seedAddresses ?? [],
     seedObjects: opts.seedObjects ?? [],
     strictSeeds: opts.strictSeeds,
+    executeTimeoutMs: opts.executeTimeoutMs,
     network,
     binaryPath: opts.binaryPath,
     binarySource: opts.binarySource,

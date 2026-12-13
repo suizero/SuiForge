@@ -39,6 +39,10 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import {
+  assertTimeoutMs,
+  DEFAULT_START_TIMEOUT_MS,
+} from '../timeouts.js';
+import {
   assertSafeDir,
   assertSafeLeaf,
   assertSafeTreeSync,
@@ -251,7 +255,10 @@ export interface ForkConfig {
    * precedence over `port`.
    */
   rpcAddr?: string;
-  /** How long start() waits for the engine to answer status. Default 180s. */
+  /** How long start() waits for the engine to answer status (boot +
+   *  address/object seeding). Default 180_000 (180s); finite,
+   *  1..86_400_000. Raise it when seeding a large address legitimately
+   *  takes longer; there is no disable value. */
   startTimeoutMs?: number;
 }
 
@@ -1251,17 +1258,9 @@ function normalizeConfig(cfg: ForkConfig): NormalizedConfig {
     );
   }
   const network = assertNetwork(cfg.network, 'ForkConfig.network');
-  const startTimeoutMs = cfg.startTimeoutMs ?? 180_000;
-  if (
-    !Number.isFinite(startTimeoutMs) ||
-    startTimeoutMs <= 0 ||
-    startTimeoutMs > 86_400_000
-  ) {
-    throw new Error(
-      `SuiForge: invalid startTimeoutMs ${JSON.stringify(cfg.startTimeoutMs)} ` +
-        '(expected a finite number of milliseconds, 1..86400000)',
-    );
-  }
+  const startTimeoutMs = assertTimeoutMs(cfg.startTimeoutMs, 'startTimeoutMs', {
+    defaultMs: DEFAULT_START_TIMEOUT_MS,
+  });
   return {
     ...cfg,
     network,

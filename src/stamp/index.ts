@@ -1810,6 +1810,17 @@ function computeStampInner(
       (e.phase === 'setup' && a?.contradicted && a.timelinePhase === 'exploit');
   });
   if (journalExecs.length > 0) exploitTransitionCorroborated = true;
+  // Digests whose journal entry is explicitly unproven (author-asserted,
+  // aborted/errored, execute-error): a taint execute naming the same
+  // digest must not resurrect it as a proven step.
+  const unprovenJournalDigests = new Set<string>();
+  for (const e of journalEntries) {
+    if (e.digest && JOURNAL_EXEC_KINDS.has(e.kind) &&
+        (e.authorAsserted || e.kind === 'execute-error' ||
+         e.status === 'abort' || e.status === 'error' || e.status === 'invalid')) {
+      unprovenJournalDigests.add(e.digest);
+    }
+  }
 
   // exploit steps, and vice versa. A marker m is proven before a key k
   // iff (m.seq < k.seq) or (m.atMs < k.atMs) or (same source, earlier
@@ -1951,7 +1962,11 @@ function computeStampInner(
       add('red:phase-seq-unproven', 'RED',
         'taint entry phaseSeq does not point at a journalled phase transition establishing its labelled phase — bound-phase provenance cannot be verified');
     }
-    if (entry.isExploitStep && assessment.countedExploitStep) {
+    const taintDigestForStep = /\bdigest=([^\s)]+)/.exec(entry.detailRaw)?.[1];
+    const taintStepUnproven =
+      (taintDigestForStep !== undefined && unprovenJournalDigests.has(taintDigestForStep)) ||
+      /\bstatus=(abort|error)\b/.test(entry.detailRaw);
+    if (entry.isExploitStep && assessment.countedExploitStep && !taintStepUnproven) {
       exploitTransitionCorroborated = true;
       // Count each proven transaction once: duplicate taint entries
       // carrying the same digest are one step, and that digest is
@@ -2115,10 +2130,18 @@ function computeStampInner(
       taintRepresentation.set(key, (taintRepresentation.get(key) ?? 0) + 1);
     }
   }
-  const taintDigests = new Set<string>();
+  // digest -> kinds that taint entry actually represents (own kind +
+  // detail markers). A taint execute naming digest=D1 does NOT
+  // represent a journal validator-read marker on D1.
+  const taintDigestKinds = new Map<string, Set<string>>();
   for (const e of entries) {
     const dm = /\bdigest=([^\s)]+)/.exec(e.detailRaw);
-    if (dm && dm[1] !== 'unknown') taintDigests.add(dm[1] as string);
+    if (dm && dm[1] !== 'unknown') {
+      const d = dm[1] as string;
+      if (!taintDigestKinds.has(d)) taintDigestKinds.set(d, new Set());
+      taintDigestKinds.get(d)!.add(e.kind);
+      for (const mk of e.markers.keys()) taintDigestKinds.get(d)!.add(mk);
+    }
   }
   const representedInTaint = (
     kind: string,
@@ -2128,7 +2151,15 @@ function computeStampInner(
     // Same transaction announced in both logs (deal + ephemeral +
     // impersonated execute share one digest): represented by digest,
     // without consuming the kind count for a distinct later entry.
-    if (digest && taintDigests.has(digest)) return true;
+    const digestKinds = digest ? taintDigestKinds.get(digest) : undefined;
+    if (digestKinds?.has(kind)) return true;
+    // Same privileged transaction announced under sibling kinds
+    // (taint deal + journal impersonated execute + journal deal, one
+    // digest) is one cheatcode, not three. Fidelity markers
+    // (validator-read etc.) are NOT privileged announcements and
+    // never dedupe this way.
+    if (digestKinds && EXPLOIT_RED_KINDS.has(kind) &&
+        [...digestKinds].some((k) => EXPLOIT_RED_KINDS.has(k))) return true;
     const key = `${kind}:${phase}`;
     const n = taintRepresentation.get(key) ?? 0;
     if (n <= 0) return false;
@@ -2441,7 +2472,7 @@ function computeStampInner(
       // Neutral kind, but a privileged detail marker riding on it
       // still grades (no marker-laundering via housekeeping kinds).
       // Phase entries are excluded: their detail is the transition.
-      if (e.kind !== 'phase') gradeEntryMarkers(e);
+      if (e.kind !== 'phase' && e.kind !== 'move-build') gradeEntryMarkers(e);
     } else if (!JOURNAL_NEUTRAL_KINDS.has(e.kind)) {
       const shown = displayString(e.kind) || '(missing)';
       if (assessment.effectivePhase === 'exploit' || interleaved) {

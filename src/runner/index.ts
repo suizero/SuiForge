@@ -12,10 +12,20 @@
 // opt out with `{ isolation: false }` for multi-transaction PoCs whose
 // entries deliberately build on each other's state (a single
 // default-exported function is one test, so its internal steps are never
-// split). A snapshot failure does NOT fail the test, but the result
-// carries a loud warning (state may leak into later tests); a revert
-// failure DOES fail the test — the fork may be polluted for everything
-// after it, and that must never be swallowed.
+// split). Fail-closed (audit lane 08 M5): when isolation was requested
+// and the snapshot fails (or snapshot/revert are unavailable), the
+// test does NOT run and fails — a false green on un-isolated state is
+// exactly what isolation exists to prevent. The one disclosed
+// exception is an attached fork (`attached: true`), where
+// snapshot/revert are known-unavailable by construction: tests run
+// with a loud warning + provenance disclosure and the stamp caps at
+// YELLOW, unless `strictIsolation: true` is passed. A revert failure
+// fails the test AND poisons the suite: every remaining test is
+// reported not-run/failed instead of running on polluted state. Each
+// test body is bounded by `testTimeoutMs` (default 10 minutes,
+// 0 = explicitly disabled); a timeout fails the test, still attempts
+// revert, and poisons the suite because the timed-out body may
+// still be running and mutating state.
 //
 // Metrics: `durationMs` (test body only, snapshot/revert harness time
 // excluded) and `gasUsed` (sum of `gasUsed` over the journal entries the
@@ -32,7 +42,9 @@ import { deepStrictEqual } from 'node:assert/strict';
 import { readdir, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { sanitizeTerminalText } from '../markdown.js';
 import { normalizeCoinType as normalizeCoinTypeStrict } from '../proxy/index.js';
+import { assertTimeoutMs } from '../timeouts.js';
 import type { TestProvenance } from '../stamp/index.js';
 
 export type { TestProvenance };
@@ -84,7 +96,27 @@ export interface RunForkTestsOptions {
    * it — that is the explicit opt-in.
    */
   includeAcceptance?: boolean;
+  /**
+   * Fail-closed isolation (default true): a requested snapshot that
+   * fails — or snapshot/revert being unavailable — fails the test
+   * WITHOUT running it. Attached forks are exempt by default
+   * (snapshot/revert known-unavailable; warned + disclosed, stamp
+   * YELLOW); pass `strictIsolation: true` to fail attached tests
+   * too, or `false` to restore warn-and-run everywhere.
+   */
+  strictIsolation?: boolean;
+  /**
+   * Per-test body timeout in ms. Default 600_000 (10 minutes);
+   * 0 explicitly disables (a hung test then hangs the run — the
+   * pre-0.1.6 behaviour, now opt-in only). On timeout the test
+   * fails, revert is still attempted, and remaining tests are
+   * reported not-run because the body may still be mutating state.
+   */
+  testTimeoutMs?: number;
 }
+
+/** Default per-test timeout: generous for fork PoCs, finite for CI. */
+export const DEFAULT_TEST_TIMEOUT_MS = 600_000;
 
 export type ObjectPredicate =
   | ((obj: any) => boolean | Promise<boolean>)
@@ -912,7 +944,9 @@ export function formatResults(results: ForkTestResult[]): string {
     }
   }
   lines.push(`${passed} passed, ${failed} failed`);
-  return lines.join('\n');
+  // Test names/details are author/attacker-influenced: strip ANSI /
+  // control / bidi spoofing before they reach a terminal or log.
+  return sanitizeTerminalText(lines.join('\n'));
 }
 
 // ---------------------------------------------------------------------------
@@ -924,10 +958,11 @@ export function formatResults(results: ForkTestResult[]): string {
  *
  * Isolation (Steer §G): when the fork exposes snapshot()/revert() and
  * `isolation` is not false, each test runs between a snapshot and a
- * revert of it — including when the test throws. Snapshot failure falls
- * back to running un-isolated with a loud warning on the result; revert
- * failure fails the test. Pass `{ isolation: false }` when entries
- * deliberately share state.
+ * revert of it — including when the test throws. Snapshot failure
+ * fails the test without running it (fail-closed, 08 M5; attached
+ * forks warn-and-run unless strictIsolation). Revert failure fails
+ * the test and every remaining test is reported not-run. Pass
+ * `{ isolation: false }` when entries deliberately share state.
  *
  * The runner deliberately does not touch `fork.phase(...)`: test authors
  * tag setup vs exploit themselves (`fork.phase('exploit')` before the
@@ -958,6 +993,14 @@ export async function runForkTests(
   // be disclosed per test, never silently disable isolation the way
   // the CLI previously did with `&& !attached`.
   const isolationWanted = opts.isolation ?? (isolationAvailable || attached);
+  // Strict by default; attached known-unavailable is the disclosed
+  // exception unless the caller explicitly demands strictness.
+  const strictIsolation =
+    opts.strictIsolation ?? !attached;
+  const testTimeoutMs = assertTimeoutMs(opts.testTimeoutMs, 'testTimeoutMs', {
+    defaultMs: DEFAULT_TEST_TIMEOUT_MS,
+    allowZeroDisable: true,
+  });
   // Metrics need instrumentation to measure against; a plain-object fork
   // keeps the exact legacy result shape.
   const instrumented =
@@ -968,7 +1011,11 @@ export async function runForkTests(
   // Failed-to-load / malformed modules are results too: give them
   // provenance (empty slice at the current journal/taint position)
   // so per-test stamps cover every recorded test.
-  const notRun = (name: string, detail: string): ForkTestResult => {
+  const notRun = (
+    name: string,
+    detail: string,
+    reason = 'test did not run (load/export failure)',
+  ): ForkTestResult => {
     const result: ForkTestResult = { name, ok: false, detail };
     if (instrumented) {
       result.provenance = captureProvenance(fork, {
@@ -981,7 +1028,7 @@ export async function runForkTests(
           requested: isolationWanted,
           available: isolationAvailable && !attached,
           achieved: false,
-          reason: 'test did not run (load/export failure)',
+          reason,
         },
         journalRef: fork?.journal,
         journalStart: Array.isArray(fork?.journal) ? fork.journal.length : 0,
@@ -996,9 +1043,22 @@ export async function runForkTests(
   const sdk = await loadSdkHelpers();
   const t = createTestHelpers(fork, sdk);
   const results: ForkTestResult[] = [];
+  // Set when fork state can no longer be trusted for later tests
+  // (revert failure, or a timed-out body possibly still running):
+  // every remaining test is reported not-run/failed (08 M5).
+  let poisonedBy: string | null = null;
 
   for (const file of files) {
     const base = testNameFor(file);
+    if (poisonedBy !== null) {
+      results.push(notRun(
+        base,
+        `not run: ${poisonedBy} — fork state may be polluted, so ` +
+          'running further tests could false-green on leaked state',
+        'test did not run (suite poisoned by earlier isolation failure)',
+      ));
+      continue;
+    }
     let mod: Record<string, unknown>;
     try {
       mod = await loadModule(file);
@@ -1039,15 +1099,26 @@ export async function runForkTests(
     const multi = entries.length > 1 || Array.isArray(mod.tests);
     for (const entry of entries) {
       const name = multi ? `${base} › ${entry.name}` : entry.name;
-      results.push(
-        await runOne(entry.fn, name, fork, t, {
-          testId: nextTestId(),
-          isolationWanted,
-          isolationAvailable,
-          instrumented,
-          attached,
-        }),
-      );
+      if (poisonedBy !== null) {
+        results.push(notRun(
+          name,
+          `not run: ${poisonedBy} — fork state may be polluted, so ` +
+            'running further tests could false-green on leaked state',
+          'test did not run (suite poisoned by earlier isolation failure)',
+        ));
+        continue;
+      }
+      const { result, poison } = await runOne(entry.fn, name, fork, t, {
+        testId: nextTestId(),
+        isolationWanted,
+        isolationAvailable,
+        instrumented,
+        attached,
+        strictIsolation,
+        testTimeoutMs,
+      });
+      results.push(result);
+      if (poison !== null) poisonedBy = poison;
     }
   }
   return results;
@@ -1126,13 +1197,16 @@ async function runOne(
     isolationAvailable: boolean;
     instrumented: boolean;
     attached: boolean;
+    strictIsolation: boolean;
+    testTimeoutMs: number;
   },
-): Promise<ForkTestResult> {
+): Promise<{ result: ForkTestResult; poison: string | null }> {
   let warning: string | undefined;
   let snapshotId: unknown;
   let haveSnapshot = false;
   let reverted = false;
   let isolationReason: string | undefined;
+  let poison: string | null = null;
   // Attached: snapshot/revert exist on the Fork prototype but throw
   // (no owned engine/dataDir). Available=false until a snapshot
   // actually succeeds on a custom fork that supports it.
@@ -1145,16 +1219,24 @@ async function runOne(
   const provTaintRef = fork?.taint;
   const provTaintStart = Array.isArray(provTaintRef) ? provTaintRef.length : 0;
 
+  let isolationFailure: string | undefined;
   if (opts.isolationWanted && !opts.isolationAvailable) {
     isolationReason = opts.attached
       ? 'snapshot/revert unavailable on attached fork (no owned engine)'
       : 'fork exposes no snapshot()/revert()';
-    warning =
-      `isolation requested but ${isolationReason}; ` +
-      'test ran WITHOUT isolation — state may leak into later tests' +
-      (opts.attached
-        ? ' and pre-attach state is not in this run\'s journal'
-        : '');
+    if (opts.strictIsolation) {
+      isolationFailure =
+        `isolation requested but ${isolationReason}; test NOT run ` +
+        '(strict isolation: running un-isolated could false-green ' +
+        'on leaked state — pass isolation: false to opt out explicitly)';
+    } else {
+      warning =
+        `isolation requested but ${isolationReason}; ` +
+        'test ran WITHOUT isolation — state may leak into later tests' +
+        (opts.attached
+          ? ' and pre-attach state is not in this run\'s journal'
+          : '');
+    }
   } else if (opts.isolationWanted) {
     try {
       snapshotId = await fork.snapshot();
@@ -1164,12 +1246,19 @@ async function runOne(
       isolationReason = opts.attached
         ? `snapshot/revert unavailable on attached fork (no owned engine): ${errorText(err)}`
         : `isolation snapshot failed (${errorText(err)})`;
-      warning = opts.attached
-        ? `isolation requested but ${isolationReason}; test ran WITHOUT ` +
-          'isolation — state may leak into later tests and pre-attach ' +
-          'state is not in this run\'s journal'
-        : `isolation snapshot failed (${errorText(err)}); test ran WITHOUT ` +
-          'isolation — state may leak into later tests';
+      if (opts.strictIsolation) {
+        isolationFailure =
+          `${isolationReason}; test NOT run (strict isolation: ` +
+          'running un-isolated could false-green on leaked state — ' +
+          'pass isolation: false to opt out explicitly)';
+      } else {
+        warning = opts.attached
+          ? `isolation requested but ${isolationReason}; test ran WITHOUT ` +
+            'isolation — state may leak into later tests and pre-attach ' +
+            'state is not in this run\'s journal'
+          : `isolation snapshot failed (${errorText(err)}); test ran WITHOUT ` +
+            'isolation — state may leak into later tests';
+      }
     }
   } else {
     isolationReason = 'isolation not requested (--no-isolation / isolation: false)';
@@ -1180,12 +1269,50 @@ async function runOne(
   const journalRef = fork?.journal;
   const journalStart = Array.isArray(journalRef) ? journalRef.length : 0;
 
-  let failure: string | undefined;
+  let failure: string | undefined = isolationFailure;
   const started = performance.now();
-  try {
-    await fn(fork, t);
-  } catch (err) {
-    failure = errorText(err);
+  if (isolationFailure === undefined) {
+    // Per-test timeout (08 M5): bounds the wait, fails the test, and
+    // poisons the suite — the body is not cancelled and may still
+    // mutate state, so later tests must not run on top of it. The
+    // late settlement is observed so it can never surface as an
+    // unhandled rejection.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    try {
+      const body = Promise.resolve().then(() => fn(fork, t));
+      if (opts.testTimeoutMs > 0) {
+        await Promise.race([
+          body,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(
+              () => {
+                timedOut = true;
+                reject(
+                  new Error(
+                    `test timed out after ${opts.testTimeoutMs}ms ` +
+                      '(testTimeoutMs) — the test body was not cancelled ' +
+                      'and may still be running/mutating fork state',
+                  ),
+                );
+              },
+              opts.testTimeoutMs,
+            );
+          }),
+        ]);
+      } else {
+        await body;
+      }
+    } catch (err) {
+      failure = errorText(err);
+      if (timedOut) {
+        poison =
+          `test "${name}" timed out after ${opts.testTimeoutMs}ms and ` +
+          'its body may still be running';
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
   const durationMs = Math.max(0, Math.round(performance.now() - started));
   const gasUsed = journalGasDelta(fork, journalRef, journalStart);
@@ -1200,6 +1327,9 @@ async function runOne(
         `isolation revert failed (${errorText(err)}); fork state may be ` +
         'polluted for later tests';
       failure = failure ? `${failure}; ${revertFailure}` : revertFailure;
+      poison =
+        `isolation revert failed after test "${name}" ` +
+        `(${errorText(err)})`;
     }
   }
 
@@ -1235,5 +1365,5 @@ async function runOne(
       taintStart: provTaintStart,
     });
   }
-  return result;
+  return { result, poison };
 }

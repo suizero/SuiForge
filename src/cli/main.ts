@@ -119,8 +119,11 @@ Commands:
   status                fork status (exit 3 when not running)
   warp <seconds>        advance fork clock
   advance               advance one checkpoint
-  test [dir] [--no-isolation]
-                        run *.fork.js tests (default: tests/ or .)
+  test [dir] [--no-isolation] [--test-timeout-ms N]
+                        run *.fork.js tests (default: tests/ or .);
+                        isolation snapshot failure fails the test
+                        without running it (attached forks warn);
+                        per-test timeout default 600000ms, 0 disables
   publish <dir> --as <addr>
                         publish a Move package onto the fork (never mainnet)
   run <file>            run a module: export default async (fork) => {}
@@ -1330,8 +1333,23 @@ async function releaseFork(acq: Acquired): Promise<void> {
 }
 
 async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
-  const { flags, positionals } = parseArgs(args, { 'no-isolation': 'bool' }, 'test');
+  const { flags, positionals } = parseArgs(
+    args,
+    { 'no-isolation': 'bool', 'test-timeout-ms': 'value' },
+    'test',
+  );
   if (positionals.length > 1) throw usage('usage: suiforge test [dir]');
+  let testTimeoutMs: number | undefined;
+  if (flags['test-timeout-ms'] !== undefined) {
+    const raw = String(flags['test-timeout-ms']);
+    if (!/^\d+$/.test(raw) || Number(raw) > 86_400_000) {
+      throw usage(
+        `suiforge test: --test-timeout-ms must be an integer 0..86400000 ` +
+          `(0 disables), got ${JSON.stringify(raw)}`,
+      );
+    }
+    testTimeoutMs = Number(raw);
+  }
   const dirArg =
     positionals[0] ?? (existsSync(join(ctx.cwd, 'tests')) ? 'tests' : '.');
   const dir = isAbsolute(dirArg) ? dirArg : join(ctx.cwd, dirArg);
@@ -1361,6 +1379,10 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
       fork: acq.fork,
       isolation: isolationEnabled,
       attached: acq.attached,
+      // Fail-closed isolation on owned forks (08 M5); attached forks
+      // keep the disclosed warn-and-run degradation (stamp YELLOW).
+      strictIsolation: !acq.attached,
+      ...(testTimeoutMs !== undefined ? { testTimeoutMs } : {}),
     });
     const tests =
       results.length > 0

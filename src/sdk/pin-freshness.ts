@@ -30,7 +30,13 @@
 // The probe is read-only GraphQL; a network failure is "unknown"
 // (warn, never block), only a positive outside-consistent-range
 // answer is "out".
-import { assertNetwork, graphqlUrlForNetwork, type Network } from '../network.js';
+import {
+  assertGraphqlUrl,
+  assertNetwork,
+  graphqlUrlForNetwork,
+  type Network,
+} from '../network.js';
+import { assertTimeoutMs } from '../timeouts.js';
 
 /**
  * Measured address-enumeration consistent-range window (public
@@ -118,6 +124,8 @@ export async function checkPinFreshness(
     probeAddress?: string;
     /** Override GraphQL endpoint (e.g. an archive provider). */
     graphqlUrl?: string;
+    /** Explicit opt-in for loopback http GraphQL (local archive/test). */
+    allowLoopbackGraphql?: boolean;
     fetchFn?: typeof fetch;
     nowMs?: number;
     timeoutMs?: number;
@@ -130,7 +138,18 @@ export async function checkPinFreshness(
     );
   }
   const network = assertNetwork(opts?.network, 'pin-freshness network');
-  const graphqlUrl = opts?.graphqlUrl ?? graphqlUrlForNetwork(network);
+  // 05 L3: validate override before any fetch; 08 L1: invalid
+  // timeoutMs is a programmer error and throws, never masked as
+  // "probe unreachable".
+  const graphqlUrl =
+    opts?.graphqlUrl !== undefined
+      ? assertGraphqlUrl(opts.graphqlUrl, {
+          allowLoopbackHttp: opts.allowLoopbackGraphql === true,
+        }).url
+      : graphqlUrlForNetwork(network);
+  const timeoutMs = assertTimeoutMs(opts?.timeoutMs, 'timeoutMs', {
+    defaultMs: 5_000,
+  });
   const probeAddress = opts?.probeAddress
     ? normalizeProbeAddress(opts.probeAddress)
     : null;
@@ -160,7 +179,8 @@ export async function checkPinFreshness(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query }),
-      signal: AbortSignal.timeout(opts?.timeoutMs ?? 5_000),
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
     });
     body = await res.json();
   } catch (err) {

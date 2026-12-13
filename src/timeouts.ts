@@ -15,6 +15,8 @@
 
 export const DEFAULT_START_TIMEOUT_MS = 180_000;
 export const DEFAULT_EXECUTE_TIMEOUT_MS = 120_000;
+/** Default bound for every non-submission RPC/read/prepare wait. */
+export const DEFAULT_READ_TIMEOUT_MS = 30_000;
 /** 24h: sanity ceiling shared with the engine's historical bound. */
 export const MAX_TIMEOUT_MS = 86_400_000;
 
@@ -40,9 +42,14 @@ export function assertTimeoutMs(
       value <= 0 ||
       value > MAX_TIMEOUT_MS)
   ) {
+    // JSON.stringify(BigInt) throws a raw TypeError; format safely so
+    // the named validation error is what the caller sees (08 L1).
+    let shown: string;
+    try { shown = JSON.stringify(value) ?? String(value); }
+    catch { shown = String(value); }
     throw new Error(
-      `SuiForge: invalid ${label} ${JSON.stringify(value) ?? String(value)} ` +
-        `(expected a finite number of milliseconds, ` +
+      `SuiForge: invalid ${label} ${shown} ` +
+        `(expected an integer number of milliseconds, ` +
         `${opts.allowZeroDisable ? '0 (disabled) or ' : ''}1..${MAX_TIMEOUT_MS})`,
     );
   }
@@ -56,11 +63,12 @@ export function assertTimeoutMs(
  * `executedMaybe` is always true: never blindly retry — a retry can
  * double-execute. Check fork state/journal first. The timeout bounds
  * the caller's wait, not the engine: the underlying RPC is not
- * cancelled (the client exposes no abort for this call) and the fork
- * operation lock is released when execute() throws, so later
- * operations may run while the submission is still in flight. If it
- * settles late, its outcome is journalled/tainted then, in the phase
- * bound at submission.
+ * cancelled (the client exposes no abort for this call). The fork
+ * operation lock is HELD until the submission settles (02 M3/08 M1):
+ * the caller unblocks at the timeout, but no later fork operation,
+ * record finalisation or close can interleave with the in-flight
+ * submission. Its late outcome is journalled/tainted in the phase
+ * bound at submission before the lock is released.
  */
 export class ExecuteTimeoutError extends Error {
   readonly timeoutMs: number;
@@ -93,6 +101,7 @@ export async function withTimeout<T>(
   makeError: () => Error,
 ): Promise<T> {
   if (timeoutMs === 0) return promise;
+  assertTimeoutMs(timeoutMs, 'timeoutMs', { defaultMs: timeoutMs });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -106,5 +115,22 @@ export async function withTimeout<T>(
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Thrown when a non-submission read/prepare wait exceeds its bound. */
+export class ReadTimeoutError extends Error {
+  readonly timeoutMs: number;
+  readonly code = 'SUIFORGE_READ_TIMEOUT';
+  constructor(label: string, timeoutMs: number) {
+    super(
+      `SuiForge: ${label} did not answer within ${timeoutMs}ms ` +
+        '(readTimeoutMs) — the fork/RPC may be wedged. The underlying ' +
+        'request is not cancelled (no abort on this call), but no ' +
+        'further fork operation was interleaved with it. Raise ' +
+        'readTimeoutMs for legitimately slow reads or restart the fork.',
+    );
+    this.name = 'ReadTimeoutError';
+    this.timeoutMs = timeoutMs;
   }
 }

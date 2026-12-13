@@ -157,6 +157,8 @@ export interface BalanceProxyOptions {
    * returning a silently truncated balance. Default 100.
    */
   maxPages?: number;
+  /** Bound for every underlying client read. Default 30_000 (08 M2). */
+  readTimeoutMs?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -320,7 +322,54 @@ export class BalanceProxy {
           '({ core: { listBalances/getAllBalances, getOwnedObjects } })',
       );
     }
-    this.#client = client;
+    // Bounded reads (08 M2): wrap the client so no underlying call
+    // can hang forever. Local copy of the SDK bounded-client shape —
+    // this module stays import-free by design.
+    const readTimeoutMs = (() => {
+      const v = (opts as BalanceProxyOptions)?.readTimeoutMs;
+      if (v === undefined) return 30_000;
+      if (!Number.isInteger(v) || v <= 0 || v > 86_400_000) {
+        throw new Error(
+          `SuiForge BalanceProxy: invalid readTimeoutMs ${String(v)} (expected integer 1..86400000)`,
+        );
+      }
+      return v;
+    })();
+    const wrapBounded = (target: any): any => {
+      if (target === null || typeof target !== 'object') return target;
+      return new Proxy(target, {
+        get(t, prop) {
+          if (prop === 'then') return undefined;
+          const value = Reflect.get(t, prop, t);
+          if (typeof value === 'function') {
+            return (...args: unknown[]) => {
+              const result = value.apply(t, args);
+              if (result !== null && typeof result?.then === 'function') {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                return Promise.race([
+                  result,
+                  new Promise<never>((_r, reject) => {
+                    timer = setTimeout(
+                      () => reject(new Error(
+                        `SuiForge: RPC read (${String(prop)}) did not answer within ${readTimeoutMs}ms (readTimeoutMs)`,
+                      )),
+                      readTimeoutMs,
+                    );
+                  }),
+                ]).finally(() => {
+                  if (timer !== undefined) clearTimeout(timer);
+                });
+              }
+              return wrapBounded(result);
+            };
+          }
+          return value !== null && typeof value === 'object'
+            ? wrapBounded(value)
+            : value;
+        },
+      });
+    };
+    this.#client = wrapBounded(client);
     if (opts === null || typeof opts === 'string' || typeof opts !== 'object') {
       throw new Error(
         'SuiForge BalanceProxy: options must be an options object or an ' +

@@ -176,3 +176,50 @@ export const DEFAULT_GAS_PRICES: Record<Network, number> = {
 export function defaultGasPriceForNetwork(network: Network): number {
   return DEFAULT_GAS_PRICES[assertNetwork(network)];
 }
+
+/**
+ * Validate a caller-supplied GraphQL endpoint override (05 L3).
+ * Default endpoints are the three fixed https URLs above. An override
+ * must be https (loopback http only with explicit opt-in for local
+ * archive/test endpoints), carry no credentials, and is always
+ * disclosed as endpoint-asserted by callers: its chain identity cannot
+ * be verified from the string, so a verdict from it is only as good
+ * as the endpoint the caller named. Redirects are refused by callers
+ * (redirect:'error') so an https URL cannot bounce the POST elsewhere.
+ */
+export function assertGraphqlUrl(
+  value: unknown,
+  opts: { allowLoopbackHttp?: boolean } = {},
+): { url: string; endpointAsserted: boolean } {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(
+      `SuiForge: invalid graphqlUrl ${JSON.stringify(value)} (expected an https URL)`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(
+      `SuiForge: invalid graphqlUrl ${JSON.stringify(value)} (not a URL)`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('SuiForge: graphqlUrl must not carry credentials');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const loopback =
+    host === '127.0.0.1' || host === '::1' || host === 'localhost';
+  if (parsed.protocol === 'https:') {
+    return { url: parsed.toString(), endpointAsserted: true };
+  }
+  if (parsed.protocol === 'http:' && loopback && opts.allowLoopbackHttp) {
+    return { url: parsed.toString(), endpointAsserted: true };
+  }
+  throw new Error(
+    `SuiForge: refusing graphqlUrl ${JSON.stringify(value)} — overrides ` +
+      'must be https (loopback http only with allowLoopbackGraphql: true); ' +
+      'a plaintext or non-loopback endpoint would let a network attacker ' +
+      'forge the verification verdict',
+  );
+}

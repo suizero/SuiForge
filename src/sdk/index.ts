@@ -9,9 +9,14 @@
  *
  * Safety: a fork keeps the forked network's chain identity (mainnet by
  * default; testnet/devnet via { network }) and Sui transactions carry
- * no chain-id, so a fork transaction is replayable on that network. Every entry
- * point therefore asserts a loopback RPC endpoint before any transaction
- * can be built or sent (see assertLoopbackRpc in ../engine).
+ * no chain-id, so a fork transaction is replayable on that network.
+ * The stock client is therefore only ever built on an asserted
+ * loopback RPC endpoint (see assertLoopbackRpc in ../engine). A
+ * custom client is disclosed + YELLOW-capped; if it exposes a
+ * non-loopback endpoint it is refused, and signed execution through
+ * a custom client is refused outright unless the caller explicitly
+ * opts in (allowSignedViaCustomClient) — a real signature submitted
+ * through an unverified client could reach a real network (02 M1).
  *
  * Taint model: privileged cheatcodes (impersonate / deal / warp / advance /
  * snapshot / revert, and execute() from an impersonated actor) are recorded
@@ -53,15 +58,19 @@ import type { ExecutionTier } from '../stamp/index.js';
 import {
   assertTimeoutMs,
   DEFAULT_EXECUTE_TIMEOUT_MS,
+  DEFAULT_READ_TIMEOUT_MS,
   DEFAULT_START_TIMEOUT_MS,
   ExecuteTimeoutError,
+  ReadTimeoutError,
   withTimeout,
 } from '../timeouts.js';
 
 export {
   DEFAULT_EXECUTE_TIMEOUT_MS,
+  DEFAULT_READ_TIMEOUT_MS,
   DEFAULT_START_TIMEOUT_MS,
   ExecuteTimeoutError,
+  ReadTimeoutError,
   MAX_TIMEOUT_MS,
 } from '../timeouts.js';
 
@@ -102,10 +111,16 @@ import {
 } from './objects.js';
 import {
   INTERNAL,
+  awaitPendingSubmissions,
   clientOfFork,
   clientOfForkOrClient,
+  pendingSubmissionCount,
   registerForkClient,
+  registerSdkActor,
+  registerSdkFork,
   runForkOperation,
+  trackPendingSubmission,
+  unwrapBoundedClient,
 } from './internal.js';
 import {
   BalanceProxy,
@@ -156,6 +171,7 @@ import {
 } from '../engine/index.js';
 
 import {
+  assertGraphqlUrl,
   assertNetwork,
   FAUCET_URLS,
   defaultGasPriceForNetwork,
@@ -414,6 +430,25 @@ export interface CreateForkOptions {
    * ExecuteOptions.executeTimeoutMs for the full semantics.
    */
   executeTimeoutMs?: number;
+  /** Bound for every non-submission RPC read/prepare wait (gRPC reads,
+   *  gas selection, tx build resolution, linkage). Default 30_000;
+   *  finite 1..86_400_000, no disable — a wedged read must surface as
+   *  ReadTimeoutError, never hang the fork lock forever (08 M2). */
+  readTimeoutMs?: number;
+  /** Explicit opt-in: allow signed (real Ed25519) execution through a
+   *  custom client. Default false — refused (02 M1 replay rail). */
+  allowSignedViaCustomClient?: boolean;
+  /** Default-on independent spot verification of fork state vs
+   *  upstream GraphQL at the pin after owned boot (Clock 0x6 + seed
+   *  objects, capped sample): version+digest compared. A proven
+   *  mismatch refuses the boot; unreachable upstream journals
+   *  'state-verification-unverified' (stamp YELLOW). Set false to
+   *  skip (offline) — the skip is journalled the same way (01 F2). */
+  spotVerify?: boolean;
+  /** Inject fetch for spot verification (tests / archive endpoint). */
+  spotVerifyFetchFn?: typeof fetch;
+  /** GraphQL override for spot verification (https; validated). */
+  spotVerifyGraphqlUrl?: string;
   /**
    * Inject a custom RPC client (tests / advanced use). DISCLOSED, never
    * silent: journal-logged as kind 'custom-client', latched on
@@ -456,6 +491,10 @@ export interface ForkOptions {
   /** Default execute submission RPC timeout; see
    *  CreateForkOptions.executeTimeoutMs. Default 120_000; 0 disables. */
   executeTimeoutMs?: number;
+  /** Non-submission read/prepare bound; see CreateForkOptions. */
+  readTimeoutMs?: number;
+  /** Explicit opt-in for signed execution via custom client (02 M1). */
+  allowSignedViaCustomClient?: boolean;
 }
 
 export interface ExecuteOptions {
@@ -471,13 +510,16 @@ export interface ExecuteOptions {
    * is missing, so the tx may have executed — never blindly retry
    * (double-execute risk); check fork state/journal first. The
    * timeout bounds the caller's wait, not the engine: the underlying
-   * RPC is not cancelled and the fork operation lock is released
-   * when execute() throws, so later operations may run while the
-   * submission is still in flight; a late settlement is
-   * journalled/tainted then, in the phase bound at submission.
-   * Internal SDK executes (deal/publish/…) inherit the fork default.
+   * RPC is not cancelled, but the fork operation lock is HELD until
+   * the submission settles — later operations, close() and record
+   * finalisation cannot interleave with it (02 M3/08 M1). The late
+   * settlement is journalled/tainted in the bound phase before the
+   * lock releases. Internal SDK executes inherit the fork default.
    */
   executeTimeoutMs?: number;
+  /** Per-call bound for prepare (gas selection/build) and post-execute
+   *  linkage analysis. Default: fork readTimeoutMs (30_000). */
+  readTimeoutMs?: number;
   gasBudget?: bigint | number;
   gasPrice?: bigint | number;
   /**
@@ -1561,6 +1603,10 @@ export async function verifyObjectAtCheckpoint(
     /** Override GraphQL endpoint (e.g. an archive provider for the
      *  same network). Default: the fork network's public endpoint. */
     graphqlUrl?: string;
+    /** Explicit opt-in for loopback http GraphQL (local archive/test). */
+    allowLoopbackGraphql?: boolean;
+    /** Fetch bound. Default 10_000; invalid values throw (08 L1). */
+    timeoutMs?: number;
     /** Must equal fork.network when given — verifying a testnet fork
      *  against mainnet is refused, not silently performed. */
     network?: Network;
@@ -1581,6 +1627,9 @@ export async function verifyObjectAtCheckpoint(
   network: Network;
   /** GraphQL endpoint actually queried. */
   graphqlUrl: string;
+  /** True when a caller-supplied endpoint produced the verdict: its
+   *  chain identity is endpoint-asserted, not verified (05 L3). */
+  endpointAsserted: boolean;
   forkVersion: string;
   forkDigest: string;
   /** Upstream (fork-network) object version/digest at the pin. */
@@ -1616,7 +1665,15 @@ export async function verifyObjectAtCheckpoint(
       );
     }
   }
-  const graphqlUrl = opts?.graphqlUrl ?? graphqlUrlForNetwork(network);
+  const endpointAsserted = opts?.graphqlUrl !== undefined;
+  const graphqlUrl = endpointAsserted
+    ? assertGraphqlUrl(opts?.graphqlUrl, {
+        allowLoopbackHttp: opts?.allowLoopbackGraphql === true,
+      }).url
+    : graphqlUrlForNetwork(network);
+  const timeoutMs = assertTimeoutMs(opts?.timeoutMs, 'timeoutMs', {
+    defaultMs: 10_000,
+  });
   let forkedAtCheckpoint: number | null = null;
   try {
     const status = await fork.status();
@@ -1655,14 +1712,24 @@ export async function verifyObjectAtCheckpoint(
   }
   const obj = objects.get(id) as FetchedObject;
   const fetchFn = opts?.fetchFn ?? fetch;
-  const res = await fetchFn(graphqlUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      query: `query { object(address: "${id}", atCheckpoint: ${checkpoint}) { version digest } }`,
-    }),
-  });
-  const body: any = await res.json();
+  // Bounded + redirect-refusing (05 L3/08 M2): a hung or bouncing
+  // endpoint must not hang verification or move the POST elsewhere.
+  const body: any = await withTimeout(
+    (async () => {
+      const res = await fetchFn(graphqlUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          query: `query { object(address: "${id}", atCheckpoint: ${checkpoint}) { version digest } }`,
+        }),
+      });
+      return res.json();
+    })(),
+    timeoutMs,
+    () => new ReadTimeoutError('GraphQL verify fetch', timeoutMs),
+  );
   const upstream = body?.data?.object;
   if (!upstream) {
     throw new Error(
@@ -1680,6 +1747,7 @@ export async function verifyObjectAtCheckpoint(
     forkedAtCheckpoint,
     network,
     graphqlUrl,
+    endpointAsserted,
     forkVersion,
     forkDigest: obj.digest,
     upstreamVersion,
@@ -2444,6 +2512,7 @@ export class Actor {
             : 'ephemeral';
     if (this.origin === 'signed') this.#keypair = internalOpts!.keypair!;
     this.signed = this.origin === 'signed';
+    registerSdkActor(this);
   }
 
   /**
@@ -2499,13 +2568,59 @@ export class Actor {
         allowZeroDisable: true,
       });
     }
+    if (opts?.readTimeoutMs !== undefined) {
+      assertTimeoutMs(opts.readTimeoutMs, 'readTimeoutMs', {
+        defaultMs: DEFAULT_READ_TIMEOUT_MS,
+      });
+    }
+    if (opts?.gasPrice !== undefined) {
+      // 02 L6: validate like gasBudget (positive integer), before build.
+      toMist(opts.gasPrice, 'gasPrice');
+    }
     const phase: Phase =
       internalToken === INTERNAL && opts?._phase ? opts._phase : fork.currentPhase;
-    return runForkOperation(
+    if (internalToken === INTERNAL) {
+      // Reentrant composition (deal/publish): the outer op holds the
+      // lock; a timeout here tracks the pending submission so the
+      // NEXT top-level op waits for settlement (runForkOperation).
+      return runForkOperation(
+        fork,
+        () => this.executeLocked(tx, opts, internalToken, phase),
+        true,
+      );
+    }
+    // 02 M3/08 M1: on submission timeout the caller unblocks with
+    // ExecuteTimeoutError, but the lock hold continues until the
+    // submission settles — no warp/deal/revert/execute/close/record
+    // finalisation can interleave with the in-flight tx.
+    let resolveCaller!: (v: any) => void;
+    let rejectCaller!: (e: unknown) => void;
+    const caller = new Promise<any>((res, rej) => {
+      resolveCaller = res;
+      rejectCaller = rej;
+    });
+    const held = runForkOperation(
       fork,
-      () => this.executeLocked(tx, opts, internalToken, phase),
-      internalToken === INTERNAL,
+      async () => {
+        try {
+          resolveCaller(await this.executeLocked(tx, opts, internalToken, phase));
+        } catch (err) {
+          rejectCaller(err);
+          const settlement = (err as { settlement?: Promise<unknown> })?.settlement;
+          if (settlement) {
+            await settlement.then(
+              () => undefined,
+              () => undefined,
+            );
+          }
+        }
+      },
+      false,
     );
+    // The held promise only rejects on lock-internal failure; surface
+    // it to the caller if the caller has not already settled.
+    held.catch((err) => rejectCaller(err));
+    return caller;
   }
 
   private async executeLocked(
@@ -2565,7 +2680,12 @@ export class Actor {
           }
         }
       } catch { /* prepareAndBuild re-checks */ }
-      const prepared = await this.prepareAndBuild(tx, opts, phase, internalToken);
+      const prepareBound = opts?.readTimeoutMs ?? fork.readTimeoutMs;
+      const prepared = await withTimeout(
+        this.prepareAndBuild(tx, opts, phase, internalToken),
+        prepareBound,
+        () => new ReadTimeoutError('execute prepare (gas selection/build)', prepareBound),
+      );
       bytes = prepared.bytes;
       sponsoredTaintedOwner = prepared.sponsoredTaintedOwner;
     } else {
@@ -2678,6 +2798,44 @@ export class Actor {
     // Bound at submission, like phase: evidence from this execute is
     // client-asserted iff a custom client is installed right now.
     const viaCustomClient = fork.customClientActive;
+    // 02 M1: a real signature through an unverified custom client is
+    // replayable on the real network if that client points there.
+    // Refuse unless explicitly opted in; empty-signature impersonation
+    // through a custom client remains disclosed/YELLOW (a real
+    // fullnode rejects it), signed does not get that mitigation.
+    if (
+      executionTier === 'real-signed-tx' &&
+      viaCustomClient &&
+      !fork.allowSignedViaCustomClient
+    ) {
+      fork.logJournal(
+        'execute-error',
+        `sender=${effectiveSender} tier=real-signed-tx refused: signed ` +
+          'execution through a custom client (replay rail, 02 M1)',
+        undefined,
+        undefined,
+        {
+          phase,
+          _internal: INTERNAL,
+          sender: effectiveSender,
+          impersonated: false,
+          executionTier,
+          signed: false,
+          status: 'error',
+          customClient: true,
+          ...provenanceFromTxData(txData),
+        },
+      );
+      throw new Error(
+        'SuiForge: refusing signed execution through a custom RPC ' +
+          'client — Sui txs carry no chain-id, so a real signature ' +
+          'submitted through an unverified client could execute on ' +
+          'the real network. Use the stock loopback client, or pass ' +
+          '{ allowSignedViaCustomClient: true } to createFork/Fork ' +
+          'if you have verified the client endpoint yourself. ' +
+          'Nothing was submitted.',
+      );
+    }
     // Real signature for signed actors, verified locally against the
     // exact bytes before submission: the journal's real-signed-tx
     // tier must mean a signature that would verify on mainnet, not
@@ -2689,10 +2847,17 @@ export class Actor {
       if (!keypair) {
         throw new Error('SuiForge: signed actor has no keypair; refusing unsigned execution');
       }
-      const { signature } = await keypair.signTransaction(bytes);
-      const verified = await keypair
-        .getPublicKey()
-        .verifyTransaction(bytes, signature);
+      const signBound = opts?.readTimeoutMs ?? fork.readTimeoutMs;
+      const { signature } = await withTimeout(
+        keypair.signTransaction(bytes),
+        signBound,
+        () => new ReadTimeoutError('Ed25519 signing', signBound),
+      );
+      const verified = await withTimeout(
+        keypair.getPublicKey().verifyTransaction(bytes, signature),
+        signBound,
+        () => new ReadTimeoutError('Ed25519 signature verification', signBound),
+      );
       if (!verified || normalizeAddress(keypair.toSuiAddress()) !== this.address) {
         throw new Error(
           'SuiForge: Ed25519 signature did not verify for the tx bytes; ' +
@@ -2712,6 +2877,7 @@ export class Actor {
       );
     }
     const executeTimeoutMs = opts?.executeTimeoutMs ?? fork.executeTimeoutMs;
+    let settlement: Promise<unknown> = Promise.resolve();
     let raw: any;
     try {
       const submission: Promise<any> = (async () => {
@@ -2752,9 +2918,25 @@ export class Actor {
       // a late-landing impersonated drain cannot vanish from the
       // record behind the execute-error entry logged at timeout.
       let timedOut = false;
-      submission.then(
+      // Guarded late handlers (08 M1): a journal/taint throw here must
+      // never become an unhandled rejection crashing the process in
+      // the path whose whole point is not losing provenance.
+      const guardLate = (fn: () => void) => {
+        try {
+          fn();
+        } catch (guardErr) {
+          process.stderr.write(
+            'SuiForge: WARNING late-settlement journal/taint failed: ' +
+              `${guardErr instanceof Error ? guardErr.message : String(guardErr)}` +
+              ' — provenance for the timed-out submission may be ' +
+              'incomplete; treat the record as understated.\n',
+          );
+        }
+      };
+      settlement = submission.then(
         (lateRaw) => {
           if (!timedOut) return;
+          guardLate(() => {
           const lateResult = lateRaw?.transaction ?? lateRaw;
           const lateAbort = extractAbort(lateResult);
           fork.logJournal(
@@ -2789,9 +2971,11 @@ export class Actor {
               { phase, _internal: INTERNAL },
             );
           }
+          });
         },
         (lateErr) => {
           if (!timedOut) return;
+          guardLate(() => {
           fork.logJournal(
             'execute-error',
             `sender=${effectiveSender} tier=${executionTier} ` +
@@ -2811,8 +2995,11 @@ export class Actor {
               ...provenanceFromTxData(txData),
             },
           );
+          });
         },
       );
+      // settlement never rejects (guarded handlers); tracked on timeout.
+      void settlement.catch(() => undefined);
       raw = await withTimeout(submission, executeTimeoutMs, () => {
         timedOut = true;
         return new ExecuteTimeoutError(executeTimeoutMs);
@@ -2825,7 +3012,20 @@ export class Actor {
       // not launder a possibly-executed impersonated exploit tx into
       // a clean journal (fail closed, like fidelity taint above).
       if (err !== null && typeof err === 'object') {
-        (err as { executedMaybe?: boolean }).executedMaybe = true;
+        try {
+          (err as { executedMaybe?: boolean }).executedMaybe = true;
+        } catch {
+          // Frozen/sealed error object (08 L7): assignment must not
+          // mask the original error or skip taint/journal below.
+        }
+        if (err instanceof ExecuteTimeoutError) {
+          // Track + attach settlement: lock hold / next op / close
+          // wait for the in-flight submission (02 M3/08 M1).
+          try {
+            (err as { settlement?: Promise<unknown> }).settlement = settlement;
+          } catch { /* frozen: pending tracking below still applies */ }
+          trackPendingSubmission(fork, settlement);
+        }
       }
       if (this.impersonated && !(opts?._taintExecute === false && internalToken === INTERNAL)) {
         fork.logTaint(
@@ -2896,9 +3096,22 @@ export class Actor {
     }
     let dependencyProvenance: DependencyProvenance | undefined;
     try {
-      dependencyProvenance = await analyzePackageDependencies(
-        txData,
-        packageLinkageFetcher(client),
+      const linkageBound = opts?.readTimeoutMs ?? fork.readTimeoutMs;
+      dependencyProvenance = await withTimeout(
+        analyzePackageDependencies(
+          txData,
+          packageLinkageFetcher(
+            client,
+            `${fork.rpcUrl}|${fork.network}`,
+          ),
+          { timeoutMs: linkageBound },
+        ),
+        linkageBound,
+        () =>
+          new ReadTimeoutError(
+            'post-execute package-linkage analysis (tx executed; provenance incomplete)',
+            linkageBound,
+          ),
       );
     } catch {
       dependencyProvenance = undefined;
@@ -2989,8 +3202,39 @@ export class Actor {
         sponsoredTaintedOwner = ownerNorm ?? presetGasOwner.toLowerCase();
       }
     }
+    // 02 L7: preset sender is overwritten with the actor — journal it
+    // when it differed instead of silently discarding it.
+    const presetSender = data?.sender;
+    if (typeof presetSender === 'string' && presetSender !== '') {
+      let senderNorm: string | undefined;
+      try { senderNorm = normalizeAddress(presetSender); } catch { senderNorm = undefined; }
+      if (senderNorm !== this.address) {
+        this.fork.logJournal(
+          'execute-prepare',
+          `preset sender ${presetSender} overwritten with actor ${this.address}`,
+          undefined,
+          undefined,
+          { phase, _internal: INTERNAL },
+        );
+      }
+    }
     tx.setSender(this.address);
 
+    // 02 L6: gasPrice (opts or preset) must be a positive integer.
+    if (opts?.gasPrice !== undefined) toMist(opts.gasPrice, 'gasPrice');
+    const presetPriceRaw = data?.gasData?.price;
+    if (presetPriceRaw !== null && presetPriceRaw !== undefined) {
+      const pp = typeof presetPriceRaw === 'bigint'
+        ? presetPriceRaw
+        : Number.isSafeInteger(presetPriceRaw)
+          ? BigInt(presetPriceRaw)
+          : 0n;
+      if (pp <= 0n) {
+        throw new Error(
+          `SuiForge: preset gas price must be a positive integer, got ${String(presetPriceRaw)}`,
+        );
+      }
+    }
     const presetPrice = data?.gasData?.price;
     if (presetPrice === null || presetPrice === undefined) {
       tx.setGasPrice(
@@ -3003,6 +3247,60 @@ export class Actor {
       ? data.gasData.payment
       : [];
 
+    if (presetPayment.length > 0) {
+      // 02 L7: preset gas-payment coins must belong to the gas owner
+      // (preset owner or actor). Checked locally when the fork can
+      // answer; an unavailable lookup journals the reliance on fork
+      // enforcement instead of silently assuming it.
+      const gasOwnerNorm = (() => {
+        const raw = data?.gasData?.owner;
+        if (typeof raw === 'string' && raw !== '') {
+          try { return normalizeAddress(raw); } catch { return undefined; }
+        }
+        return this.address;
+      })();
+      const paymentIds = presetPayment
+        .map((c: any) => c?.objectId)
+        .filter((id: unknown) => typeof id === 'string');
+      if (gasOwnerNorm && paymentIds.length === presetPayment.length) {
+        try {
+          const { objects, missing } = await fetchObjects(this.fork, paymentIds);
+          if (missing.length === 0) {
+            for (const id of paymentIds) {
+              const obj = [...objects.values()].find(
+                (o) => normalizeAddress(o.objectId) === normalizeAddress(id),
+              );
+              const ownerAddr =
+                obj?.owner.kind === 'address' || obj?.owner.kind === 'consensus'
+                  ? obj.owner.address
+                  : undefined;
+              if (ownerAddr !== gasOwnerNorm) {
+                this.fork.logTaint(
+                  'execute',
+                  `preset gas-payment coin ${id} owned by ${ownerAddr ?? obj?.owner.kind ?? 'unknown'}, not gas owner ${gasOwnerNorm}`,
+                  { phase, _internal: INTERNAL },
+                );
+                throw new Error(
+                  `SuiForge: preset gas-payment coin ${id} is not owned ` +
+                    `by gas owner ${gasOwnerNorm} (owner: ${ownerAddr ?? obj?.owner.kind ?? 'unknown'}); ` +
+                    'refusing to submit gas payment from a third party. Nothing was submitted.',
+                );
+              }
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && /preset gas-payment coin/.test(err.message)) throw err;
+          this.fork.logJournal(
+            'execute-prepare',
+            'preset gas-payment ownership could not be verified locally; ' +
+              'relying on fork gas-coin ownership enforcement',
+            undefined,
+            undefined,
+            { phase, _internal: INTERNAL },
+          );
+        }
+      }
+    }
     if (presetPayment.length === 0) {
       // _gasCoins is SDK-internal (deal pre-enumerated the source's
       // coins): honored only with the internal token, like
@@ -3203,6 +3501,41 @@ function cloneFrozen<T>(value: T): T {
   return value;
 }
 
+/**
+ * 02 M1 loopback rail for custom clients: if the injected client
+ * exposes an endpoint (baseUrl/url/endpoint/rpcUrl on it or its
+ * core/base/transport), a non-loopback endpoint is refused outright.
+ * The stock SuiGrpcClient does not expose its baseUrl, so an
+ * uninspectable client is still disclosed/YELLOW and signed
+ * execution through it is refused (see Actor.execute).
+ */
+export function assertCustomClientEndpoint(client: any): void {
+  const seen = new Set<object>();
+  const queue: any[] = [client];
+  const urlProps = ['baseUrl', 'baseURL', 'url', 'endpoint', 'rpcUrl', 'host'];
+  while (queue.length > 0) {
+    const obj = queue.shift();
+    if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
+    if (seen.has(obj as object)) continue;
+    seen.add(obj as object);
+    if (seen.size > 32) break;
+    for (const prop of urlProps) {
+      let value: unknown;
+      try { value = obj[prop]; } catch { continue; }
+      if (typeof value === 'string' && /^https?:\/\//i.test(value)) {
+        // Throws MainnetRefusalError for non-loopback.
+        assertLoopbackRpc(value);
+      }
+    }
+    for (const nested of ['core', 'base', 'transport', '_transport', 'client']) {
+      try {
+        const v = obj[nested];
+        if (v !== null && typeof v === 'object' && v !== obj) queue.push(v);
+      } catch { /* ignore */ }
+    }
+  }
+}
+
 export class Fork {
   readonly rpcUrl: string;
   /**
@@ -3282,6 +3615,9 @@ export class Fork {
   #seededObjectsVerified: boolean | null = null;
   #strictSeeds = false;
   #executeTimeoutMs: number;
+  #readTimeoutMs: number;
+  #allowSignedViaCustomClient = false;
+  #stateVerification: 'verified' | 'unverified' | 'unknown' = 'unknown';
   #unseededReads = new Map<string, UnseededReadWarning>();
   #dynamicFieldLimits = new Map<string, DynamicFieldLimitHit>();
   #unknownSeedStatusReads = new Map<string, UnknownSeedStatusRead>();
@@ -3333,6 +3669,11 @@ export class Fork {
       'executeTimeoutMs',
       { defaultMs: DEFAULT_EXECUTE_TIMEOUT_MS, allowZeroDisable: true },
     );
+    this.#readTimeoutMs = assertTimeoutMs(opts.readTimeoutMs, 'readTimeoutMs', {
+      defaultMs: DEFAULT_READ_TIMEOUT_MS,
+    });
+    this.#allowSignedViaCustomClient =
+      opts.allowSignedViaCustomClient === true;
     if (this.whale) this.#knownSeededAddresses.add(this.whale);
     if (this.treasuryCapId) this.#knownSeededObjects.add(this.treasuryCapId);
     if (opts.seedAddresses !== undefined || opts.seedObjects !== undefined) {
@@ -3346,6 +3687,7 @@ export class Fork {
       // disclosed prominently, never silent. Even a user-built
       // SuiGrpcClient counts — its endpoint/transport was not verified
       // by SuiForge, and any client can fabricate responses.
+      assertCustomClientEndpoint(opts.client);
       this.#client = opts.client;
       this.#customClientActive = true;
       this.#customClientUsed = true;
@@ -3373,7 +3715,12 @@ export class Fork {
     // always returns the CURRENT #client, so custom assignment and
     // stock recreation after engine restart are seen by instrumented
     // paths without any public read surface on the Fork.
-    registerForkClient(this, () => this.#client);
+    registerSdkFork(this);
+    registerForkClient(this, () => ({
+      client: this.#client,
+      readTimeoutMs: this.#readTimeoutMs,
+      executeTimeoutMs: this.#executeTimeoutMs,
+    }));
   }
 
   /**
@@ -3407,6 +3754,7 @@ export class Fork {
       );
     }
     if (next === this.#client) return;
+    assertCustomClientEndpoint(next);
     this.#client = next;
     this.#customClientActive = true;
     this.#customClientUsed = true;
@@ -3475,6 +3823,57 @@ export class Fork {
    *  0 = disabled (unbounded). Per-call opts override. */
   get executeTimeoutMs(): number {
     return this.#executeTimeoutMs;
+  }
+
+  /** Effective non-submission read/prepare bound (ms). */
+  get readTimeoutMs(): number {
+    return this.#readTimeoutMs;
+  }
+
+  /** True only with explicit opt-in for signed-via-custom (02 M1). */
+  get allowSignedViaCustomClient(): boolean {
+    return this.#allowSignedViaCustomClient;
+  }
+
+  /** Independent state spot-verification outcome (01 F2). */
+  get stateVerification(): 'verified' | 'unverified' | 'unknown' {
+    return this.#stateVerification;
+  }
+
+  /** Record spot-verification outcome (createFork boot). Internal
+   *  callers pass the token; public calls are ignored so authors
+   *  cannot claim verification that never ran. */
+  noteStateVerification(
+    outcome: 'verified' | 'unverified',
+    detail: string,
+    internalToken?: symbol,
+  ): void {
+    if (internalToken !== INTERNAL) return;
+    this.#stateVerification = outcome;
+    this.logJournal(
+      outcome === 'verified'
+        ? 'state-verification'
+        : 'state-verification-unverified',
+      detail,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
+    );
+  }
+
+  /** Timed-out submissions still in flight (02 M3/08 M1). */
+  get pendingSubmissions(): number {
+    return pendingSubmissionCount(this);
+  }
+
+  /** Wait for in-flight timed-out submissions to settle before
+   *  finalising a record/stamp. Bounded; returns false on timeout. */
+  async awaitPendingSubmissions(timeoutMs = 120_000): Promise<boolean> {
+    const bound = assertTimeoutMs(timeoutMs, 'timeoutMs', {
+      defaultMs: 120_000,
+      allowZeroDisable: true,
+    });
+    return awaitPendingSubmissions(this, bound);
   }
 
   /** Effective engine boot timeout (ms) in owned mode; undefined in
@@ -3700,6 +4099,24 @@ export class Fork {
   /** Impersonate an existing address (empty-signature execution). Taint-logged. */
   as(address: string): Actor {
     const normalized = normalizeAddress(address);
+    // 02 L5: impersonating zero/system addresses produces meaningless
+    // proofs (sender=system); refuse like publish rejects zero actor.
+    const SYSTEM_ADDRESSES = new Set([
+      '0x0000000000000000000000000000000000000000000000000000000000000000',
+      '0x0000000000000000000000000000000000000000000000000000000000000005',
+      '0x0000000000000000000000000000000000000000000000000000000000000006',
+      '0x0000000000000000000000000000000000000000000000000000000000000007',
+      '0x0000000000000000000000000000000000000000000000000000000000000008',
+      '0x0000000000000000000000000000000000000000000000000000000000000009',
+      '0x0000000000000000000000000000000000000000000000000000000000000403',
+    ]);
+    if (SYSTEM_ADDRESSES.has(normalized)) {
+      throw new Error(
+        `SuiForge: refusing to impersonate system/zero address ${normalized} ` +
+          '— sender=system proofs are meaningless. Impersonate a real ' +
+          'account address instead.',
+      );
+    }
     const already = this.#taint.some(
       (t) =>
         t.kind === 'impersonate' &&
@@ -3748,8 +4165,6 @@ export class Fork {
     // (a flip while ephemeral was queued would downgrade/upgrade it).
     await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
     this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, undefined, undefined, { phase, _internal: INTERNAL });
-    return new Actor(this, address, false, INTERNAL);
-    this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, undefined, undefined, { phase });
     return new Actor(this, address, false, INTERNAL, { origin: 'ephemeral' });
   }
 
@@ -4348,15 +4763,37 @@ export class Fork {
         `SuiForge: warp seconds must be a positive number, got ${JSON.stringify(seconds)}`,
       );
     }
-    let detail = `warp +${seconds}s`;
+    // 02 L1: safe-integer guard in every mode (attach previously
+    // passed --duration-ms Infinity); journal the APPLIED duration.
+    const durationMs = Math.max(1, Math.round(seconds * 1000));
+    if (!Number.isSafeInteger(durationMs)) {
+      throw new Error(
+        `SuiForge: warp seconds ${JSON.stringify(seconds)} is too large ` +
+          '(duration must fit in a safe integer number of milliseconds)',
+      );
+    }
+    let detail = `warp +${seconds}s appliedMs=${durationMs}`;
     try {
     if (this.engine) {
       const res = await this.engine.warp(seconds);
+      // 02 M4: verify the Clock actually moved (engine also checks).
+      const beforeMs = (res as { before?: ForkStatus }).before?.timestampMs;
+      if (typeof beforeMs === 'number' && beforeMs > 0) {
+        const delta = res.status.timestampMs - beforeMs;
+        if (!(delta >= durationMs - 1)) {
+          throw new Error(
+            `SuiForge: warp unverified — Clock timestampMs moved ${delta}ms, ` +
+              `requested ${durationMs}ms (before=${beforeMs}, after=${res.status.timestampMs}); ` +
+              'refusing to report a warp that did not happen',
+          );
+        }
+        detail += ` observedDeltaMs=${delta}`;
+      }
       if (res.digest) detail += ` digest=${res.digest}`;
       detail += ` timestampMs=${res.status.timestampMs} checkpoint=${res.status.checkpoint}`;
       this.logJournal('warp', detail, res.digest, undefined, { phase, _internal: INTERNAL });
     } else {
-      const durationMs = Math.max(1, Math.round(seconds * 1000));
+      const before = await this.status();
       const stdout = await this.runBinaryCli([
         '--json',
         'advance-clock',
@@ -4365,6 +4802,16 @@ export class Fork {
         '--duration-ms',
         String(durationMs),
       ]);
+      const after = await this.status();
+      const delta = after.timestampMs - before.timestampMs;
+      if (!(before.timestampMs > 0 && delta >= durationMs - 1)) {
+        throw new Error(
+          `SuiForge: warp unverified — Clock timestampMs moved ${delta}ms, ` +
+            `requested ${durationMs}ms (before=${before.timestampMs}, after=${after.timestampMs}); ` +
+            'refusing to report a warp that did not happen',
+        );
+      }
+      detail += ` observedDeltaMs=${delta} timestampMs=${after.timestampMs} checkpoint=${after.checkpoint}`;
       const digest = parseDigest(stdout);
       if (digest) detail += ` digest=${digest}`;
       this.logJournal('warp', detail, digest, undefined, { phase, _internal: INTERNAL });
@@ -4401,6 +4848,13 @@ export class Fork {
     try {
     if (this.engine) {
       const status = await this.engine.advanceCheckpoint();
+      const beforeCp = (status as { checkpointBefore?: number }).checkpointBefore;
+      if (typeof beforeCp === 'number' && !(status.checkpoint > beforeCp)) {
+        throw new Error(
+          `SuiForge: advanceCheckpoint unverified — checkpoint ${beforeCp} -> ${status.checkpoint}; ` +
+            'refusing to report an advance that did not happen',
+        );
+      }
       this.logJournal(
         'advance',
         `advanceCheckpoint checkpoint=${status.checkpoint} timestampMs=${status.timestampMs}`,
@@ -4409,13 +4863,27 @@ export class Fork {
         { phase, _internal: INTERNAL },
       );
     } else {
+      const before = await this.status();
       await this.runBinaryCli([
         '--json',
         'advance-checkpoint',
         '--rpc-addr',
         this.rpcAddr(),
       ]);
-      this.logJournal('advance', 'advanceCheckpoint', undefined, undefined, { phase, _internal: INTERNAL });
+      const after = await this.status();
+      if (!(after.checkpoint > before.checkpoint)) {
+        throw new Error(
+          `SuiForge: advanceCheckpoint unverified — checkpoint ${before.checkpoint} -> ${after.checkpoint}; ` +
+            'refusing to report an advance that did not happen',
+        );
+      }
+      this.logJournal(
+        'advance',
+        `advanceCheckpoint checkpoint=${after.checkpoint} timestampMs=${after.timestampMs}`,
+        undefined,
+        undefined,
+        { phase, _internal: INTERNAL },
+      );
     }
     } catch (err) {
       // As warp(): a checkpoint may have sealed before the failure
@@ -4746,7 +5214,7 @@ export class Fork {
     seedAddresses: readonly string[],
     opts?: { strict?: boolean },
   ): Promise<SeedAddressCheck[]> {
-    const core = coreOf(this.#client);
+    const core = coreOf(clientOfFork(this));
     const checks: SeedAddressCheck[] = [];
     for (const raw of seedAddresses) {
       const address = normalizeAddress(raw);
@@ -4764,13 +5232,14 @@ export class Fork {
             : null;
           if (ownedRes?.hasNextPage) objects = Math.max(objects ?? 0, 1);
         }
+        const bounded = clientOfFork(this);
         const getAll =
           core?.listBalances ??
-          this.#client?.listBalances ??
+          bounded?.listBalances ??
           core?.getAllBalances ??
-          this.#client?.getAllBalances;
+          bounded?.getAllBalances;
         if (typeof getAll === 'function') {
-          const res: any = await getAll.call(core ?? this.#client, { address, owner: address, limit: 50, cursor: null });
+          const res: any = await getAll.call(core ?? bounded, { address, owner: address, limit: 50, cursor: null });
           balances = Array.isArray(res?.balances)
             ? res.balances.filter((b: any) => { try { return BigInt(b?.balance ?? 0) > 0n; } catch { return true; } }).length
             : null;
@@ -4912,7 +5381,7 @@ export class Fork {
         `SuiForge: ownedObjects limit must be a positive integer, got ${JSON.stringify(opts.limit)}`,
       );
     }
-    const core = coreOf(this.#client);
+    const core = coreOf(clientOfFork(this));
     const res: any = await ownedObjectsPage(core, owner, {
       ...(opts?.type !== undefined ? { type: opts.type } : {}),
       limit: opts?.limit ?? 50,
@@ -4962,7 +5431,7 @@ export class Fork {
   balanceProxy(
     opts?: BalanceProxyOptions | Iterable<string>,
   ): BalanceProxy {
-    return new BalanceProxy(this.#client, opts);
+    return new BalanceProxy(clientOfFork(this), opts);
   }
 
   /**
@@ -5253,6 +5722,26 @@ export class Fork {
    */
   async close(): Promise<void> {
     if (this.closed) return;
+    // 08 M1: never finalise/close over an in-flight timed-out
+    // submission silently — wait (bounded) for settlement so its
+    // journal/taint lands first; disclose if it never settles.
+    if (pendingSubmissionCount(this) > 0) {
+      const settled = await awaitPendingSubmissions(this, 120_000);
+      if (!settled) {
+        this.logJournal(
+          'close',
+          'close with timed-out submission STILL in flight after 120s — ' +
+            'record understates what may have executed',
+          undefined,
+          undefined,
+          { _internal: INTERNAL },
+        );
+        process.stderr.write(
+          'SuiForge: WARNING close() with a timed-out submission still ' +
+            'in flight; its outcome is not in the journal.\n',
+        );
+      }
+    }
     this.closed = true;
     this.logJournal(
       'close',
@@ -5479,6 +5968,141 @@ function parseStatus(stdout: string, rpcUrl: string): ForkStatus {
  * Owned mode (no rpcUrl): constructs an Engine (dataDir default
  * '.suiforge/data') and starts it unless `start: false`.
  */
+/**
+ * Independent spot verification (01 F2): compare Clock 0x6 + seed
+ * objects (deterministic sample, cap 16) on the fork against upstream
+ * GraphQL object(atCheckpoint: pin) version+digest. Digest covers
+ * contents, so a match is byte-identity evidence for the sampled
+ * objects; it is not a proof for unsampled state. Outcomes:
+ * verified / mismatch (proven divergence) / unverified (upstream or
+ * fork read unavailable — disclosed, stamp YELLOW, never silent).
+ */
+export async function spotVerifyForkState(
+  fork: Fork,
+  checkpoint: number,
+  opts?: {
+    seedObjects?: readonly string[];
+    fetchFn?: typeof fetch;
+    graphqlUrl?: string;
+    timeoutMs?: number;
+  },
+): Promise<{ outcome: 'verified' | 'mismatch' | 'unverified'; detail: string; checked: string[] }> {
+  const timeoutMs = assertTimeoutMs(opts?.timeoutMs, 'timeoutMs', {
+    defaultMs: 10_000,
+  });
+  const network = assertNetwork(
+    (fork as { network?: unknown })?.network,
+    'fork network',
+  );
+  const graphqlUrl =
+    opts?.graphqlUrl !== undefined
+      ? assertGraphqlUrl(opts.graphqlUrl).url
+      : graphqlUrlForNetwork(network);
+  const ids = [
+    ...new Set([
+      '0x0000000000000000000000000000000000000000000000000000000000000006',
+      ...(opts?.seedObjects ?? []).map((id) => {
+        try { return normalizeAddress(id); } catch { return id; }
+      }),
+    ]),
+  ].slice(0, 17);
+  let forkObjects: Map<string, FetchedObject>;
+  try {
+    const { objects, missing } = await fetchObjects(fork, ids);
+    if (missing.length > 0) {
+      return {
+        outcome: 'unverified',
+        detail:
+          `state spot-verification unverified: ${missing.length} sampled ` +
+          'object(s) not readable on fork',
+        checked: [],
+      };
+    }
+    forkObjects = objects;
+  } catch (err) {
+    return {
+      outcome: 'unverified',
+      detail:
+        'state spot-verification unverified: fork read failed (' +
+        `${err instanceof Error ? err.message : String(err)})`,
+      checked: [],
+    };
+  }
+  const fetchFn = opts?.fetchFn ?? fetch;
+  const checked: string[] = [];
+  for (const id of ids) {
+    const obj = [...forkObjects.values()].find(
+      (o) => normalizeAddress(o.objectId) === normalizeAddress(id),
+    );
+    if (!obj) continue;
+    let body: any;
+    try {
+      body = await withTimeout(
+        (async () => {
+          const res = await fetchFn(graphqlUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+            body: JSON.stringify({
+              query: `query { object(address: "${normalizeAddress(id)}", atCheckpoint: ${checkpoint}) { version digest } }`,
+            }),
+          });
+          return res.json();
+        })(),
+        timeoutMs,
+        () => new ReadTimeoutError('spot-verification GraphQL fetch', timeoutMs),
+      );
+    } catch (err) {
+      return {
+        outcome: 'unverified',
+        detail:
+          'state spot-verification unverified: upstream GraphQL ' +
+          `unreachable (${err instanceof Error ? err.message : String(err)}); ` +
+          'G2 exactness is engine-asserted for this run',
+        checked,
+      };
+    }
+    const upstream = body?.data?.object;
+    if (!upstream) {
+      return {
+        outcome: 'unverified',
+        detail:
+          `state spot-verification unverified: upstream has no object ${id} ` +
+          `at checkpoint ${checkpoint}`,
+        checked,
+      };
+    }
+    checked.push(normalizeAddress(id));
+    if (
+      String(obj.version) !== String(upstream.version) ||
+      obj.digest !== String(upstream.digest)
+    ) {
+      return {
+        outcome: 'mismatch',
+        detail:
+          `object ${id} fork version/digest ${obj.version}/${obj.digest} != ` +
+          `upstream at pin ${upstream.version}/${upstream.digest}`,
+        checked,
+      };
+    }
+  }
+  if (checked.length === 0) {
+    return {
+      outcome: 'unverified',
+      detail: 'state spot-verification unverified: no sampled objects checked',
+      checked,
+    };
+  }
+  return {
+    outcome: 'verified',
+    detail:
+      `state spot-verified vs upstream GraphQL at pin ${checkpoint}: ` +
+      `${checked.length} object(s) version+digest match (Clock + seed sample)`,
+    checked,
+  };
+}
+
 export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
   // Network enum first: a typo'd network must fail before a client or
   // engine exists, never boot/report as some other chain.
@@ -5506,6 +6130,14 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       defaultMs: DEFAULT_EXECUTE_TIMEOUT_MS,
       allowZeroDisable: true,
     });
+  }
+  if (opts.readTimeoutMs !== undefined) {
+    assertTimeoutMs(opts.readTimeoutMs, 'readTimeoutMs', {
+      defaultMs: DEFAULT_READ_TIMEOUT_MS,
+    });
+  }
+  if (opts.spotVerifyGraphqlUrl !== undefined) {
+    assertGraphqlUrl(opts.spotVerifyGraphqlUrl);
   }
   if (opts.rpcUrl !== undefined) {
     assertLoopbackRpc(opts.rpcUrl);
@@ -5541,6 +6173,8 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       treasuryCapId: opts.treasuryCapId,
       strictSeeds: opts.strictSeeds,
       executeTimeoutMs: opts.executeTimeoutMs,
+      readTimeoutMs: opts.readTimeoutMs,
+      allowSignedViaCustomClient: opts.allowSignedViaCustomClient,
       network,
       binaryPath: opts.binaryPath,
       binarySource: opts.binarySource,
@@ -5616,6 +6250,8 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     seedObjects: opts.seedObjects ?? [],
     strictSeeds: opts.strictSeeds,
     executeTimeoutMs: opts.executeTimeoutMs,
+    readTimeoutMs: opts.readTimeoutMs,
+    allowSignedViaCustomClient: opts.allowSignedViaCustomClient,
     network,
     binaryPath: opts.binaryPath,
     binarySource: opts.binarySource,
@@ -5663,6 +6299,37 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       } catch (err) {
         await engine.stop().catch(() => undefined);
         throw err;
+      }
+    }
+    // 01 F2: default independent spot verification vs upstream at pin.
+    if (status.resumed !== true) {
+      if (opts.spotVerify === false) {
+        fork.noteStateVerification(
+          'unverified',
+          'state spot-verification skipped (spotVerify:false) — G2 ' +
+            'exactness is engine-asserted, not independently verified',
+          INTERNAL,
+        );
+      } else {
+        const spot = await spotVerifyForkState(fork, status.forkedAtCheckpoint, {
+          seedObjects: opts.seedObjects ?? [],
+          fetchFn: opts.spotVerifyFetchFn,
+          graphqlUrl: opts.spotVerifyGraphqlUrl,
+        });
+        if (spot.outcome === 'mismatch') {
+          await engine.stop().catch(() => undefined);
+          throw new Error(
+            'SuiForge: state spot-verification MISMATCH at pin ' +
+              `${status.forkedAtCheckpoint}: ${spot.detail}. The fork ` +
+              'state does not match upstream at the pin; refusing to ' +
+              'hand back a fork whose starting state is not the pin.',
+          );
+        }
+        fork.noteStateVerification(
+          spot.outcome === 'verified' ? 'verified' : 'unverified',
+          spot.detail,
+          INTERNAL,
+        );
       }
     }
     fork.logJournal(

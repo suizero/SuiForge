@@ -43,12 +43,17 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          registry-url: https://registry.npmjs.org
+          # No registry-url: setup-node would write an _authToken
+          # placeholder into .npmrc, and the empty NODE_AUTH_TOKEN
+          # makes npm skip the trusted-publishing OIDC exchange
+          # (publish then fails 404). Default registry is npmjs.
       - name: Input version must match package.json
         run: |
           pkg=$(node -p "require('./package.json').version")
           echo "package.json=$pkg input=${{ inputs.version }}"
           [ "$pkg" = "${{ inputs.version }}" ] || { echo "VERSION MISMATCH"; exit 1; }
+      - name: npm with trusted-publishing support (>=11.5.1)
+        run: npm install -g npm@latest && npm --version
       - run: npm ci
       - name: Full unit suite (prepublishOnly gate, run explicitly)
         run: npm test

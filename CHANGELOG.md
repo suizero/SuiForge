@@ -8,6 +8,28 @@ All notable changes to SuiForge are documented here. The format follows
 
 By SuiZero.
 
+### Added
+- SDK timeouts (Wave 12B): `createFork({startTimeoutMs})` threads to
+  the engine boot/seeding wait (default 180s unchanged, 1..86_400_000,
+  no disable; refused in attach mode instead of silently ignored) —
+  seeding a large address at a fresh pin no longer has a fixed 180s
+  ceiling. `executeTimeoutMs` bounds the execute submission RPC
+  (fork default via `createFork`/`new Fork`, per-call
+  `ExecuteOptions.executeTimeoutMs` override; default 120s, `0`
+  disables): on timeout execute throws `ExecuteTimeoutError`
+  (`executedMaybe: true` — the tx may have executed, never blindly
+  retry; the RPC is not cancelled and a late settlement is
+  journalled/tainted in the bound phase). Config surface:
+  `start_timeout_ms` / `execute_timeout_ms` in suiforge.toml
+  (parser + schema + validation), `suiforge init
+  --start-timeout-ms/--execute-timeout-ms`, threaded through CLI
+  start/test/run/publish. Invalid values throw at every layer, never
+  silently default. Constants exported: `DEFAULT_START_TIMEOUT_MS`,
+  `DEFAULT_EXECUTE_TIMEOUT_MS`, `MAX_TIMEOUT_MS`.
+- Stamp: missing pin freshness now names the missing inputs
+  (`pinnedAt`/`checkpointAgeMs`) and states unverified freshness does
+  not mean the pin is stale, instead of a bare "re-pin + rerun".
+
 ### Fixed
 - Pin-ageing fence: address seeding silently seeded EMPTY at pins
   only hours old. Root cause measured 2026-12-13: upstream address
@@ -38,10 +60,6 @@ By SuiZero.
   tests/acceptance/README.md. Liquidation replay event identity is
   type-sequence + balanceChanges; payload amounts quoted are mainnet
   source-event values.
-- Known gap (documented, not fixed): SDK `createFork` does not expose
-  engine `startTimeoutMs` (180s default, engine ForkConfig only) or an
-  execute-timeout option; seeding a large bot address can time out
-  boot — seed specific object IDs (`seedObjects`) instead.
 
 ## [0.1.5] - 2026-12-12
 

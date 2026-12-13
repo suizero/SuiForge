@@ -1,0 +1,110 @@
+{
+  "pin": 355371567,
+  "collateralMist": "10000000000",
+  "borrowUsdc": "1000000",
+  "attempts": [
+    {
+      "label": "CONTROL borrow 1 USDC without oracle refresh (expect abort 1025)",
+      "ok": false,
+      "digest": "7PjeWwGUxL4D9Phskz5x6rM2BscTRA3Rtt2kE7dFPKCX",
+      "abortCode": "1025",
+      "description": "MoveAbort(MoveLocation { module: ModuleId { address: 560a9732944dbed51a46036558e452431c25392765e7e3da02506bc6a226c825, name: Identifier(\"price\") }, function: 0, instruction: 35, function_name: Some(\"get_price\") }, 1025) in command 3",
+      "message": "SuiForge: transaction aborted on fork (digest 7PjeWwGUxL4D9Phskz5x6rM2BscTRA3Rtt2kE7dFPKCX) abort code 1025: MoveAbort(MoveLocation { module: ModuleId { address: 560a9732944dbed51a46036558e452431c25392765e7e3da02506bc6a226c825, name: Identifier(\"price\") }, function: 0, instruction: 35, function_name: Some(\"get_price\") }, 1025) in command 3"
+    },
+    {
+      "label": "borrow 1 USDC with xOracle refresh prologue (SUI+USDC)",
+      "ok": true,
+      "digest": "Ei85u66n5cK8SW9PRR3CUP7s1r5iAU9JonLk5RJA9NkB",
+      "gas": "19568773",
+      "events": [
+        "open_obligation::ObligationCreatedEvent",
+        "deposit_collateral::CollateralDepositEvent",
+        "borrow::BorrowEventV3"
+      ],
+      "suiDelta": "-10019568773",
+      "usdcDelta": "997001"
+    },
+    {
+      "label": "Cetus swap 2 SUI -> USDC (repay fee top-up)",
+      "ok": true,
+      "digest": "8tvqEaTEgVBQFFHJhuW3SeCXQoY9kbLkCE81LJgT3eWE",
+      "gas": "2411250",
+      "events": [
+        "pool::SwapEvent"
+      ],
+      "suiDelta": "-2002411250",
+      "usdcDelta": "1168217"
+    },
+    {
+      "label": "repay exactly 1000000 USDC (full principal)",
+      "ok": true,
+      "digest": "8JhAbtNCWPy8hPvLXM4WDS1BfeGPAbtQLvkUWid55KiD",
+      "gas": "-4651263",
+      "events": [
+        "repay::RepayEvent"
+      ],
+      "suiDelta": "4651263",
+      "usdcDelta": "-1000000"
+    },
+    {
+      "label": "withdraw 10 SUI collateral",
+      "ok": true,
+      "digest": "3phdiZz9LHjfpdfQNMLCmQmsJyEvtzVLEKsPUYCTeM9W",
+      "gas": "-2344185",
+      "events": [
+        "withdraw_collateral::CollateralWithdrawEvent"
+      ],
+      "suiDelta": "10002344185"
+    }
+  ],
+  "status": {
+    "epoch": 1340,
+    "checkpoint": 355371567,
+    "timestampMs": 1797131671553,
+    "forkedAtCheckpoint": 355371567,
+    "rpcUrl": "http://127.0.0.1:19321",
+    "pid": 86412
+  },
+  "user": "0xad9b6c4392bcde88b3d3033c6fc78f0310999554eb97debf742dc8be05e775ab",
+  "fundedMist": "15010000000",
+  "controlAborted1025": true,
+  "borrowedUsdcDelta": "997001",
+  "borrowFeeUsdc": "2999",
+  "obligation": "0xfe9d44dc4eaf36347600cb902a34d77afcaa6b9d850dbb8727c8ea8957b964e4",
+  "obligationKey": "0xb95ac05c5f4ae9489d5d5059697d38239c5f40d0bae89086c52d4f0515d6c3bb",
+  "swapUsdcOut": "1168217",
+  "usdcAfterRepay": "1165218",
+  "finalSuiMist": "12995015425",
+  "finalUsdc": "1165218",
+  "netSuiCostMist": "2014984575",
+  "stamp": {
+    "color": "YELLOW",
+    "summary": "mainnet fork — real path, but setup cheatcodes/stale pin/validator-system read — amounts/timing may differ; re-pin + rerun; phase provenance: 1 transition(s), 0 flip-flop(s); setup-dependent evidence: 2 setup cheatcode(s), 2 setup execution(s) (separated from exploit evidence)",
+    "reasons": [
+      "setup-phase deal — setup deal was a real whale-funded transfer (funds real, sender consent manufactured by impersonation) — amounts may differ from what an attacker can obtain (deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xad9b6c4392bcde88b3d3033c6f...) (×2)",
+      "pin freshness was not supplied — cannot verify the pin is fresh; re-pin + rerun"
+    ]
+  },
+  "taint": [
+    {
+      "kind": "deal",
+      "phase": "setup",
+      "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xad9b6c4392bcde88b3d3033c6fc78f0310999554eb97debf742dc8be05e775ab digest=Aj8adfqteVXAdwqnwxqjwXYqyMX4TZbXU544ahLSVEqE"
+    },
+    {
+      "kind": "deal",
+      "phase": "setup",
+      "detail": "deal 15000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xad9b6c4392bcde88b3d3033c6fc78f0310999554eb97debf742dc8be05e775ab digest=8aFEpDtn8w71Q4rSWiTeZ7ttYuvKtAuPKCgg8HxxZFb9"
+    },
+    {
+      "kind": "snapshot",
+      "phase": "exploit",
+      "detail": "snapshot snap-1797131685377-0080f98f"
+    },
+    {
+      "kind": "revert",
+      "phase": "exploit",
+      "detail": "revert snap-1797131685377-0080f98f"
+    }
+  ]
+}

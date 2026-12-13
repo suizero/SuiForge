@@ -303,7 +303,8 @@ digest + same test file.
 
 ```
 suiforge.toml            # config: network, checkpoint, port,
-                        # seed_addresses, seed_objects, whale.
+                        # seed_addresses, seed_objects, whale,
+                        # start_timeout_ms, execute_timeout_ms.
                         # Commit this — pin + seeds are part of the proof.
 .suiforge/               # gitignore this; all SuiForge-created state
   bin/sui-fork          # pinned engine binary (suiforge engine pull)

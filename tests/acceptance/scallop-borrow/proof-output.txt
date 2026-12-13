@@ -1,0 +1,31 @@
+fork status: {"epoch":1340,"checkpoint":355371567,"timestampMs":1797131671553,"forkedAtCheckpoint":355371567,"rpcUrl":"http://127.0.0.1:19321","pid":86412}
+user 0xad9b6c4392bcde88b3d3033c6fc78f0310999554eb97debf742dc8be05e775ab funded 15010000000 MIST
+CONTROL borrow 1 USDC without oracle refresh (expect abort 1025) ABORT {"label":"CONTROL borrow 1 USDC without oracle refresh (expect abort 1025)","ok":false,"digest":"7PjeWwGUxL4D9Phskz5x6rM2BscTRA3Rtt2kE7dFPKCX","abortCode":"1025","description":"MoveAbort(MoveLocation { module: ModuleId { address: 560a9732944dbed51a46036558e452431c25392765e7e3da02506bc6a226c825, name: Identifier(\"price\") }, function: 0, instruction: 35, function_name: Some(\"get_price\") }, 1025) in command 3","message":"SuiForge: transaction aborted on fork (digest 7PjeWwGUxL4D9Phskz5x6rM2BscTRA3Rtt2kE7dFPKCX) abort code 1025: MoveAbort(MoveLocation { module: ModuleId { address: 560a9732944dbed51a46036558e452431c25392765e7e3da02506bc6a226c825, name: Identifier(\"price\") }, function: 0, in
+assert SUI balance restored after control revert == 15010000000 OK
+assert USDC balance zero after control revert == 0 OK
+borrow 1 USDC with xOracle refresh prologue (SUI+USDC) SUCCESS {"label":"borrow 1 USDC with xOracle refresh prologue (SUI+USDC)","ok":true,"digest":"Ei85u66n5cK8SW9PRR3CUP7s1r5iAU9JonLk5RJA9NkB","gas":"19568773","events":["open_obligation::ObligationCreatedEvent","deposit_collateral::CollateralDepositEvent","borrow::BorrowEventV3"],"suiDelta":"-10019568773","usdcDelta":"997001"}
+borrowed USDC delta=997001 SUI delta=-10019568773 gas=19568773
+borrow balanceChanges [{"address":"0xad9b6c4392bcde88b3d3033c6fc78f0310999554eb97debf742dc8be05e775ab","coinType":"0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI","amount":"-10019568773"},{"address":"0xad9b6c4392bcde88b3d3033c6fc78f0310999554eb97debf742dc8be05e775ab","coinType":"0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC","amount":"997001"}]
+assert SUI delta = -(collateral + gas) exact == -10019568773 OK
+assert SUI balance after borrow == 4990431227 OK
+assert USDC balance after borrow == 997001 OK
+changedObjects [{"objectId":"0x0464d117908b52fc75f7f85322a47caa078ef56f48681bcfdcb630a66f2591e6","inputState":2,"inputVersion":"1141472967","inputDigest":"uwjw7kJ1izGyarQ6iXACa8dkysadNRRy9fkYE3eK6Nm","inputOwner":{"kind":2,"address":"0x2d878e129dec2d83f3e240fa403cd588bc5101dd9b60040c27007e24ef242d8d"},"outputState":2,"outputVersion":"1141472968","outputDigest":"3AUWuSAqF9QMtfUGg461SMHvUUE8gP2LbeNvPi1JojqB","outputOwner":{"kind":2,"address":"0x2d878e129dec2d83f3e240fa403cd588bc5101dd9b60040c27007e24ef242d8d"},"idOperation":1,"objectType":"0x0000000000000000000000000000000000000000000000000000000000000002::dynamic_field::Field<0x0000000000000000000000000000000000000000000000000000000000000001::type_name::TypeName,0xefe8b36d5b2e43728cc323298626b83177803521d195cfb11e15b910e892fddf::borrow_dynamics::BorrowDynamic>"},{"objectId":"0x0565254220e7ca857a87341898bdebeb9e5d6f8f8fe68eb25dd3e257d41a0b0c","inputState":2,"inputVersion":"1141472967","inputDigest":"98tCMnqjdYLuNtrqagMtKu1Md68MLdjAdzmTFGoAc75v","inputOwner":{"kind":2,"address":"0x8708eb23153bdc4b345c9f536fe05b62206f3f55629b26389d4fe5f129bd8368"},"outputState":2,"outputVersion":"1141472968","outputDigest":"2tNjDStog3efaNhbCbT2X4pDWEs3Qh4UL6CC3wANAKY
+obligation 0xfe9d44dc4eaf36347600cb902a34d77afcaa6b9d850dbb8727c8ea8957b964e4 key 0xb95ac05c5f4ae9489d5d5059697d38239c5f40d0bae89086c52d4f0515d6c3bb
+Cetus swap 2 SUI -> USDC (repay fee top-up) SUCCESS {"label":"Cetus swap 2 SUI -> USDC (repay fee top-up)","ok":true,"digest":"8tvqEaTEgVBQFFHJhuW3SeCXQoY9kbLkCE81LJgT3eWE","gas":"2411250","events":["pool::SwapEvent"],"suiDelta":"-2002411250","usdcDelta":"1168217"}
+swap USDC out=1168217
+assert USDC balance after swap == 2165218 OK
+USDC coin objects [{"objectId":"0x6f01c4f0acd32f6c1f0bd1502d6057a9ec575aa59150c4031b98d0ef4607303a","version":"1141472969","digest":"6qfLYQkuccKettwswrbTH1s7oAWbr6DjnAn4Xu8JghjQ","balance":"1168217"},{"objectId":"0x2497ed72553719994b374522910b9a3ce5d84729a3191c3ad5fe7b5979ffb4cc","version":"1141472968","digest":"JAsR8v6TNNS98KUqg6VJVtkZYzSTY1b9Vhx1P4wbV1eN","balance":"997001"}]
+repay exactly 1000000 USDC (full principal) SUCCESS {"label":"repay exactly 1000000 USDC (full principal)","ok":true,"digest":"8JhAbtNCWPy8hPvLXM4WDS1BfeGPAbtQLvkUWid55KiD","gas":"-4651263","events":["repay::RepayEvent"],"suiDelta":"4651263","usdcDelta":"-1000000"}
+assert repay USDC delta exact == -1000000 OK
+after repay: SUI=2992671240 USDC=1165218
+assert USDC leftover = swap proceeds - borrow fee exact == 1165218 OK
+assert SUI balance after repay == 2992671240 OK
+withdraw 10 SUI collateral SUCCESS {"label":"withdraw 10 SUI collateral","ok":true,"digest":"3phdiZz9LHjfpdfQNMLCmQmsJyEvtzVLEKsPUYCTeM9W","gas":"-2344185","events":["withdraw_collateral::CollateralWithdrawEvent"],"suiDelta":"10002344185"}
+assert withdraw SUI delta = collateral - gas exact == 10002344185 OK
+assert final SUI balance == 12995015425 OK
+final balances: SUI=12995015425 USDC=1165218
+STAMP 🟡 YELLOW — mainnet fork — real path, but setup cheatcodes/stale pin/validator-system read — amounts/timing may differ; re-pin + rerun; phase provenance: 1 transition(s), 0 flip-flop(s); setup-dependent evidence: 2 setup cheatcode(s), 2 setup execution(s) (separated from exploit evidence)
+  - execution tiers (exploit): fresh-attacker-controlled ×2, permissionless-entry ×3 — GREEN-eligible only: fresh-attacker-controlled, permissionless-entry, real-signed-tx (highest evidence); asserted-sender impersonation is never permissionless
+  - setup-phase deal — setup deal was a real whale-funded transfer (funds real, sender consent manufactured by impersonation) — amounts may differ from what an attacker can obtain (deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xad9b6c4392bcde88b3d3033c6f...) (×2)
+  - pin freshness was not supplied — cannot verify the pin is fresh; re-pin + rerun
+RESULT: PASS pin=355371567 control1025=true borrowedUsdc=997001 borrowFee=2999 usdcAfterRepay=1165218 finalSui=12995015425 stamp=YELLOW

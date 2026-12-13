@@ -1,0 +1,58 @@
+SuiForge Wave 12B Track 1 — Scallop borrow oracle-refresh verification
+By SuiZero. Source: Sui mainnet GraphQL https://graphql.mainnet.sui.io/graphql
+Queried 2026-12-13 ~03:11-03:14 UTC. Read-only; no mainnet tx sent.
+
+Latest checkpoint at discovery: 355371083, 2026-12-13T03:12:32.951Z, epoch 1340.
+Canonical proof pin: 355371567, 2026-12-13T03:14:31.553Z, epoch 1340
+(fresh at run start; fork status matched exactly).
+
+Recent real Scallop borrow txs (transactions filter function =
+0x560a9732944dbed51a46036558e452431c25392765e7e3da02506bc6a226c825::borrow::borrow,
+last 10): most recent SUCCESS HGiGZYqtSSRXTWKiD5Jyi4eFn7w5XtY2goAfF8UApxMz
+(checkpoint 355291264, 2026-12-12T21:48:05.847Z, borrow USDSUI) and
+DQg49T8VhVmyT4Ug1Z3fdJFE1UmYtwjBA32hxDx6Knw8 (checkpoint 355269165,
+2026-12-12T20:24:27.989Z, borrow USDC 1100000). transactionJson decoded:
+
+DQg49T8V... commands 0-5 (Pyth VAA leg, signed payloads as pure inputs):
+  0 0x99de5c96...25b4::vaa::parse_and_verify(wormholeState 0xdbca52b9...b5c, vaaBytes, clock)
+  1 0x55300367...2c0::pyth::create_authenticated_price_infos_using_accumulator(pythState 0x03719fae...39d, accumulatorBytes, vaa, clock)
+  2 splitCoins gas [0, 0]
+  3 pyth::update_single_price_feed(pythState, infos, priceInfoUSDC 0x6ddfc6f9...2f8, feeCoin0, clock)
+  4 pyth::update_single_price_feed(pythState, infos, priceInfoSUI 0x89b2add8...0f0, feeCoin1, clock)
+  5 pyth::hot_potato_vector::destroy<PriceInfo>(infos)
+commands 6-17 (xOracle leg, per asset USDC / SUI / USDSUI / SCA_SUI):
+  x_oracle::price_update_request<T>(xOracle 0x93d5bf09...94f)
+    pkg 0xbf926dd6ecdd3bb5231659b739e20cf864dc12f13c5b4c8b939d00fa70350b3a
+  rule::set_price_as_primary<T>(request, pythState 0x03719fae...39d,
+    priceInfoObject, pythRegistry 0xdf5a879c...279, clock)
+    pkg 0x71fddacc6ecf164bd8f6c081092beeef20945c5da2c74e0b9f3e1d3c7003fadd
+  x_oracle::confirm_price_update_request<T>(xOracle, request, clock)
+command 19: 0x560a9732...825::borrow::borrow<USDC>(version 0x07871c4b...ac7,
+  obligation, obligationKey, market 0xa7579752...9d9,
+  coinDecimalsRegistry 0x200abe9b...668, 1100000, xOracle, clock)
+
+Object types/owners verified live (all Shared):
+  0x93d5bf09...94f 0x1478a432...cd6::x_oracle::XOracle
+  0x03719fae...39d 0x55300367...2c0::state::State (Pyth)
+  0xdf5a879c...279 0x71fdda...add::pyth_registry::PythRegistry
+  0x6ddfc6f9...2f8 0x55300367...2c0::price_info::PriceInfoObject (USDC)
+  0x89b2add8...0f0 0x55300367...2c0::price_info::PriceInfoObject (SUI)
+  0xdbca52b9...b5c 0x99de5c96...5b4::state::State (Wormhole)
+  0x07871c4b...ac7 0xefe8b36d...ddf::version::Version
+  0xa7579752...9d9 0xefe8b36d...ddf::market::Market
+  0x200abe9b...668 0xca5a5a62...0d::coin_decimals_registry::CoinDecimalsRegistry
+Whale 0x3da9008b...0494 SUI balance 39840753344 MIST at check.
+
+Package function signatures verified (package module functions query):
+  x_oracle::price_update_request<T>(&XOracle) -> XOraclePriceUpdateRequest<T> PUBLIC
+  x_oracle::confirm_price_update_request<T>(&mut XOracle, XOraclePriceUpdateRequest<T>, &Clock) PUBLIC
+  rule::set_price_as_primary<T>(&mut XOraclePriceUpdateRequest<T>, &pyth State,
+    &PriceInfoObject, &PythRegistry, &Clock) PUBLIC
+  borrow::borrow<T>(&Version, &mut Obligation, &ObligationKey, &mut Market,
+    &CoinDecimalsRegistry, u64, &XOracle, &Clock) -> Coin<T> PUBLIC
+  repay::repay<T>(&Version, &mut Obligation, &mut Market, Coin<T>, &Clock) PUBLIC entry
+  deposit_collateral::deposit_collateral<T>(&Version, &mut Obligation, &mut Market, Coin<T>) PUBLIC entry
+  withdraw_collateral::withdraw_collateral<T>(&Version, &mut Obligation, &ObligationKey,
+    &mut Market, &CoinDecimalsRegistry, u64, &XOracle, &Clock) -> Coin<T> PUBLIC
+  open_obligation::open_obligation(&Version) -> (Obligation, ObligationKey, ObligationHotPotato) PUBLIC
+  open_obligation::return_obligation(&Version, Obligation, ObligationHotPotato) PUBLIC

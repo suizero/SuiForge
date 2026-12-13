@@ -1,0 +1,477 @@
+{
+  "mode": "multihop",
+  "startedAt": "2026-12-13T03:16:21.115Z",
+  "latestAtStart": {
+    "sequenceNumber": 355372022,
+    "timestamp": "2026-12-13T03:16:21.735Z",
+    "epoch": {
+      "epochId": 1340
+    }
+  },
+  "pin": {
+    "checkpoint": 355371922,
+    "timestamp": "2026-12-13T03:15:57.681Z",
+    "epoch": 1340
+  },
+  "quotes": {
+    "multi": {
+      "amountIn": "1000000000",
+      "amountOut": "584505482",
+      "paths": [
+        {
+          "id": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+          "provider": "CETUS",
+          "from": "0x2::sui::SUI",
+          "target": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+          "feeRate": "0.0001",
+          "amountIn": "1000000000",
+          "amountOut": "933913031",
+          "publishedAt": "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1"
+        },
+        {
+          "id": "0x7e610a7466f0b7dbf8cda4ba0fa0a652b87c53a1d1d0578ce808bc2cfd139fb6",
+          "provider": "CETUS",
+          "from": "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT",
+          "target": "0xce7ff77a83ea0cb6fd39bd8748e2ec89a3f41e8efdc3f4eb123e0ca37b184db2::buck::BUCK",
+          "feeRate": "0.0005",
+          "amountIn": "933913031",
+          "amountOut": "584505482",
+          "publishedAt": "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1"
+        }
+      ]
+    },
+    "single": {
+      "amountIn": "1000000000",
+      "amountOut": "583392",
+      "paths": [
+        {
+          "id": "0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab",
+          "provider": "CETUS",
+          "from": "0x2::sui::SUI",
+          "target": "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+          "feeRate": "0.0005",
+          "amountIn": "1000000000",
+          "amountOut": "583392",
+          "publishedAt": "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1"
+        }
+      ]
+    }
+  },
+  "ptb": {
+    "multiMoveCalls": [
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::new_swap_context_v3",
+      "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1::cetus::swap",
+      "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1::cetus::swap",
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::confirm_swap_v3"
+    ],
+    "singleMoveCalls": [
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::new_swap_context_v3",
+      "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1::cetus::swap",
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::confirm_swap_v3"
+    ]
+  },
+  "graphqlVerified": {
+    "pools": {
+      "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535": {
+        "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "fee_rate": "100",
+        "tick_spacing": 2,
+        "is_pause": false
+      },
+      "0x7e610a7466f0b7dbf8cda4ba0fa0a652b87c53a1d1d0578ce808bc2cfd139fb6": {
+        "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xce7ff77a83ea0cb6fd39bd8748e2ec89a3f41e8efdc3f4eb123e0ca37b184db2::buck::BUCK,0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT>",
+        "fee_rate": "500",
+        "tick_spacing": 10,
+        "is_pause": false
+      },
+      "0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab": {
+        "type": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::Pool<0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC,0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>",
+        "fee_rate": "500",
+        "tick_spacing": 10,
+        "is_pause": false
+      }
+    },
+    "coins": {
+      "0x2::sui::SUI": {
+        "symbol": "SUI",
+        "decimals": 9
+      },
+      "0x549e8b69270defbfafd4f94e17ec44cdbdd99820b33bda2278dea3b9a32d3f55::cert::CERT": {
+        "symbol": "vSUI",
+        "name": "Volo Staked SUI",
+        "decimals": 9
+      },
+      "0xce7ff77a83ea0cb6fd39bd8748e2ec89a3f41e8efdc3f4eb123e0ca37b184db2::buck::BUCK": {
+        "symbol": "BUCK",
+        "name": "Bucket USD",
+        "decimals": 9
+      }
+    },
+    "entrypoints": {
+      "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1::cetus::swap": {
+        "name": "swap",
+        "visibility": "PUBLIC"
+      },
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::new_swap_context_v3": {
+        "name": "new_swap_context_v3",
+        "visibility": "PUBLIC"
+      },
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::confirm_swap_v3": {
+        "name": "confirm_swap_v3",
+        "visibility": "PUBLIC"
+      }
+    }
+  },
+  "seedObjects": [
+    "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+    "0x7e610a7466f0b7dbf8cda4ba0fa0a652b87c53a1d1d0578ce808bc2cfd139fb6",
+    "0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab",
+    "0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f",
+    "0x639b5e433da31739e800cd085f356e64cae222966d0f1b11bd9dc76b322ff58b",
+    "0x6",
+    "0x0000000000000000000000000000000000000000000000000000000000000006"
+  ],
+  "forkStatus": {
+    "epoch": 1340,
+    "checkpoint": 355371922,
+    "timestampMs": 1797131757681,
+    "forkedAtCheckpoint": 355371922,
+    "rpcUrl": "http://127.0.0.1:19329",
+    "pid": 92613
+  },
+  "balancesBefore": {
+    "SUI": "3000000000",
+    "USDC": "0",
+    "BUCK": "0"
+  },
+  "multiExec": {
+    "label": "MULTI",
+    "digest": "8sCgWMxk1pyUisKxXbR6RBRiAkuDqUM4gBWYDwzpKzg9",
+    "elapsedMs": 7610,
+    "effects": {
+      "success": true
+    },
+    "balanceChanges": [
+      {
+        "address": "0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4",
+        "coinType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+        "amount": "-1001423993"
+      },
+      {
+        "address": "0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4",
+        "coinType": "0xce7ff77a83ea0cb6fd39bd8748e2ec89a3f41e8efdc3f4eb123e0ca37b184db2::buck::BUCK",
+        "amount": "584505482"
+      }
+    ],
+    "swapEvents": [
+      {
+        "eventType": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::SwapEvent",
+        "packageId": "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1",
+        "pool": "0x6c545e78638c8c1db7a48b282bb8ca79da107993fcb185f75cedc1f5adb2f535",
+        "atob": false,
+        "amount_in": "1000000000",
+        "amount_out": "933913031",
+        "fee_amount": "100000",
+        "vault_a_amount": "14734219150570",
+        "vault_b_amount": "46265216158715"
+      },
+      {
+        "eventType": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::SwapEvent",
+        "packageId": "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1",
+        "pool": "0x7e610a7466f0b7dbf8cda4ba0fa0a652b87c53a1d1d0578ce808bc2cfd139fb6",
+        "atob": false,
+        "amount_in": "933913031",
+        "amount_out": "584505482",
+        "fee_amount": "466957",
+        "vault_a_amount": "8896943996352",
+        "vault_b_amount": "12866789487202"
+      }
+    ],
+    "eventTypes": [
+      "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::SwapEvent",
+      "0x33ec64e9bb369bf045ddc198c81adbf2acab424da37465d95296ee02045d2b17::router::SwapEvent",
+      "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::SwapEvent",
+      "0x33ec64e9bb369bf045ddc198c81adbf2acab424da37465d95296ee02045d2b17::router::SwapEvent",
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::ConfirmSwapEventV3"
+    ],
+    "balancesAfter": {
+      "SUI": "1998576007",
+      "USDC": "0",
+      "BUCK": "584505482"
+    }
+  },
+  "singleExec": {
+    "label": "SINGLE",
+    "digest": "2cqJHJ1wGbD8r6ah5Ft31taySx61KbAWvcpjm3CBxdNM",
+    "elapsedMs": 4306,
+    "effects": {
+      "success": true
+    },
+    "balanceChanges": [
+      {
+        "address": "0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4",
+        "coinType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+        "amount": "-1001423443"
+      },
+      {
+        "address": "0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4",
+        "coinType": "0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+        "amount": "583701"
+      }
+    ],
+    "swapEvents": [
+      {
+        "eventType": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::SwapEvent",
+        "packageId": "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1",
+        "pool": "0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab",
+        "atob": false,
+        "amount_in": "1000000000",
+        "amount_out": "583701",
+        "fee_amount": "500000",
+        "vault_a_amount": "281828621730",
+        "vault_b_amount": "628967660561553"
+      }
+    ],
+    "eventTypes": [
+      "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb::pool::SwapEvent",
+      "0x33ec64e9bb369bf045ddc198c81adbf2acab424da37465d95296ee02045d2b17::router::SwapEvent",
+      "0xffd4058af7d6f6d66c335930cced8c91e38ec943e2392232aee27e8127e684e9::router::ConfirmSwapEventV3"
+    ],
+    "balancesAfter": {
+      "SUI": "997152564",
+      "USDC": "583701",
+      "BUCK": "584505482"
+    }
+  },
+  "comparison": {
+    "amountInMist": "1000000000",
+    "multiOutBuckBase": "584505482",
+    "multiQuoteOutBuckBase": "584505482",
+    "multiExecVsQuoteBps": 0,
+    "singleOutMicroUsdc": "583701",
+    "singleQuoteOutMicroUsdc": "583392",
+    "singleExecVsQuoteBps": 5,
+    "multiHop1AmountIn": "1000000000",
+    "multiHop1AmountOut": "933913031",
+    "multiHops": 2,
+    "singleHops": 1
+  },
+  "staleProbe": {
+    "label": "stale-swap_b2a",
+    "outcome": "rejected",
+    "error": "TransactionAbortError: SuiForge: transaction aborted on fork (digest 8EUmB5RvgEEABb2j6ejs7sw1MHmwkUpXsAJ9hbXhrVon) abort code 10: MoveAbort(MoveLocation { module: ModuleId { address: 25ebb9a7c50eb17b3fa9c5a30fb8b5ad8f97caaf4928943acbcff7153dfee5e3, name: Identifier(\"config\") }, function: 26, instruction: 8, function_name: Some(\"checked_package_version\") }, 10) in command 1\n    at Actor.executeLocked (file://<repo>/dist/sdk/index.js:1903:19)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async ForkOpLock.runHe"
+  },
+  "postStaleStatus": {
+    "label": "post-stale-status",
+    "outcome": "resolved",
+    "value": {
+      "epoch": 1340,
+      "checkpoint": 355371926,
+      "timestampMs": 1797131757681,
+      "forkedAtCheckpoint": 355371922,
+      "rpcUrl": "http://127.0.0.1:19329",
+      "pid": 92613
+    }
+  },
+  "largePtbProbe": {
+    "label": "large-ptb-513",
+    "outcome": "resolved",
+    "value": {
+      "digest": "6QoacemQ9MwidAAsWTXbMgtcXtrBrD7C3eC6ocX2QXi",
+      "effects": {
+        "success": true
+      },
+      "balanceChanges": [
+        {
+          "address": "0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4",
+          "coinType": "0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+          "amount": "-100099"
+        }
+      ]
+    }
+  },
+  "postLargeStatus": {
+    "label": "post-large-status",
+    "outcome": "resolved",
+    "value": {
+      "epoch": 1340,
+      "checkpoint": 355371927,
+      "timestampMs": 1797131757681,
+      "forkedAtCheckpoint": 355371922,
+      "rpcUrl": "http://127.0.0.1:19329",
+      "pid": 92613
+    }
+  },
+  "taint": [
+    {
+      "kind": "deal",
+      "phase": "setup",
+      "detail": "deal 3000000000 MIST 0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f -> 0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4 digest=4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC",
+      "at": "2026-12-13T03:16:40.410Z",
+      "seq": 3,
+      "phaseSeq": -1,
+      "strategy": "whale-transfer"
+    }
+  ],
+  "stamp": {
+    "color": "YELLOW",
+    "reasons": [
+      "setup-phase deal — setup deal was a real whale-funded transfer (funds real, sender consent manufactured by impersonation) — amounts may differ from what an attacker can obtain (deal 3000000000 MIST 0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f -> 0x9a427d2cfa61cf97797bfa9c...)"
+    ],
+    "summary": "mainnet fork — real path, but setup cheatcodes/stale pin/validator-system read — amounts/timing may differ; re-pin + rerun; phase provenance: 1 transition(s), 0 flip-flop(s); setup-dependent evidence: 1 setup cheatcode(s), 1 setup execution(s) (separated from exploit evidence)",
+    "network": "mainnet",
+    "counts": {
+      "setupCheatcodes": 1,
+      "exploitSteps": 4,
+      "exploitDigests": [
+        "8sCgWMxk1pyUisKxXbR6RBRiAkuDqUM4gBWYDwzpKzg9",
+        "2cqJHJ1wGbD8r6ah5Ft31taySx61KbAWvcpjm3CBxdNM",
+        "8EUmB5RvgEEABb2j6ejs7sw1MHmwkUpXsAJ9hbXhrVon",
+        "6QoacemQ9MwidAAsWTXbMgtcXtrBrD7C3eC6ocX2QXi"
+      ],
+      "phaseTransitions": 1,
+      "phaseFlipFlops": 0,
+      "setupExecutions": 1,
+      "setupDependentActions": 5,
+      "privilegedActions": 4
+    },
+    "phaseProvenance": {
+      "transitions": [
+        {
+          "from": "setup",
+          "to": "exploit",
+          "seq": 6,
+          "at": "2026-12-13T03:16:41.394Z"
+        }
+      ],
+      "transitionCount": 1,
+      "flipFlopCount": 0,
+      "exploitTransitionCorroborated": true,
+      "setupDependent": {
+        "cheatcodes": 1,
+        "executions": 1,
+        "actions": [
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "taint",
+            "seq": 3,
+            "digest": "4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC",
+            "detail": "deal 3000000000 MIST 0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f -> 0x9a427d2cfa61cf97797bfa9c...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "impersonate",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 2,
+            "digest": "4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC",
+            "detail": "sender=0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f impersonated=true tier=asserted-sender-impe...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 4,
+            "digest": "4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC",
+            "detail": "deal 3000000000 MIST 0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f -> 0x9a427d2cfa61cf97797bfa9c...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 5,
+            "digest": null,
+            "detail": "ephemeral 0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4 funded from whale 0xc69be1643c03894535d6...",
+            "grade": "setup-yellow"
+          }
+        ],
+        "executionDigests": [
+          "4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC"
+        ]
+      },
+      "privilegedActions": [
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "taint",
+          "seq": 3,
+          "digest": "4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC",
+          "detail": "deal 3000000000 MIST 0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f -> 0x9a427d2cfa61cf97797bfa9c...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "impersonate",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 2,
+          "digest": "4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC",
+          "detail": "sender=0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f impersonated=true tier=asserted-sender-impe...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 4,
+          "digest": "4Z3tC7wwUbZ1DmB21rzGJtPYd8YZrBLBK6WuBwxHEZaC",
+          "detail": "deal 3000000000 MIST 0xc69be1643c03894535d653664282da5ef18ecce0c996c634d2cf012f0c66eb6f -> 0x9a427d2cfa61cf97797bfa9c...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 5,
+          "digest": null,
+          "detail": "ephemeral 0x9a427d2cfa61cf97797bfa9c07ceb6647799752d3123ec66008089e8f860cde4 funded from whale 0xc69be1643c03894535d6...",
+          "grade": "setup-yellow"
+        }
+      ]
+    },
+    "executionTiers": {
+      "exploit": {
+        "asserted-sender-impersonation": 0,
+        "fresh-attacker-controlled": 0,
+        "permissionless-entry": 4,
+        "real-signed-tx": 0,
+        "unrecorded-legacy": 0
+      },
+      "setup": {
+        "asserted-sender-impersonation": 1,
+        "fresh-attacker-controlled": 0,
+        "permissionless-entry": 0,
+        "real-signed-tx": 0,
+        "unrecorded-legacy": 0
+      },
+      "highestExploitTier": "permissionless-entry",
+      "greenEligibleExploitSteps": 4,
+      "assertedExploitSteps": 0
+    }
+  },
+  "postKillStatus": {
+    "label": "post-kill-status",
+    "outcome": "rejected",
+    "error": "Error: SuiForge: `sui-fork --json status --rpc-addr 127.0.0.1:19329` failed: Error: transport error\n\nCaused by:\n    0: tcp connect error\n    1: tcp connect error\n    2: Connection refused (os error 111)\n    at Engine.runCli (file://<repo>/dist/engine/index.js:1299:19)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async Engine.status (file://<repo>/dist/engine/index.js:1356:28)\n    at async file://<repo>/tests/acceptance/agg",
+    "elapsedMs": 139
+  },
+  "postKillExecute": {
+    "label": "post-kill-execute",
+    "outcome": "rejected",
+    "error": "RpcError: fetch failed\n    at toNetworkRpcError (file://<repo>/node_modules/@mysten/sui/dist/grpc/network-error.mjs:11:9)\n    at fetchFailure (file://<repo>/node_modules/@mysten/sui/dist/grpc/transport.mjs:42:50)\n    at file://<repo>/node_modules/@mysten/sui/dist/grpc/transport.mjs:50:10\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)",
+    "elapsedMs": 5
+  },
+  "verdict": "PASS",
+  "finishedAt": "2026-12-13T03:17:03.329Z",
+  "exitCode": 0
+}

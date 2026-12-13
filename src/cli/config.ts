@@ -9,6 +9,8 @@
  *   seed_addresses = ["0xabc...", "0xdef..."]   # may span multiple lines
  *   seed_objects   = ["0x123..."]
  *   whale          = "0xabc..."
+ *   start_timeout_ms   = 180000   # engine boot/seeding bound
+ *   execute_timeout_ms = 120000   # execute RPC bound; 0 = disabled
  *
  * Comments start with `#` (outside strings). Single- or double-quoted
  * strings. Unknown keys are an error (typos must not silently unseed a
@@ -26,6 +28,10 @@ export interface SuiForgeConfig {
   seedObjects: string[];
   /** Address `deal`/ephemeral funding impersonates; must be seeded. */
   whale?: string;
+  /** Engine boot (incl. seeding) timeout; undefined = 180_000 default. */
+  startTimeoutMs?: number;
+  /** Execute submission RPC timeout; undefined = 120_000, 0 = disabled. */
+  executeTimeoutMs?: number;
 }
 
 export const DEFAULT_CONFIG: SuiForgeConfig = {
@@ -49,6 +55,8 @@ const KNOWN_KEYS = new Set([
   'seed_addresses',
   'seed_objects',
   'whale',
+  'start_timeout_ms',
+  'execute_timeout_ms',
 ]);
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{1,64}$/;
@@ -226,7 +234,7 @@ export function parseConfig(text: string): SuiForgeConfig {
     const trimmed = line.trim();
     if (trimmed.startsWith('[')) {
       throw new ConfigError(
-        `suiforge.toml:${lineNo}: sections are not supported; suiforge.toml is flat (network, checkpoint, port, seed_addresses, seed_objects, whale)`,
+        `suiforge.toml:${lineNo}: sections are not supported; suiforge.toml is flat (network, checkpoint, port, seed_addresses, seed_objects, whale, start_timeout_ms, execute_timeout_ms)`,
       );
     }
     const eq = trimmed.indexOf('=');
@@ -289,6 +297,29 @@ export function parseConfig(text: string): SuiForgeConfig {
       case 'whale':
         cfg.whale = checkAddress(parseString(rawValue, key, lineNo), key, lineNo);
         break;
+      case 'start_timeout_ms': {
+        const n = parseInteger(rawValue, key, lineNo);
+        if (n < 1 || n > 86_400_000) {
+          throw new ConfigError(
+            `suiforge.toml:${lineNo}: start_timeout_ms must be 1-86400000, got ${n}; ` +
+              'omit it for the 180000 (180s) default — there is no disable value',
+          );
+        }
+        cfg.startTimeoutMs = n;
+        break;
+      }
+      case 'execute_timeout_ms': {
+        const n = parseInteger(rawValue, key, lineNo);
+        if (n < 0 || n > 86_400_000) {
+          throw new ConfigError(
+            `suiforge.toml:${lineNo}: execute_timeout_ms must be 0-86400000 ` +
+              `(0 disables the timeout), got ${n}; omit it for the ` +
+              '120000 (120s) default',
+          );
+        }
+        cfg.executeTimeoutMs = n;
+        break;
+      }
     }
   }
   return cfg;
@@ -315,6 +346,16 @@ export function renderConfig(cfg: SuiForgeConfig): string {
   lines.push(`seed_objects = ${arr(cfg.seedObjects)}`);
   if (cfg.whale) lines.push(`whale = ${str(cfg.whale)}`);
   else lines.push('# whale = "0x..."   # seeded address deal/ephemeral fund from');
+  if (cfg.startTimeoutMs !== undefined) {
+    lines.push(`start_timeout_ms = ${cfg.startTimeoutMs}`);
+  } else {
+    lines.push('# start_timeout_ms = 180000   # boot/seeding bound; raise for large seed addresses');
+  }
+  if (cfg.executeTimeoutMs !== undefined) {
+    lines.push(`execute_timeout_ms = ${cfg.executeTimeoutMs}`);
+  } else {
+    lines.push('# execute_timeout_ms = 120000   # execute RPC bound; 0 disables');
+  }
   return lines.join('\n') + '\n';
 }
 

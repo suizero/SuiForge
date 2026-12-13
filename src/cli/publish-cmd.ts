@@ -84,6 +84,7 @@ export interface PublishDeps {
     whale?: string;
     seedAddresses?: string[];
     seedObjects?: string[];
+    executeTimeoutMs?: number;
   }) => Promise<PublishForkLike>;
   /** Default: dynamic import of ../move/index.js publishPackage. */
   publishPackage?: (
@@ -411,6 +412,9 @@ export async function runPublishCommand(
       rpcUrl,
       network: loaded.config.network,
       whale: loaded.config.whale,
+      ...(loaded.config.executeTimeoutMs !== undefined
+        ? { executeTimeoutMs: loaded.config.executeTimeoutMs }
+        : {}),
     });
     if (!fork || typeof fork.as !== 'function') {
       throw infraError(

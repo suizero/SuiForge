@@ -30,6 +30,8 @@ port = 9000
 seed_addresses = ["0x0000000000000000000000000000000000000000000000000000000000000abc"]
 seed_objects = ["0x0000000000000000000000000000000000000000000000000000000000000123", "0x6"]
 whale = "0x0000000000000000000000000000000000000000000000000000000000000abc"
+# start_timeout_ms = 180000    # boot/seeding bound (default shown)
+# execute_timeout_ms = 120000  # execute RPC bound; 0 disables
 ```
 
 Every key is optional; an absent file means all defaults (and `start` notes
@@ -48,6 +50,8 @@ are part of the proof's reproducibility.
 | `seed_addresses` | string[] | `[]` | no | Addresses whose owned objects load at boot. |
 | `seed_objects` | string[] | `[]` | no | Individual object IDs loaded at boot. |
 | `whale` | string | *(unset)* | no | Funded address `deal()`/`ephemeral()` draw from. |
+| `start_timeout_ms` | integer | `180000` | no | Engine boot (incl. seeding) bound, 1–86400000. No disable value. |
+| `execute_timeout_ms` | integer | `120000` | no | Execute submission RPC bound, 0–86400000; `0` disables. |
 
 Unknown keys are an **error**, not ignored: a typo like `seed_adresses` must
 never silently unseed a fork. Duplicate keys and `[section]` headers are
@@ -55,10 +59,12 @@ likewise errors — the file is flat by design. Addresses are normalized to
 lowercase on parse.
 
 The same settings exist programmatically: `createFork({network, checkpoint,
-port, seedAddresses, seedObjects, whale, dataDir, binaryPath, rpcUrl})` and
-`Engine`'s `ForkConfig` (plus `rpcAddr` and `startTimeoutMs`, which have no
-TOML keys). See [sdk-reference.md](sdk-reference.md). The CLI always reads
-the file; there are no CLI flags to override individual keys after `init`.
+port, seedAddresses, seedObjects, whale, dataDir, binaryPath, rpcUrl,
+startTimeoutMs, executeTimeoutMs})` and `Engine`'s `ForkConfig` (plus
+`rpcAddr`, which has no TOML key). See
+[sdk-reference.md](sdk-reference.md). The CLI always reads the file;
+there are no CLI flags to override individual keys after `init`
+(`init --start-timeout-ms N` / `--execute-timeout-ms N` write the keys).
 
 ## `network`
 
@@ -162,6 +168,35 @@ lookup decides the destination, and the CLI always uses `127.0.0.1`).
   has its own `.suiforge/` state, so parallel forks differ only by port.
   `publish`, `warp`, `advance`, and attached `test`/`run` all find the fork
   via this port, so it must match the running fork's port.
+
+## `start_timeout_ms` / `execute_timeout_ms`
+
+```toml
+start_timeout_ms = 600000    # default 180000 (180s); 1-86400000, no disable
+execute_timeout_ms = 120000  # default shown; 0-86400000, 0 = disabled
+```
+
+`start_timeout_ms` bounds engine boot **including address/object
+seeding**: seeding a large (bot) address at a fresh pin can legitimately
+take longer than 180s, and before Wave 12B that boot simply timed out
+with no config remedy. Raise it for large seed manifests — or seed
+specific object IDs (`seed_objects`) instead of a whole address, which
+is faster and exact. There is no disable value: a boot that never
+answers must fail, not hang a CI job forever. It threads
+config → CLI `Engine`/`createFork({startTimeoutMs})` → engine boot wait,
+and applies to `start`, `test`, and `run` owned boots.
+
+`execute_timeout_ms` bounds each execute submission RPC (SDK
+`Actor.execute`, including internal `deal`/`publish` executes; per-call
+`ExecuteOptions.executeTimeoutMs` overrides in SDK code). On timeout the
+execute throws `ExecuteTimeoutError` with `executedMaybe: true` — the
+request was sent and only the response is missing, so the transaction
+may have executed: **never blindly retry** (double-execute risk); check
+fork state/journal first. The timeout bounds the caller's wait, not the
+engine: the RPC is not cancelled, and a late settlement is
+journalled/tainted then. `0` disables the bound (unbounded wait).
+Invalid values (out of range, non-integer) are parse/validation errors
+at every layer — never silently defaulted.
 
 ## Seeding — the correctness surface
 

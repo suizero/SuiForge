@@ -111,7 +111,8 @@ ${FIDELITY_BANNER}
 Usage: suiforge [--json] <command> [options]
 
 Commands:
-  init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet] [--force]
+  init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet]
+        [--start-timeout-ms N] [--execute-timeout-ms N] [--force]
                         write suiforge.toml + .suiforge/ layout
   start                 start the fork (prints the fidelity banner)
   stop                  stop the fork (idempotent)
@@ -140,7 +141,8 @@ Signing (optional, test/run): SUIFORGE_SIGNING_KEY_PATH=<key file> or
         Report policy: SUIFORGE_REQUIRE_SIGNED_RECORD=1 and/or
         SUIFORGE_EXPECTED_SIGNER_FINGERPRINT=<sha256 hex>.
 Config: suiforge.toml (network, checkpoint, port, seed_addresses,
-        seed_objects, whale). State under .suiforge/ (data/, runs/, bin/).
+        seed_objects, whale, start_timeout_ms, execute_timeout_ms).
+        State under .suiforge/ (data/, runs/, bin/).
 Exit codes: 0 ok, 1 test fail, 2 usage, 3 infra, 4 seed/abort.`;
 
 // ---------------------------------------------------------------- parsing
@@ -273,6 +275,7 @@ function engineConfig(
     dataDir: loaded.dataDir,
     seedAddresses: c.seedAddresses,
     seedObjects: c.seedObjects,
+    ...(c.startTimeoutMs !== undefined ? { startTimeoutMs: c.startTimeoutMs } : {}),
     // Provenance travels WITH the path (GAP 5): an ambient-discovered
     // binary must never be laundered into user-trusted by passing a
     // bare binaryPath downstream.
@@ -463,7 +466,7 @@ const UNKNOWN_MANIFEST_WARNING =
 async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
   const { flags, positionals } = parseArgs(
     args,
-    { checkpoint: 'value', port: 'value', network: 'value', force: 'bool' },
+    { checkpoint: 'value', port: 'value', network: 'value', 'start-timeout-ms': 'value', 'execute-timeout-ms': 'value', force: 'bool' },
     'init',
   );
   if (positionals.length) throw usage(`suiforge init: unexpected argument ${positionals[0]}`);
@@ -503,6 +506,14 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
     );
   }
   if (port !== undefined && (port < 1 || port > 65535)) throw usage('--port must be 1-65535');
+  const startTimeoutMs = intFlag(flags['start-timeout-ms'], 'start-timeout-ms');
+  if (startTimeoutMs !== undefined && (startTimeoutMs < 1 || startTimeoutMs > 86_400_000)) {
+    throw usage('--start-timeout-ms must be 1-86400000 (omit for the 180000 default)');
+  }
+  const executeTimeoutMs = intFlag(flags['execute-timeout-ms'], 'execute-timeout-ms');
+  if (executeTimeoutMs !== undefined && (executeTimeoutMs < 0 || executeTimeoutMs > 86_400_000)) {
+    throw usage('--execute-timeout-ms must be 0-86400000 (0 disables; omit for the 120000 default)');
+  }
 
   const cfg: SuiForgeConfig = {
     ...DEFAULT_CONFIG,
@@ -511,6 +522,8 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
     network: typeof flags.network === 'string' ? flags.network : DEFAULT_CONFIG.network,
     checkpoint,
     port: port ?? DEFAULT_CONFIG.port,
+    startTimeoutMs,
+    executeTimeoutMs,
   };
   // GAP 8: validate the candidate before writing anything (layout
   // included) — init must not write a config every later command
@@ -972,6 +985,7 @@ async function acquireFork(ctx: Ctx): Promise<Acquired> {
     });    const fork = await sdk.createFork({
       rpcUrl: engine.rpcUrl, // attach; SDK asserts loopback (mainnet refusal)
       whale: c.whale,
+      ...(c.executeTimeoutMs !== undefined ? { executeTimeoutMs: c.executeTimeoutMs } : {}),
       binaryPath: binary?.path,
       binarySource: binary?.source,
     });
@@ -1034,6 +1048,8 @@ async function acquireFork(ctx: Ctx): Promise<Acquired> {
     binaryPath: binaryPath ?? undefined,
     binarySource: binary?.source,
     whale: c.whale,
+    ...(c.startTimeoutMs !== undefined ? { startTimeoutMs: c.startTimeoutMs } : {}),
+    ...(c.executeTimeoutMs !== undefined ? { executeTimeoutMs: c.executeTimeoutMs } : {}),
     start: true,
   });
   return {

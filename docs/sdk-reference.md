@@ -68,6 +68,10 @@ interface CreateForkOptions {
   binarySource?: string;     // provenance label for binaryPath (trust gate)
   binarySha256?: string;     // expected engine digest; mismatch refuses
   start?: boolean;           // owned mode only; false = construct, don't start
+  startTimeoutMs?: number;   // owned mode boot/seeding bound; default 180_000,
+                             // 1..86_400_000, no disable; refused on attach
+  executeTimeoutMs?: number; // default execute RPC bound; default 120_000,
+                             // 0 = disabled; per-call override below
   client?: any;              // CUSTOM RPC client: disclosed, stamp capped YELLOW (below)
 }
 ```
@@ -83,8 +87,9 @@ Two modes:
   those seeds, or omit them to attach with the running fork's actual
   manifest — the CLI verifies that manifest against `suiforge.toml` and
   refuses a mismatch). `checkpoint`/`port`/`dataDir` do not reconfigure the
-  running fork (passing `expectedSeedObjects` with `rpcUrl` also
-  throws); `whale`,
+  running fork (passing `expectedSeedObjects` or `startTimeoutMs` with
+  `rpcUrl` also throws — boot already happened, and a silently ignored
+  bound would claim protection that never applied); `whale`,
   `network`, and `binaryPath` are kept. `close()` is a no-op and
   `snapshot()`/`revert()` throw. `warp`/`advanceCheckpoint`/`status` shell
   out to the `sui-fork` binary, so attach mode still needs the binary
@@ -138,6 +143,8 @@ class Fork {
   readonly taint: readonly TaintEntry[]     // frozen snapshot copy per read
   readonly journal: readonly JournalEntry[] // frozen snapshot copy per read
   readonly whale?: string
+  readonly executeTimeoutMs: number      // effective default; 0 = disabled
+  readonly startTimeoutMs: number | undefined // owned mode; undefined on attach
   readonly network: string    // default 'mainnet'
   readonly currentPhase: Phase // getter-only, starts 'setup'; set via phase()
   readonly network: 'mainnet' | 'testnet' | 'devnet'  // default 'mainnet'
@@ -148,9 +155,10 @@ interface ForkOptions {
   rpcUrl: string              // required; loopback asserted in constructor
   client?: any                // CUSTOM client (tests/advanced): disclosed, YELLOW cap
   engine?: Engine | null
-  whale?: string
+  whale?: string;
   network?: 'mainnet' | 'testnet' | 'devnet'
-  binaryPath?: string
+  binaryPath?: string;
+  executeTimeoutMs?: number;  // default execute RPC bound; 120_000, 0 = disabled
 }
 ```
 
@@ -500,6 +508,8 @@ class Actor {
 execute(tx: Transaction | Uint8Array, opts?: ExecuteOptions): Promise<any>
 
 interface ExecuteOptions {
+  executeTimeoutMs?: number  // submission-RPC bound for this call; overrides
+                             // the fork default; 0 = disabled (below)
   gasBudget?: bigint | number
   gasPrice?: bigint | number
   minGasCoinTotal?: bigint | number  // min total of selected gas coin objects
@@ -527,7 +537,34 @@ Anything else throws `Error`.
 Resolves with the executed transaction result (`digest`, `effects`,
 `events`, `balanceChanges`, `checkpoint`, … as returned by the fork).
 Throws `TransactionAbortError` (full result attached) when Move aborts;
-RPC/validation errors propagate unchanged. An actor with no enumerable SUI
+RPC/validation errors propagate unchanged.
+
+**Execute timeout.** The submission RPC is bounded by
+`executeTimeoutMs` — per-call `ExecuteOptions.executeTimeoutMs`, else
+the fork default (`createFork`/`new Fork` `executeTimeoutMs`, else
+`DEFAULT_EXECUTE_TIMEOUT_MS` = 120_000; CLI: `execute_timeout_ms` in
+`suiforge.toml`). `0` disables the bound (unbounded wait, the pre-Wave-12B
+behaviour); other values must be finite, 1..86_400_000
+(`MAX_TIMEOUT_MS`), and invalid values throw before anything is built
+or sent. The bound covers the submission RPC only, not build/gas/
+signing before it or post-execution analysis after it. On timeout,
+execute throws `ExecuteTimeoutError` (`timeoutMs`, `code:
+'SUIFORGE_EXECUTE_TIMEOUT'`, `executedMaybe: true`): the request was
+sent and only the response is missing, so the transaction **may have
+executed — never blindly retry** (double-execute risk); check fork
+state/journal for the digest first. The timeout bounds the caller's
+wait, not the engine: the RPC is not cancelled and the fork operation
+lock is released when execute throws, so later operations may run
+while the submission is still in flight; if it settles late, its
+outcome is journalled/tainted then, in the phase bound at submission
+(the timeout itself already journalled `execute-error` and tainted
+impersonated attempts, fail-closed). Internal executes
+(`deal`/`publish`/…) inherit the fork default. `startTimeoutMs`
+likewise bounds owned-mode boot including seeding (default
+`DEFAULT_START_TIMEOUT_MS` = 180_000, no disable value; CLI:
+`start_timeout_ms` / `init --start-timeout-ms`) — raise it when seeding
+a large address at a fresh pin legitimately takes longer, or seed
+specific object IDs (`seedObjects`) instead. An actor with no enumerable SUI
 coin objects throws a seed/funding error before sending. Every execution is
 journal-logged (sender, impersonated flag, status, digest, net gas when
 reported); execution by an **impersonated** actor is additionally
@@ -1555,7 +1592,11 @@ const STAMP_SUMMARIES: Record<StampColor, string>
   Omitting it is the legacy taint-only call — ephemeral executes are
   journal-only, so its no-steps reason explicitly says "from taint
   alone (pass opts.journal…)" rather than claiming nothing was
-  proven. `taint` may be `null`/`undefined` (empty → YELLOW); a
+  proven. Omitting both `pinnedAt` and `checkpointAgeMs` caps YELLOW:
+  the reason names the missing inputs and states that unverified
+  freshness does not mean the pin is stale — pass the pinned
+  checkpoint's timestamp (or its age) from the run record / fork
+  status; re-pin + rerun only if the pin time is genuinely unknown. `taint` may be `null`/`undefined` (empty → YELLOW); a
   non-array journal returns RED rather than throwing, so a caller
   that catches and defaults can never end up GREEN. The CLI and
   report regeneration pass journal + pin options; do the same.

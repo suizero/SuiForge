@@ -411,7 +411,7 @@ Design detail: [docs/architecture.md](docs/architecture.md).
 suiforge init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet] [--force]
 suiforge start | stop | status
 suiforge warp <seconds>          suiforge advance
-suiforge test [dir] [--no-isolation]
+suiforge test [dir] [--no-isolation] [--test-timeout-ms N]
 suiforge run <file>
 suiforge publish <dir> --as <addr>
 suiforge report [--out <file>]   # --out - prints to stdout

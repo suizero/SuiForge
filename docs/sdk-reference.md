@@ -1069,10 +1069,15 @@ query so rerunning in one process re-executes it.
 
 Isolation: when the fork exposes `snapshot()`/`revert()` and `isolation` is
 not `false`, each test runs between a snapshot and a revert of it (including
-when the test throws). `isolation: false` opts out even when available;
-`isolation: true` on a fork without snapshot/revert runs un-isolated with a
-loud warning on every result. A snapshot failure also falls back to
-un-isolated with a warning; a **revert failure fails the test**. The runner
+when the test throws). `isolation: false` opts out even when available.
+Fail-closed by default (`strictIsolation`): `isolation: true` on a fork
+without snapshot/revert, or a snapshot failure, fails the test
+**without running it** — pass `strictIsolation: false` for the old
+warn-and-run behaviour. A **revert failure fails the test and every
+remaining test is reported not-run** (polluted state must not
+false-green later tests). `testTimeoutMs` bounds each test body
+(default 600000, 0 disables); a timeout fails the test, still
+attempts revert, and stops the suite. The runner
 never touches `fork.phase(...)` — phase tagging is the author's claim.
 
 Attached forks (`attached: true`, e.g. `suiforge test` against a

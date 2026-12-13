@@ -9,9 +9,14 @@
  *
  * Safety: a fork keeps the forked network's chain identity (mainnet by
  * default; testnet/devnet via { network }) and Sui transactions carry
- * no chain-id, so a fork transaction is replayable on that network. Every entry
- * point therefore asserts a loopback RPC endpoint before any transaction
- * can be built or sent (see assertLoopbackRpc in ../engine).
+ * no chain-id, so a fork transaction is replayable on that network.
+ * The stock client is therefore only ever built on an asserted
+ * loopback RPC endpoint (see assertLoopbackRpc in ../engine). A
+ * custom client is disclosed + YELLOW-capped; if it exposes a
+ * non-loopback endpoint it is refused, and signed execution through
+ * a custom client is refused outright unless the caller explicitly
+ * opts in (allowSignedViaCustomClient) — a real signature submitted
+ * through an unverified client could reach a real network (02 M1).
  *
  * Taint model: privileged cheatcodes (impersonate / deal / warp / advance /
  * snapshot / revert, and execute() from an impersonated actor) are recorded
@@ -36,8 +41,9 @@
  * indexing, JSON.stringify, passing to computeStamp/report) work as
  * before; each read is a snapshot, so a retained view does not grow.
  */
-import { randomBytes } from 'node:crypto';
-import { cp, lstat, rename, rm } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import { cp, lstat, readdir, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import {
@@ -53,15 +59,19 @@ import type { ExecutionTier } from '../stamp/index.js';
 import {
   assertTimeoutMs,
   DEFAULT_EXECUTE_TIMEOUT_MS,
+  DEFAULT_READ_TIMEOUT_MS,
   DEFAULT_START_TIMEOUT_MS,
   ExecuteTimeoutError,
+  ReadTimeoutError,
   withTimeout,
 } from '../timeouts.js';
 
 export {
   DEFAULT_EXECUTE_TIMEOUT_MS,
+  DEFAULT_READ_TIMEOUT_MS,
   DEFAULT_START_TIMEOUT_MS,
   ExecuteTimeoutError,
+  ReadTimeoutError,
   MAX_TIMEOUT_MS,
 } from '../timeouts.js';
 
@@ -102,10 +112,17 @@ import {
 } from './objects.js';
 import {
   INTERNAL,
+  awaitPendingSubmissions,
   clientOfFork,
   clientOfForkOrClient,
+  isSdkActor,
+  pendingSubmissionCount,
   registerForkClient,
+  registerSdkActor,
+  registerSdkFork,
   runForkOperation,
+  trackPendingSubmission,
+  unwrapBoundedClient,
 } from './internal.js';
 import {
   BalanceProxy,
@@ -146,6 +163,7 @@ export { deriveStateCompleteness, stateCompletenessFromRecord } from './state-co
 import {
   Engine,
   EngineTrustError,
+  allocateFreePort,
   assertLoopbackRpc,
   execVerifiedBinary,
   normalizeLoopbackRpcUrl,
@@ -156,6 +174,7 @@ import {
 } from '../engine/index.js';
 
 import {
+  assertGraphqlUrl,
   assertNetwork,
   FAUCET_URLS,
   defaultGasPriceForNetwork,
@@ -183,6 +202,10 @@ export {
 };
 export type { BinarySource, ForkStatus, ResolvedBinary } from '../engine/index.js';
 export { EngineTrustError } from '../engine/index.js';
+import {
+  revertFailureMessage,
+  snapshotFailureMessage,
+} from './lifecycle-messages.js';
 import {
   checkPinFreshness,
   formatPinAge,
@@ -241,6 +264,10 @@ export interface TaintEntry {
    *  stamp uses it to distinguish a legitimately queued bound-phase
    *  entry from a relabelled one. */
   phaseSeq?: number;
+  /** 'sdk' internal vs 'author' manual logTaint (0.1.6). Manual
+   *  taint only ever downgrades; marking keeps provenance honest. */
+  provenance?: 'sdk' | 'author';
+  authorAsserted?: boolean;
 }
 
 export interface JournalObjectRef {
@@ -307,6 +334,21 @@ export interface JournalEntry {
   /** Phase-transition entries only (kind 'phase', via fork.phase()). */
   phaseFrom?: Phase;
   phaseTo?: Phase;
+  /**
+   * Entry provenance (0.1.6 High1): 'sdk' entries are produced by
+   * SDK internals (token-gated); 'author' entries come from the
+   * public logJournal() and are author-asserted claims — the stamp
+   * caps at YELLOW and never counts them as proven steps.
+   */
+  provenance?: 'sdk' | 'author';
+  /** True exactly when provenance is 'author'. */
+  authorAsserted?: boolean;
+  /** Base64 signature submitted (signed executes; public evidence). */
+  signature?: string;
+  /** sha256:<hex> of the exact signed tx bytes. */
+  txBytesHash?: string;
+  /** Tx expiration as recorded from tx data (epoch fence, F5). */
+  expiration?: string;
 }
 
 export interface GasCoin {
@@ -323,6 +365,9 @@ export interface SeedAddressCheck {
   objects: number | null;
   balances: number | null;
   error?: string;
+  /** False for presence/non-empty checks: enumeration completeness
+   *  (count vs upstream at the pin) was not verified. */
+  countVerified: boolean;
 }
 
 export interface CreateForkOptions {
@@ -334,8 +379,16 @@ export interface CreateForkOptions {
    *  journal records the declared network). */
   network?: Network;
   checkpoint?: number;
-  port?: number;
+  /** Owned mode: loopback port. Default 9000; 0/'auto' allocates a
+   *  free port (parallel lanes). $SUIFORGE_PORT applies when unset.
+   *  When stateDir is set and port is not, defaults to 'auto' so
+   *  lanes never collide. Refused in attach mode. */
+  port?: number | 'auto';
   dataDir?: string;
+  /** Owned mode: isolated state dir (state.json/engine.log/lock);
+   *  dataDir defaults to <stateDir>/data. $SUIFORGE_STATE_DIR
+   *  applies when unset. Refused in attach mode. */
+  stateDir?: string;
   seedAddresses?: string[];
   seedObjects?: string[];
   /**
@@ -385,6 +438,16 @@ export interface CreateForkOptions {
   binarySha256?: string;
   /** Attach to an already-running fork. Must be loopback; refused otherwise. */
   rpcUrl?: string;
+  /**
+   * Attach only: the caller (CLI) already verified the running fork's
+   * checkpoint/network/manifest out-of-band (state.json identity).
+   * Without it, an explicitly requested checkpoint is probed against
+   * the running fork and a mismatch (or unprovable pin) refuses; an
+   * explicitly requested network is probed when status reports one
+   * and otherwise journalled as declared-unverified. Either way the
+   * journal 'attach' entry caps the stamp at YELLOW.
+   */
+  attachIdentityVerified?: boolean;
   /** Funded (seeded) address deal()/ephemeral() draw SUI coin objects from. */
   whale?: string;
   /**
@@ -414,6 +477,25 @@ export interface CreateForkOptions {
    * ExecuteOptions.executeTimeoutMs for the full semantics.
    */
   executeTimeoutMs?: number;
+  /** Bound for every non-submission RPC read/prepare wait (gRPC reads,
+   *  gas selection, tx build resolution, linkage). Default 30_000;
+   *  finite 1..86_400_000, no disable — a wedged read must surface as
+   *  ReadTimeoutError, never hang the fork lock forever (08 M2). */
+  readTimeoutMs?: number;
+  /** Explicit opt-in: allow signed (real Ed25519) execution through a
+   *  custom client. Default false — refused (02 M1 replay rail). */
+  allowSignedViaCustomClient?: boolean;
+  /** Default-on independent spot verification of fork state vs
+   *  upstream GraphQL at the pin after owned boot (Clock 0x6 + seed
+   *  objects, capped sample): version+digest compared. A proven
+   *  mismatch refuses the boot; unreachable upstream journals
+   *  'state-verification-unverified' (stamp YELLOW). Set false to
+   *  skip (offline) — the skip is journalled the same way (01 F2). */
+  spotVerify?: boolean;
+  /** Inject fetch for spot verification (tests / archive endpoint). */
+  spotVerifyFetchFn?: typeof fetch;
+  /** GraphQL override for spot verification (https; validated). */
+  spotVerifyGraphqlUrl?: string;
   /**
    * Inject a custom RPC client (tests / advanced use). DISCLOSED, never
    * silent: journal-logged as kind 'custom-client', latched on
@@ -456,6 +538,10 @@ export interface ForkOptions {
   /** Default execute submission RPC timeout; see
    *  CreateForkOptions.executeTimeoutMs. Default 120_000; 0 disables. */
   executeTimeoutMs?: number;
+  /** Non-submission read/prepare bound; see CreateForkOptions. */
+  readTimeoutMs?: number;
+  /** Explicit opt-in for signed execution via custom client (02 M1). */
+  allowSignedViaCustomClient?: boolean;
 }
 
 export interface ExecuteOptions {
@@ -471,13 +557,16 @@ export interface ExecuteOptions {
    * is missing, so the tx may have executed — never blindly retry
    * (double-execute risk); check fork state/journal first. The
    * timeout bounds the caller's wait, not the engine: the underlying
-   * RPC is not cancelled and the fork operation lock is released
-   * when execute() throws, so later operations may run while the
-   * submission is still in flight; a late settlement is
-   * journalled/tainted then, in the phase bound at submission.
-   * Internal SDK executes (deal/publish/…) inherit the fork default.
+   * RPC is not cancelled, but the fork operation lock is HELD until
+   * the submission settles — later operations, close() and record
+   * finalisation cannot interleave with it (02 M3/08 M1). The late
+   * settlement is journalled/tainted in the bound phase before the
+   * lock releases. Internal SDK executes inherit the fork default.
    */
   executeTimeoutMs?: number;
+  /** Per-call bound for prepare (gas selection/build) and post-execute
+   *  linkage analysis. Default: fork readTimeoutMs (30_000). */
+  readTimeoutMs?: number;
   gasBudget?: bigint | number;
   gasPrice?: bigint | number;
   /**
@@ -1171,16 +1260,42 @@ function nextPageCursor(res: any, owner: string, label: string): string | null {
  * getCoins/getBalance are broken against the fork — Gate0 evidence),
  * decoding each balance from BCS content. Exact normalized type match
  * only: a same-symbol coin from another package never satisfies a
- * deal. Sorted largest-first. Enumeration is seed-bounded and capped
- * at 20 pages x 50 = 1000 objects: empty/short means "not seeded (or
- * capped)", not "holds nothing".
+ * deal. Sorted largest-first. Enumeration is seed-bounded, type-
+ * filtered server-side, and capped at 200 pages x 50 = 10,000
+ * matching coins (opts.maxPages): empty/short means "not seeded
+ * (or capped)", not "holds nothing".
  */
+export interface SelectCoinObjectsOptions {
+  limit?: number;
+  fork?: any;
+  /** Stop paging once cumulative coin balance >= this (gas path:
+   *  covering the budget needs no full enumeration). Result may be
+   *  partial — totals computed from it are lower bounds. */
+  targetBalance?: bigint;
+  /** Stop paging once every listed object id has been found. */
+  objectIds?: string[];
+  /** Page cap (50/page). Default 200 = 10,000 matching coins. */
+  maxPages?: number;
+}
+
 export async function selectCoinObjects(
   forkOrClient: any,
   address: string,
   coinType: string,
-  opts?: { limit?: number; fork?: any },
+  opts?: SelectCoinObjectsOptions,
 ): Promise<GasCoin[]> {
+  return (await selectCoinObjectsDetailed(forkOrClient, address, coinType, opts)).coins;
+}
+
+/** selectCoinObjects + completeness: `complete=false` means paging
+ *  stopped early (targetBalance/objectIds met) and coin totals are
+ *  lower bounds, never exact totals. */
+export async function selectCoinObjectsDetailed(
+  forkOrClient: any,
+  address: string,
+  coinType: string,
+  opts?: SelectCoinObjectsOptions,
+): Promise<{ coins: GasCoin[]; complete: boolean; totalBalance: bigint }> {
   const owner = normalizeAddress(address);
   if (
     opts?.limit !== undefined &&
@@ -1209,14 +1324,27 @@ export async function selectCoinObjects(
       'SuiForge: client.core.listOwnedObjects/getOwnedObjects is unavailable',
     );
   }
+  const maxPages = opts?.maxPages ?? 200;
+  if (!Number.isSafeInteger(maxPages) || maxPages <= 0) {
+    throw new Error(`SuiForge: selectCoinObjects maxPages must be a positive integer, got ${JSON.stringify(opts?.maxPages)}`);
+  }
+  const wantedIds = opts?.objectIds
+    ? new Set(opts.objectIds.map((id) => normalizeAddress(id)))
+    : null;
   const coins: GasCoin[] = [];
+  let totalBalance = 0n;
+  let complete = true;
   const seenById = new Map<string, string>();  const seenCursors = new Set<string>();
   let cursor: string | null = null;
   let truncated = false;
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const res: any = await ownedObjectsPage(core, owner, {
       limit: 50,
       cursor,
+      // Server-side type filter (P-3): a whale's 5,000 NFTs no
+      // longer bury its SUI coins. Client-side exact-type check
+      // below still runs (mocks/servers may ignore the filter).
+      type: wanted,
     });
     const objects = pageEntriesStrict(res, ['objects', 'data'], 'owned-object', owner);
     for (const rawObj of objects) {
@@ -1300,9 +1428,22 @@ export async function selectCoinObjects(
         digest: obj.digest,
         balance: BigInt(decodedBalance as string),
       });
+      totalBalance += BigInt(decodedBalance as string);
     }
     cursor = nextPageCursor(res, owner, 'owned-object');
     if (!cursor) break;
+    // Early stop (P-3): gas coverage / wanted ids found — remaining
+    // pages cannot change the decision. Marked incomplete so no
+    // caller mistakes the partial total for an exact total.
+    const targetMet =
+      opts?.targetBalance !== undefined && totalBalance >= opts.targetBalance && coins.length > 0;
+    const idsMet =
+      wantedIds !== null &&
+      [...wantedIds].every((id) => coins.some((c) => normalizeAddress(c.objectId) === id));
+    if (targetMet || idsMet) {
+      complete = false;
+      break;
+    }
     if (seenCursors.has(cursor)) {
       throw new Error(
         `SuiForge: owned-object pagination cursor loop for ${owner}; ` +
@@ -1310,15 +1451,17 @@ export async function selectCoinObjects(
       );
     }
     seenCursors.add(cursor);
-    if (page === 19) truncated = true;
+    if (page === maxPages - 1) truncated = true;
   }
   if (truncated) {
-    // Wave 7 Track 3: never silently return a partial coin list — deal/
-    // gas totals computed from it would be wrong for >1000-object owners.
+    // Never silently return a partial coin list as exact — deal/gas
+    // totals computed from it would be wrong. (Type-filtered now:
+    // the cap counts matching coins, not all owned objects.)
     throw new Error(
-      `SuiForge: ${owner} owns more than 1000 objects; coin enumeration ` +
-        'truncated at the 20-page cap and totals would be wrong. Seed ' +
-        'specific coin objects via seed_objects or use a less fragmented whale.',
+      `SuiForge: ${owner} owns more than ${maxPages * 50} ${coinType} coin ` +
+        `objects; coin enumeration truncated at the ${maxPages}-page cap ` +
+        'and totals would be wrong. Pass { maxPages } to raise it, seed ' +
+        'specific coin objects via seed_objects, or use a less fragmented whale.',
     );
   }
   // STATE_COMPLETENESS: owned-object enumeration of an unseeded
@@ -1335,7 +1478,8 @@ export async function selectCoinObjects(
         ? -1
         : 1,
   );
-  return opts?.limit !== undefined ? coins.slice(0, opts.limit) : coins;
+  const limited = opts?.limit !== undefined ? coins.slice(0, opts.limit) : coins;
+  return { coins: limited, complete, totalBalance };
 }
 
 /**
@@ -1345,7 +1489,7 @@ export async function selectCoinObjects(
 export async function selectGasCoins(
   forkOrClient: any,
   address: string,
-  opts?: { limit?: number; fork?: any },
+  opts?: SelectCoinObjectsOptions,
 ): Promise<GasCoin[]> {
   return selectCoinObjects(forkOrClient, address, SUI_COIN_TYPE, opts);
 }
@@ -1561,6 +1705,10 @@ export async function verifyObjectAtCheckpoint(
     /** Override GraphQL endpoint (e.g. an archive provider for the
      *  same network). Default: the fork network's public endpoint. */
     graphqlUrl?: string;
+    /** Explicit opt-in for loopback http GraphQL (local archive/test). */
+    allowLoopbackGraphql?: boolean;
+    /** Fetch bound. Default 10_000; invalid values throw (08 L1). */
+    timeoutMs?: number;
     /** Must equal fork.network when given — verifying a testnet fork
      *  against mainnet is refused, not silently performed. */
     network?: Network;
@@ -1581,8 +1729,15 @@ export async function verifyObjectAtCheckpoint(
   network: Network;
   /** GraphQL endpoint actually queried. */
   graphqlUrl: string;
+  /** True when a caller-supplied endpoint produced the verdict: its
+   *  chain identity is endpoint-asserted, not verified (05 L3). */
+  endpointAsserted: boolean;
   forkVersion: string;
   forkDigest: string;
+  forkType: string | null;
+  forkOwner: string | null;
+  upstreamType: string | null;
+  upstreamOwner: string | null;
   /** Upstream (fork-network) object version/digest at the pin. */
   upstreamVersion: string;
   upstreamDigest: string;
@@ -1616,7 +1771,20 @@ export async function verifyObjectAtCheckpoint(
       );
     }
   }
-  const graphqlUrl = opts?.graphqlUrl ?? graphqlUrlForNetwork(network);
+  // 05 L3: https required, loopback http only with explicit opt-in,
+  // credentials refused; non-default endpoint is endpoint-asserted.
+  const endpoint =
+    opts?.graphqlUrl !== undefined
+      ? assertGraphqlUrl(opts.graphqlUrl, {
+          network,
+          allowLoopbackHttp: opts?.allowLoopbackGraphql === true,
+        })
+      : { url: graphqlUrlForNetwork(network), isDefaultEndpoint: true, endpointAsserted: false };
+  const graphqlUrl = endpoint.url;
+  const endpointAsserted = !endpoint.isDefaultEndpoint;
+  const timeoutMs = assertTimeoutMs(opts?.timeoutMs, 'timeoutMs', {
+    defaultMs: 10_000,
+  });
   let forkedAtCheckpoint: number | null = null;
   try {
     const status = await fork.status();
@@ -1655,14 +1823,47 @@ export async function verifyObjectAtCheckpoint(
   }
   const obj = objects.get(id) as FetchedObject;
   const fetchFn = opts?.fetchFn ?? fetch;
-  const res = await fetchFn(graphqlUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      query: `query { object(address: "${id}", atCheckpoint: ${checkpoint}) { version digest } }`,
-    }),
-  });
-  const body: any = await res.json();
+  // Bounded + redirect-refusing (05 L3/08 M2): a hung or bouncing
+  // endpoint must not hang verification or move the POST elsewhere.
+  // HTTP/GraphQL errors refuse (01 F8): never treat an error
+  // response as verification.
+  const body: any = await withTimeout(
+    (async () => {
+      const res = await fetchFn(graphqlUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({
+          query:
+            `query { object(address: "${id}", atCheckpoint: ${checkpoint}) ` +
+            '{ version digest owner { address } type { repr } } }',
+        }),
+      });
+      if (res && typeof res === 'object' && 'ok' in res && res.ok === false) {
+        throw new Error(
+          `SuiForge verify: ${network} GraphQL (${graphqlUrl}) HTTP ` +
+            `${typeof res.status === 'number' ? res.status : 'error'} for object ` +
+            `${id} at checkpoint ${checkpoint}; refusing to treat an error ` +
+            'response as verification',
+        );
+      }
+      const parsed: any = await res.json();
+      const gqlErrors: unknown[] = Array.isArray(parsed?.errors)
+        ? parsed.errors
+        : [];
+      if (gqlErrors.length > 0) {
+        throw new Error(
+          `SuiForge verify: ${network} GraphQL (${graphqlUrl}) returned errors ` +
+            `for object ${id} at checkpoint ${checkpoint}: ` +
+            JSON.stringify(gqlErrors).slice(0, 300),
+        );
+      }
+      return parsed;
+    })(),
+    timeoutMs,
+    () => new ReadTimeoutError('GraphQL verify fetch', timeoutMs),
+  );
   const upstream = body?.data?.object;
   if (!upstream) {
     throw new Error(
@@ -1671,22 +1872,102 @@ export async function verifyObjectAtCheckpoint(
         JSON.stringify(body?.errors ?? body).slice(0, 300),
     );
   }
+  // Malformed upstream fields fail closed: String(undefined) matching
+  // nothing is not a verification result.
+  const upstreamVersionRaw = upstream.version;
+  const upstreamVersion =
+    typeof upstreamVersionRaw === 'number' &&
+    Number.isSafeInteger(upstreamVersionRaw) &&
+    upstreamVersionRaw >= 0
+      ? String(upstreamVersionRaw)
+      : typeof upstreamVersionRaw === 'string' &&
+          /^\d+$/.test(upstreamVersionRaw)
+        ? upstreamVersionRaw
+        : null;
+  const upstreamDigest =
+    typeof upstream.digest === 'string' &&
+    /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(upstream.digest)
+      ? upstream.digest
+      : null;
+  if (upstreamVersion === null || upstreamDigest === null) {
+    throw new Error(
+      `SuiForge verify: malformed upstream object ref from ${graphqlUrl} ` +
+        `for ${id} at checkpoint ${checkpoint}: ` +
+        `version=${JSON.stringify(upstream.version)} ` +
+        `digest=${JSON.stringify(upstream.digest)}; refusing to grade ` +
+        'a malformed response as verification',
+    );
+  }
+  const upstreamTypeRaw =
+    typeof upstream.type?.repr === 'string'
+      ? upstream.type.repr
+      : typeof upstream.type === 'string'
+        ? upstream.type
+        : null;
+  const upstreamOwnerRaw =
+    typeof upstream.owner?.address === 'string'
+      ? upstream.owner.address
+      : typeof upstream.owner === 'string'
+        ? upstream.owner
+        : upstream.owner === null
+          ? null
+          : undefined;
+  if (upstreamTypeRaw === null || upstreamOwnerRaw === undefined) {
+    throw new Error(
+      `SuiForge verify: upstream response from ${graphqlUrl} for ${id} ` +
+        'lacks owner/type; version+digest alone do not verify object ' +
+        'identity — refusing a partial verification',
+    );
+  }
+  const normAddr = (v: string | null): string | null => {
+    if (v === null) return null;
+    try {
+      return normalizeAddress(v);
+    } catch {
+      return `invalid:${v}`;
+    }
+  };
+  const forkOwner =
+    obj.owner.kind === 'address' ||
+    obj.owner.kind === 'object' ||
+    obj.owner.kind === 'consensus'
+      ? normAddr(obj.owner.address ?? null)
+      : null;
+  const upstreamOwner = normAddr(upstreamOwnerRaw);
+  const normType = (v: string | null): string | null => {
+    if (v === null) return null;
+    try {
+      return normalizeCoinType(v);
+    } catch {
+      return `invalid:${v}`;
+    }
+  };
+  const forkType = normType(obj.type ?? null);
+  const upstreamType = normType(upstreamTypeRaw);
   const forkVersion = String(obj.version);
-  const upstreamVersion = String(upstream.version);
-  const upstreamDigest = String(upstream.digest);
   return {
     objectId: id,
     checkpoint,
     forkedAtCheckpoint,
     network,
     graphqlUrl,
+    endpointAsserted,
     forkVersion,
     forkDigest: obj.digest,
+    forkType,
+    forkOwner,
+    upstreamType,
+    upstreamOwner,
     upstreamVersion,
     upstreamDigest,
     mainnetVersion: upstreamVersion,
     mainnetDigest: upstreamDigest,
-    matches: forkVersion === upstreamVersion && obj.digest === upstreamDigest,
+    matches:
+      forkVersion === upstreamVersion &&
+      obj.digest === upstreamDigest &&
+      forkType !== null &&
+      forkType === upstreamType &&
+      forkOwner === upstreamOwner,
   };
 }
 
@@ -2078,7 +2359,7 @@ export function resolveUnresolvedObjects(
       `resolved ${ids.length} tx.object input(s): ${ids.join(', ')}`,
       undefined,
       undefined,
-      boundPhase ? { phase: boundPhase, _internal: INTERNAL } : undefined,
+      boundPhase ? { phase: boundPhase, _internal: INTERNAL } : { _internal: INTERNAL },
     );
     return next();
   });
@@ -2283,6 +2564,7 @@ export function detectFidelitySignals(data: any): FidelitySignal[] {
 export function provenanceFromTxData(data: any): {
   targets: string[];
   objectInputs: JournalObjectRef[];
+  expiration?: string;
 } {
   const targets: string[] = [];
   const commands: any[] = Array.isArray(data?.commands) ? data.commands : [];
@@ -2305,7 +2587,22 @@ export function provenanceFromTxData(data: any): {
     if (typeof ref.digest === 'string') entry.digestBefore = ref.digest;
     objectInputs.push(entry);
   }
-  return { targets, objectInputs };
+  // F5: journal expiration so stamp recompute grades epoch-bound
+  // validity like the producer's fidelity taint does.
+  const exp = data?.expiration;
+  let expiration: string | undefined;
+  if (exp && typeof exp === 'object') {
+    if (exp.Epoch !== undefined && exp.Epoch !== null) {
+      expiration = `epoch:${exp.Epoch}`;
+    } else if (exp.ValidDuring && typeof exp.ValidDuring === 'object') {
+      expiration = `validDuring:${JSON.stringify(exp.ValidDuring)}`;
+    }
+  }
+  return {
+    targets,
+    objectInputs,
+    ...(expiration !== undefined ? { expiration } : {}),
+  };
 }
 
 export function provenanceFromResult(result: any): {
@@ -2369,9 +2666,12 @@ export function provenanceFromResult(result: any): {
 function hasOnlySharedObjectInputs(data: any): boolean {
   const inputs: any[] = Array.isArray(data?.inputs) ? data.inputs : [];
   for (const input of inputs) {
+    if (input?.Pure) continue;
     const o = input?.Object;
-    if (!o) continue; // pure input
-    if (o.SharedObject) continue;
+    if (o?.SharedObject) continue;
+    // F3: unresolved / imm-or-owned / receiving / unrecognised input
+    // forms may be owned capability objects — entry permissionless-
+    // ness is unproven, so the tier stays fresh-attacker-controlled.
     return false;
   }
   return true;
@@ -2394,7 +2694,14 @@ function hasOnlySharedObjectInputs(data: any): boolean {
 export type ActorOrigin = 'impersonated' | 'ephemeral' | 'signed';
 
 export class Actor {
-  readonly address: string;
+  // High2 (0.1.6): provenance fields are #private with getter-only
+  // enumerable accessors (installed in the constructor), and the
+  // instance is frozen — `actor.impersonated = false` /
+  // `actor.address = whale` assignment, delete, and defineProperty
+  // shadowing all throw in strict mode instead of laundering an
+  // impersonated actor into a clean tier. `declare` keeps the
+  // public readonly types without emitting writable fields.
+  declare readonly address: string;
   /**
    * True unless created by fork.ephemeral() (fresh address, deal-funded)
    * or fork.signedEphemeral()/signedActor() (real Ed25519 keypair).
@@ -2403,7 +2710,7 @@ export class Actor {
    * ephemeral()/signed paths can prove the address is fresh or the
    * key is held.
    */
-  readonly impersonated: boolean;
+  declare readonly impersonated: boolean;
   /**
    * How sender consent is established (SFR-04): 'impersonated' =
    * asserted sender, empty signatures, consent manufactured;
@@ -2411,10 +2718,14 @@ export class Actor {
    * signatures but no third-party consent manufactured; 'signed' =
    * real Ed25519 keypair signs the exact tx bytes (highest evidence).
    */
-  readonly origin: ActorOrigin;
+  declare readonly origin: ActorOrigin;
   /** True for signed actors: execute() submits a real signature. */
-  readonly signed: boolean;
-  private readonly fork: Fork;
+  declare readonly signed: boolean;
+  #fork: Fork;
+  #address: string;
+  #impersonated: boolean;
+  #origin: ActorOrigin;
+  #signed: boolean;
   #keypair: Ed25519Keypair | null = null;
 
   constructor(
@@ -2424,26 +2735,34 @@ export class Actor {
     internalToken?: symbol,
     internalOpts?: { origin?: ActorOrigin; keypair?: Ed25519Keypair },
   ) {
-    this.fork = fork;
-    this.address = normalizeAddress(address);
-    this.impersonated = !(impersonated === false && internalToken === INTERNAL);
+    this.#fork = fork;
+    this.#address = normalizeAddress(address);
+    this.#impersonated = !(impersonated === false && internalToken === INTERNAL);
     // Origin/keypair are internal-only, like the non-impersonated
     // flag: user code constructing an Actor directly always gets an
     // asserted-sender impersonated actor, never a forged signed one.
     const origin =
-      internalToken === INTERNAL && !this.impersonated
+      internalToken === INTERNAL && !this.#impersonated
         ? internalOpts?.origin
         : undefined;
-    this.origin =
+    this.#origin =
       origin === 'signed' && internalOpts?.keypair
         ? 'signed'
         : origin === 'ephemeral'
           ? 'ephemeral'
-          : this.impersonated
+          : this.#impersonated
             ? 'impersonated'
             : 'ephemeral';
-    if (this.origin === 'signed') this.#keypair = internalOpts!.keypair!;
-    this.signed = this.origin === 'signed';
+    if (this.#origin === 'signed') this.#keypair = internalOpts!.keypair!;
+    this.#signed = this.#origin === 'signed';
+    Object.defineProperties(this, {
+      address: { enumerable: true, configurable: false, get: () => this.#address },
+      impersonated: { enumerable: true, configurable: false, get: () => this.#impersonated },
+      origin: { enumerable: true, configurable: false, get: () => this.#origin },
+      signed: { enumerable: true, configurable: false, get: () => this.#signed },
+    });
+    registerSdkActor(this, fork);
+    Object.freeze(this);
   }
 
   /**
@@ -2477,7 +2796,15 @@ export class Actor {
    * (result attached) when Move aborts; RPC/validation errors propagate.
    */
   async execute(tx: any, opts?: ExecuteOptions, internalToken?: symbol): Promise<any> {
-    const fork = this.fork;
+    // Brand check: a prototype-forged Actor (Object.create) carries
+    // no registered provenance and must not execute as SDK evidence.
+    if (!isSdkActor(this)) {
+      throw new Error(
+        'SuiForge: Actor.execute called on a non-SDK actor object — ' +
+          'obtain actors via fork.as()/ephemeral()/signedActor()',
+      );
+    }
+    const fork = this.#fork;
     // Phase is bound at SUBMISSION, before any await and before
     // enqueueing on the fork operation lock. Sampling
     // fork.currentPhase after prepare/RPC — or at lock acquisition,
@@ -2499,13 +2826,59 @@ export class Actor {
         allowZeroDisable: true,
       });
     }
+    if (opts?.readTimeoutMs !== undefined) {
+      assertTimeoutMs(opts.readTimeoutMs, 'readTimeoutMs', {
+        defaultMs: DEFAULT_READ_TIMEOUT_MS,
+      });
+    }
+    if (opts?.gasPrice !== undefined) {
+      // 02 L6: validate like gasBudget (positive integer), before build.
+      toMist(opts.gasPrice, 'gasPrice');
+    }
     const phase: Phase =
       internalToken === INTERNAL && opts?._phase ? opts._phase : fork.currentPhase;
-    return runForkOperation(
+    if (internalToken === INTERNAL) {
+      // Reentrant composition (deal/publish): the outer op holds the
+      // lock; a timeout here tracks the pending submission so the
+      // NEXT top-level op waits for settlement (runForkOperation).
+      return runForkOperation(
+        fork,
+        () => this.executeLocked(tx, opts, internalToken, phase),
+        true,
+      );
+    }
+    // 02 M3/08 M1: on submission timeout the caller unblocks with
+    // ExecuteTimeoutError, but the lock hold continues until the
+    // submission settles — no warp/deal/revert/execute/close/record
+    // finalisation can interleave with the in-flight tx.
+    let resolveCaller!: (v: any) => void;
+    let rejectCaller!: (e: unknown) => void;
+    const caller = new Promise<any>((res, rej) => {
+      resolveCaller = res;
+      rejectCaller = rej;
+    });
+    const held = runForkOperation(
       fork,
-      () => this.executeLocked(tx, opts, internalToken, phase),
-      internalToken === INTERNAL,
+      async () => {
+        try {
+          resolveCaller(await this.executeLocked(tx, opts, internalToken, phase));
+        } catch (err) {
+          rejectCaller(err);
+          const settlement = (err as { settlement?: Promise<unknown> })?.settlement;
+          if (settlement) {
+            await settlement.then(
+              () => undefined,
+              () => undefined,
+            );
+          }
+        }
+      },
+      false,
     );
+    // The held promise only rejects on lock-internal failure; surface
+    // it to the caller if the caller has not already settled.
+    held.catch((err) => rejectCaller(err));
+    return caller;
   }
 
   private async executeLocked(
@@ -2514,7 +2887,7 @@ export class Actor {
     internalToken: symbol | undefined,
     phase: Phase,
   ): Promise<any> {
-    const fork = this.fork;
+    const fork = this.#fork;
     let bytes: Uint8Array;
     let bytesSender: string | undefined;
     let bytesGasOwner: string | undefined;
@@ -2565,7 +2938,12 @@ export class Actor {
           }
         }
       } catch { /* prepareAndBuild re-checks */ }
-      const prepared = await this.prepareAndBuild(tx, opts, phase, internalToken);
+      const prepareBound = opts?.readTimeoutMs ?? fork.readTimeoutMs;
+      const prepared = await withTimeout(
+        this.prepareAndBuild(tx, opts, phase, internalToken),
+        prepareBound,
+        () => new ReadTimeoutError('execute prepare (gas selection/build)', prepareBound),
+      );
       bytes = prepared.bytes;
       sponsoredTaintedOwner = prepared.sponsoredTaintedOwner;
     } else {
@@ -2636,6 +3014,7 @@ export class Actor {
         undefined,
         {
           phase,
+          _internal: INTERNAL,
           sender: effectiveSender,
           impersonated: true,
           executionTier: 'asserted-sender-impersonation',
@@ -2678,6 +3057,44 @@ export class Actor {
     // Bound at submission, like phase: evidence from this execute is
     // client-asserted iff a custom client is installed right now.
     const viaCustomClient = fork.customClientActive;
+    // 02 M1: a real signature through an unverified custom client is
+    // replayable on the real network if that client points there.
+    // Refuse unless explicitly opted in; empty-signature impersonation
+    // through a custom client remains disclosed/YELLOW (a real
+    // fullnode rejects it), signed does not get that mitigation.
+    if (
+      executionTier === 'real-signed-tx' &&
+      viaCustomClient &&
+      !fork.allowSignedViaCustomClient
+    ) {
+      fork.logJournal(
+        'execute-error',
+        `sender=${effectiveSender} tier=real-signed-tx refused: signed ` +
+          'execution through a custom client (replay rail, 02 M1)',
+        undefined,
+        undefined,
+        {
+          phase,
+          _internal: INTERNAL,
+          sender: effectiveSender,
+          impersonated: false,
+          executionTier,
+          signed: false,
+          status: 'error',
+          customClient: true,
+          ...provenanceFromTxData(txData),
+        },
+      );
+      throw new Error(
+        'SuiForge: refusing signed execution through a custom RPC ' +
+          'client — Sui txs carry no chain-id, so a real signature ' +
+          'submitted through an unverified client could execute on ' +
+          'the real network. Use the stock loopback client, or pass ' +
+          '{ allowSignedViaCustomClient: true } to createFork/Fork ' +
+          'if you have verified the client endpoint yourself. ' +
+          'Nothing was submitted.',
+      );
+    }
     // Real signature for signed actors, verified locally against the
     // exact bytes before submission: the journal's real-signed-tx
     // tier must mean a signature that would verify on mainnet, not
@@ -2689,10 +3106,17 @@ export class Actor {
       if (!keypair) {
         throw new Error('SuiForge: signed actor has no keypair; refusing unsigned execution');
       }
-      const { signature } = await keypair.signTransaction(bytes);
-      const verified = await keypair
-        .getPublicKey()
-        .verifyTransaction(bytes, signature);
+      const signBound = opts?.readTimeoutMs ?? fork.readTimeoutMs;
+      const { signature } = await withTimeout(
+        keypair.signTransaction(bytes),
+        signBound,
+        () => new ReadTimeoutError('Ed25519 signing', signBound),
+      );
+      const verified = await withTimeout(
+        keypair.getPublicKey().verifyTransaction(bytes, signature),
+        signBound,
+        () => new ReadTimeoutError('Ed25519 signature verification', signBound),
+      );
       if (!verified || normalizeAddress(keypair.toSuiAddress()) !== this.address) {
         throw new Error(
           'SuiForge: Ed25519 signature did not verify for the tx bytes; ' +
@@ -2701,6 +3125,14 @@ export class Actor {
       }
       signedSignature = signature;
     }
+    // F3: journal the submitted signature + tx-bytes hash so the
+    // real-signed-tx tier is verifiable evidence, not a string claim.
+    const signedProof = signedSignature
+      ? {
+          signature: signedSignature,
+          txBytesHash: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+        }
+      : {};
     // Definite pre-send refusal (no transport at all): nothing was
     // submitted, so no ambiguous-submission taint below.
     if (
@@ -2712,6 +3144,7 @@ export class Actor {
       );
     }
     const executeTimeoutMs = opts?.executeTimeoutMs ?? fork.executeTimeoutMs;
+    let settlement: Promise<unknown> = Promise.resolve();
     let raw: any;
     try {
       const submission: Promise<any> = (async () => {
@@ -2752,9 +3185,25 @@ export class Actor {
       // a late-landing impersonated drain cannot vanish from the
       // record behind the execute-error entry logged at timeout.
       let timedOut = false;
-      submission.then(
+      // Guarded late handlers (08 M1): a journal/taint throw here must
+      // never become an unhandled rejection crashing the process in
+      // the path whose whole point is not losing provenance.
+      const guardLate = (fn: () => void) => {
+        try {
+          fn();
+        } catch (guardErr) {
+          process.stderr.write(
+            'SuiForge: WARNING late-settlement journal/taint failed: ' +
+              `${guardErr instanceof Error ? guardErr.message : String(guardErr)}` +
+              ' — provenance for the timed-out submission may be ' +
+              'incomplete; treat the record as understated.\n',
+          );
+        }
+      };
+      settlement = submission.then(
         (lateRaw) => {
           if (!timedOut) return;
+          guardLate(() => {
           const lateResult = lateRaw?.transaction ?? lateRaw;
           const lateAbort = extractAbort(lateResult);
           fork.logJournal(
@@ -2774,6 +3223,7 @@ export class Actor {
               ...(signedSignature
                 ? { signatureScheme: 'ed25519' as const, signer: this.address }
                 : {}),
+              ...signedProof,
               status: lateAbort ? 'abort' : 'success',
               ...(viaCustomClient ? { customClient: true } : {}),
               ...provenanceFromTxData(txData),
@@ -2789,9 +3239,11 @@ export class Actor {
               { phase, _internal: INTERNAL },
             );
           }
+          });
         },
         (lateErr) => {
           if (!timedOut) return;
+          guardLate(() => {
           fork.logJournal(
             'execute-error',
             `sender=${effectiveSender} tier=${executionTier} ` +
@@ -2811,8 +3263,11 @@ export class Actor {
               ...provenanceFromTxData(txData),
             },
           );
+          });
         },
       );
+      // settlement never rejects (guarded handlers); tracked on timeout.
+      void settlement.catch(() => undefined);
       raw = await withTimeout(submission, executeTimeoutMs, () => {
         timedOut = true;
         return new ExecuteTimeoutError(executeTimeoutMs);
@@ -2825,7 +3280,20 @@ export class Actor {
       // not launder a possibly-executed impersonated exploit tx into
       // a clean journal (fail closed, like fidelity taint above).
       if (err !== null && typeof err === 'object') {
-        (err as { executedMaybe?: boolean }).executedMaybe = true;
+        try {
+          (err as { executedMaybe?: boolean }).executedMaybe = true;
+        } catch {
+          // Frozen/sealed error object (08 L7): assignment must not
+          // mask the original error or skip taint/journal below.
+        }
+        if (err instanceof ExecuteTimeoutError) {
+          // Track + attach settlement: lock hold / next op / close
+          // wait for the in-flight submission (02 M3/08 M1).
+          try {
+            (err as { settlement?: Promise<unknown> }).settlement = settlement;
+          } catch { /* frozen: pending tracking below still applies */ }
+          trackPendingSubmission(fork, settlement);
+        }
       }
       if (this.impersonated && !(opts?._taintExecute === false && internalToken === INTERNAL)) {
         fork.logTaint(
@@ -2850,6 +3318,7 @@ export class Actor {
           ...(signedSignature
             ? { signatureScheme: 'ed25519' as const, signer: this.address }
             : {}),
+          ...signedProof,
           status: 'error',
           ...(viaCustomClient ? { customClient: true } : {}),
           ...provenanceFromTxData(txData),
@@ -2891,14 +3360,24 @@ export class Actor {
         signal.kind,
         `${signal.kind}: transitive dependence proven post-execution — ` +
           signal.evidence.join('; '),
-        { phase },
+        { phase, _internal: INTERNAL },
       );
     }
     let dependencyProvenance: DependencyProvenance | undefined;
     try {
-      dependencyProvenance = await analyzePackageDependencies(
-        txData,
-        packageLinkageFetcher(client),
+      const linkageBound = opts?.readTimeoutMs ?? fork.readTimeoutMs;
+      dependencyProvenance = await withTimeout(
+        analyzePackageDependencies(
+          txData,
+          packageLinkageFetcher(client, fork),
+          { timeoutMs: linkageBound },
+        ),
+        linkageBound,
+        () =>
+          new ReadTimeoutError(
+            'post-execute package-linkage analysis (tx executed; provenance incomplete)',
+            linkageBound,
+          ),
       );
     } catch {
       dependencyProvenance = undefined;
@@ -2914,7 +3393,7 @@ export class Actor {
           `dependency-unknown: called package ${s.calledPackage} linkage ` +
             `reaches ${s.dependency} (${s.kind} capability) — whether this ` +
             'execution took that path is unproven, so the stamp caps at YELLOW',
-          { phase },
+          { phase, _internal: INTERNAL },
         );
       }
     }
@@ -2937,6 +3416,7 @@ export class Actor {
         ...(signedSignature
           ? { signatureScheme: 'ed25519' as const, signer: this.address }
           : {}),
+        ...signedProof,
         status: abort ? 'abort' : 'success',
         ...(viaCustomClient ? { customClient: true } : {}),
         ...provenanceFromTxData(txData),
@@ -2981,7 +3461,7 @@ export class Actor {
       let ownerNorm: string | undefined;
       try { ownerNorm = normalizeAddress(presetGasOwner); } catch { ownerNorm = undefined; }
       if (ownerNorm !== this.address) {
-        this.fork.logTaint(
+        this.#fork.logTaint(
           'execute',
           `impersonated execute gas-owner ${presetGasOwner} (sponsored tx, actor ${this.address})`,
           { phase, _internal: INTERNAL },
@@ -2989,12 +3469,45 @@ export class Actor {
         sponsoredTaintedOwner = ownerNorm ?? presetGasOwner.toLowerCase();
       }
     }
+    // 02 L7: preset sender is overwritten with the actor — journal it
+    // when it differed instead of silently discarding it.
+    const presetSender = data?.sender;
+    if (typeof presetSender === 'string' && presetSender !== '') {
+      let senderNorm: string | undefined;
+      try { senderNorm = normalizeAddress(presetSender); } catch { senderNorm = undefined; }
+      if (senderNorm !== this.address) {
+        this.#fork.logJournal(
+          'execute-prepare',
+          `preset sender ${presetSender} overwritten with actor ${this.address}`,
+          undefined,
+          undefined,
+          { phase, _internal: INTERNAL },
+        );
+      }
+    }
     tx.setSender(this.address);
 
+    // 02 L6: gasPrice (opts or preset) must be a positive integer.
+    if (opts?.gasPrice !== undefined) toMist(opts.gasPrice, 'gasPrice');
+    const presetPriceRaw = data?.gasData?.price;
+    if (presetPriceRaw !== null && presetPriceRaw !== undefined) {
+      const pp = typeof presetPriceRaw === 'bigint'
+        ? presetPriceRaw
+        : Number.isSafeInteger(presetPriceRaw)
+          ? BigInt(presetPriceRaw)
+          : typeof presetPriceRaw === 'string' && /^[0-9]+$/.test(presetPriceRaw)
+            ? BigInt(presetPriceRaw)
+            : 0n;
+      if (pp <= 0n) {
+        throw new Error(
+          `SuiForge: preset gas price must be a positive integer, got ${String(presetPriceRaw)}`,
+        );
+      }
+    }
     const presetPrice = data?.gasData?.price;
     if (presetPrice === null || presetPrice === undefined) {
       tx.setGasPrice(
-        opts?.gasPrice ?? defaultGasPriceForNetwork(this.fork.network),
+        opts?.gasPrice ?? defaultGasPriceForNetwork(this.#fork.network),
       );
     }
     const presetBudget = data?.gasData?.budget;
@@ -3003,22 +3516,105 @@ export class Actor {
       ? data.gasData.payment
       : [];
 
+    if (presetPayment.length > 0) {
+      // 02 L7: preset gas-payment coins must belong to the gas owner
+      // (preset owner or actor). Checked locally when the fork can
+      // answer; an unavailable lookup journals the reliance on fork
+      // enforcement instead of silently assuming it.
+      const gasOwnerNorm = (() => {
+        const raw = data?.gasData?.owner;
+        if (typeof raw === 'string' && raw !== '') {
+          try { return normalizeAddress(raw); } catch { return undefined; }
+        }
+        return this.address;
+      })();
+      const paymentIds = presetPayment
+        .map((c: any) => c?.objectId)
+        .filter((id: unknown) => typeof id === 'string');
+      if (gasOwnerNorm && paymentIds.length === presetPayment.length) {
+        try {
+          const { objects, missing } = await fetchObjects(this.#fork, paymentIds);
+          if (missing.length === 0) {
+            for (const id of paymentIds) {
+              const obj = [...objects.values()].find(
+                (o) => normalizeAddress(o.objectId) === normalizeAddress(id),
+              );
+              const ownerAddr =
+                obj?.owner.kind === 'address' || obj?.owner.kind === 'consensus'
+                  ? obj.owner.address
+                  : undefined;
+              if (ownerAddr !== gasOwnerNorm) {
+                this.#fork.logTaint(
+                  'execute',
+                  `preset gas-payment coin ${id} owned by ${ownerAddr ?? obj?.owner.kind ?? 'unknown'}, not gas owner ${gasOwnerNorm}`,
+                  { phase, _internal: INTERNAL },
+                );
+                throw new Error(
+                  `SuiForge: preset gas-payment coin ${id} is not owned ` +
+                    `by gas owner ${gasOwnerNorm} (owner: ${ownerAddr ?? obj?.owner.kind ?? 'unknown'}); ` +
+                    'refusing to submit gas payment from a third party. Nothing was submitted.',
+                );
+              }
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && /preset gas-payment coin/.test(err.message)) throw err;
+          this.#fork.logJournal(
+            'execute-prepare',
+            'preset gas-payment ownership could not be verified locally; ' +
+              'relying on fork gas-coin ownership enforcement',
+            undefined,
+            undefined,
+            { phase, _internal: INTERNAL },
+          );
+        }
+      }
+    }
     if (presetPayment.length === 0) {
       // _gasCoins is SDK-internal (deal pre-enumerated the source's
       // coins): honored only with the internal token, like
       // _taintExecute/_phase. User-forged _gasCoins naming someone
       // else's coins are ignored and the actor's own coins enumerated
       // instead (Wave 8 Track 2).
-      const allCoins =
+      // P-3: enumerate only until the gas target is covered (budget
+      // or split-from-gas minimum), not the actor's whole coin set.
+      const enumTarget = (() => {
+        let t = hasPresetBudget
+          ? BigInt(presetBudget)
+          : opts?.gasBudget !== undefined
+            ? toMist(opts.gasBudget, 'gasBudget')
+            : DEFAULT_GAS_BUDGET;
+        if (opts?.minGasCoinTotal !== undefined) {
+          const m = toMist(opts.minGasCoinTotal, 'minGasCoinTotal');
+          if (m > t) t = m;
+        }
+        return t;
+      })();
+      const detailed =
         internalToken === INTERNAL && opts?._gasCoins
-          ? opts._gasCoins
-          : await selectGasCoins(this.fork, this.address);
+          ? { coins: opts._gasCoins as GasCoin[], complete: true }
+          : await selectCoinObjectsDetailed(this.#fork, this.address, SUI_COIN_TYPE, {
+              targetBalance: enumTarget,
+            });
+      let allCoins = detailed.coins;
       // Gas-coin/input collision: an object already used as a PTB input
       // (resolved or bare tx.object(id)) cannot also be gas payment.
       const usedAsInput = inputObjectIds(data);
-      const coins = allCoins.filter(
+      let coins = allCoins.filter(
         (c) => !usedAsInput.has(normalizeObjectId(c.objectId)),
       );
+      if (
+        !detailed.complete &&
+        coins.reduce((sum, c) => sum + c.balance, 0n) < enumTarget
+      ) {
+        // Input-excluded coins ate the early-stop coverage: fall back
+        // to the full enumeration rather than under-selecting gas.
+        allCoins = await selectGasCoins(this.#fork, this.address);
+        coins = allCoins.filter(
+          (c) => !usedAsInput.has(normalizeObjectId(c.objectId)),
+        );
+        detailed.complete = true;
+      }
       if (coins.length === 0) {
         throw new Error(
           `SuiForge: actor ${this.address} has no SUI coin objects to pay gas ` +
@@ -3036,7 +3632,12 @@ export class Actor {
       let addressBalance = 0n;
       let totalFunds = coinTotal;
       try {
-        const total = await fetchBalance(this.fork, this.address, SUI_COIN_TYPE);
+        // Partial enumeration: coinTotal is a lower bound, so
+        // total-allCoinTotal would overstate address balance. The
+        // enumerated coins already cover enumTarget; skip top-up.
+        const total = detailed.complete
+          ? await fetchBalance(this.#fork, this.address, SUI_COIN_TYPE)
+          : allCoinTotal;
         if (total > allCoinTotal) {
           addressBalance = total - allCoinTotal;
           totalFunds = coinTotal + addressBalance;
@@ -3109,7 +3710,9 @@ export class Actor {
         // when we can price the preset coins, else use the default.
         let budget = DEFAULT_GAS_BUDGET;
         try {
-          const coins = await selectGasCoins(this.fork, this.address);
+          const coins = await selectGasCoins(this.#fork, this.address, {
+            objectIds: presetPayment.map((p: any) => String(p.objectId)),
+          });
           const byId = new Map(coins.map((c) => [c.objectId, c.balance]));
           let total = 0n;
           let priced = 0;
@@ -3136,7 +3739,7 @@ export class Actor {
     // the gRPC client (Gate0 S6a), so no {client} is passed. Foreign
     // tx-like builders without addBuildPlugin skip resolution.
     if (opts?.resolveObjects !== false) {
-      resolveUnresolvedObjects(this.fork, tx, {
+      resolveUnresolvedObjects(this.#fork, tx, {
         mutable: opts?.mutableObjects ?? true,
         _phase: phase,
       });
@@ -3203,6 +3806,41 @@ function cloneFrozen<T>(value: T): T {
   return value;
 }
 
+/**
+ * 02 M1 loopback rail for custom clients: if the injected client
+ * exposes an endpoint (baseUrl/url/endpoint/rpcUrl on it or its
+ * core/base/transport), a non-loopback endpoint is refused outright.
+ * The stock SuiGrpcClient does not expose its baseUrl, so an
+ * uninspectable client is still disclosed/YELLOW and signed
+ * execution through it is refused (see Actor.execute).
+ */
+export function assertCustomClientEndpoint(client: any): void {
+  const seen = new Set<object>();
+  const queue: any[] = [client];
+  const urlProps = ['baseUrl', 'baseURL', 'url', 'endpoint', 'rpcUrl', 'host'];
+  while (queue.length > 0) {
+    const obj = queue.shift();
+    if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
+    if (seen.has(obj as object)) continue;
+    seen.add(obj as object);
+    if (seen.size > 32) break;
+    for (const prop of urlProps) {
+      let value: unknown;
+      try { value = obj[prop]; } catch { continue; }
+      if (typeof value === 'string' && /^https?:\/\//i.test(value)) {
+        // Throws MainnetRefusalError for non-loopback.
+        assertLoopbackRpc(value);
+      }
+    }
+    for (const nested of ['core', 'base', 'transport', '_transport', 'client']) {
+      try {
+        const v = obj[nested];
+        if (v !== null && typeof v === 'object' && v !== obj) queue.push(v);
+      } catch { /* ignore */ }
+    }
+  }
+}
+
 export class Fork {
   readonly rpcUrl: string;
   /**
@@ -3248,6 +3886,8 @@ export class Fork {
   declare readonly currentPhase: Phase;
   #taint: TaintEntry[] = [];
   #journal: JournalEntry[] = [];
+  /** O(1) impersonate dedupe (P-8): `${phase}:${address}`. */
+  #impersonatedKeys = new Set<string>();
   #currentPhase: Phase = 'setup';
   /** Seq of the most recent transition INTO each phase (-1 = initial
    *  setup; null = never entered). Stamped as phaseSeq on entries. */
@@ -3262,6 +3902,9 @@ export class Fork {
   private readonly binarySha256?: string;
   private lastResolved: ResolvedBinary | null = null;
   private closed = false;
+  /** Failed close() stop: close stays retryable, never latched success. */
+  #closeError: Error | null = null;
+  #closing: Promise<void> | null = null;
   #seedVerification: SeedAddressCheck[] | null = null;
   /** Known pin provenance (preflight and/or boot status), for
    *  seed-check failure wording. Null = pin age unknown. */
@@ -3269,6 +3912,7 @@ export class Fork {
     checkpoint: number;
     checkpointTimestampMs: number | null;
     consistentRange?: PinFreshness['consistentRange'];
+    allowAgedPin?: boolean;
   } | null = null;
   // STATE_COMPLETENESS tracking (SFR-05/06). #manifestKnown false =
   // attach/unknown: reads are counted as seed-status-unknown, never
@@ -3282,9 +3926,15 @@ export class Fork {
   #seededObjectsVerified: boolean | null = null;
   #strictSeeds = false;
   #executeTimeoutMs: number;
+  #readTimeoutMs: number;
+  #allowSignedViaCustomClient = false;
+  #stateVerification: 'verified' | 'unverified' | 'unknown' = 'unknown';
   #unseededReads = new Map<string, UnseededReadWarning>();
   #dynamicFieldLimits = new Map<string, DynamicFieldLimitHit>();
   #unknownSeedStatusReads = new Map<string, UnknownSeedStatusRead>();
+  /** 08L6 latch: a provenance tracking hook failed; never clears. */
+  #trackingFailures: string[] = [];
+  #dynamicFieldEmptySeededParents = new Set<string>();
 
   constructor(opts: ForkOptions) {
     // Hard safety rail first: never hold a client pointed at non-loopback.
@@ -3333,6 +3983,11 @@ export class Fork {
       'executeTimeoutMs',
       { defaultMs: DEFAULT_EXECUTE_TIMEOUT_MS, allowZeroDisable: true },
     );
+    this.#readTimeoutMs = assertTimeoutMs(opts.readTimeoutMs, 'readTimeoutMs', {
+      defaultMs: DEFAULT_READ_TIMEOUT_MS,
+    });
+    this.#allowSignedViaCustomClient =
+      opts.allowSignedViaCustomClient === true;
     if (this.whale) this.#knownSeededAddresses.add(this.whale);
     if (this.treasuryCapId) this.#knownSeededObjects.add(this.treasuryCapId);
     if (opts.seedAddresses !== undefined || opts.seedObjects !== undefined) {
@@ -3346,6 +4001,7 @@ export class Fork {
       // disclosed prominently, never silent. Even a user-built
       // SuiGrpcClient counts — its endpoint/transport was not verified
       // by SuiForge, and any client can fabricate responses.
+      assertCustomClientEndpoint(opts.client);
       this.#client = opts.client;
       this.#customClientActive = true;
       this.#customClientUsed = true;
@@ -3356,7 +4012,7 @@ export class Fork {
           'capped at YELLOW (rerun with the stock client for GREEN)',
         undefined,
         undefined,
-        { customClient: true },
+        { customClient: true, _internal: INTERNAL },
       );
     } else {
       this.#client = new SuiGrpcClient({
@@ -3373,7 +4029,12 @@ export class Fork {
     // always returns the CURRENT #client, so custom assignment and
     // stock recreation after engine restart are seen by instrumented
     // paths without any public read surface on the Fork.
-    registerForkClient(this, () => this.#client);
+    registerSdkFork(this);
+    registerForkClient(this, () => ({
+      client: this.#client,
+      readTimeoutMs: this.#readTimeoutMs,
+      executeTimeoutMs: this.#executeTimeoutMs,
+    }));
   }
 
   /**
@@ -3407,6 +4068,7 @@ export class Fork {
       );
     }
     if (next === this.#client) return;
+    assertCustomClientEndpoint(next);
     this.#client = next;
     this.#customClientActive = true;
     this.#customClientUsed = true;
@@ -3418,7 +4080,7 @@ export class Fork {
         'stock client for GREEN)',
       undefined,
       undefined,
-      { customClient: true },
+      { customClient: true, _internal: INTERNAL },
     );
   }
 
@@ -3450,7 +4112,7 @@ export class Fork {
         'Actor.execute for GREEN)',
       undefined,
       undefined,
-      { customClient: true },
+      { customClient: true, _internal: INTERNAL },
     );
     return this.#client;
   }
@@ -3477,6 +4139,57 @@ export class Fork {
     return this.#executeTimeoutMs;
   }
 
+  /** Effective non-submission read/prepare bound (ms). */
+  get readTimeoutMs(): number {
+    return this.#readTimeoutMs;
+  }
+
+  /** True only with explicit opt-in for signed-via-custom (02 M1). */
+  get allowSignedViaCustomClient(): boolean {
+    return this.#allowSignedViaCustomClient;
+  }
+
+  /** Independent state spot-verification outcome (01 F2). */
+  get stateVerification(): 'verified' | 'unverified' | 'unknown' {
+    return this.#stateVerification;
+  }
+
+  /** Record spot-verification outcome (createFork boot). Internal
+   *  callers pass the token; public calls are ignored so authors
+   *  cannot claim verification that never ran. */
+  noteStateVerification(
+    outcome: 'verified' | 'unverified',
+    detail: string,
+    internalToken?: symbol,
+  ): void {
+    if (internalToken !== INTERNAL) return;
+    this.#stateVerification = outcome;
+    this.logJournal(
+      outcome === 'verified'
+        ? 'state-verification'
+        : 'state-verification-unverified',
+      detail,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
+    );
+  }
+
+  /** Timed-out submissions still in flight (02 M3/08 M1). */
+  get pendingSubmissions(): number {
+    return pendingSubmissionCount(this);
+  }
+
+  /** Wait for in-flight timed-out submissions to settle before
+   *  finalising a record/stamp. Bounded; returns false on timeout. */
+  async awaitPendingSubmissions(timeoutMs = 120_000): Promise<boolean> {
+    const bound = assertTimeoutMs(timeoutMs, 'timeoutMs', {
+      defaultMs: 120_000,
+      allowZeroDisable: true,
+    });
+    return awaitPendingSubmissions(this, bound);
+  }
+
   /** Effective engine boot timeout (ms) in owned mode; undefined in
    *  attach mode (no engine was booted by this Fork). */
   get startTimeoutMs(): number | undefined {
@@ -3488,6 +4201,28 @@ export class Fork {
     return this.engine?.resolvedBinary ?? this.lastResolved;
   }
 
+  /** Journal length without copying the journal (P-8). The journal
+   *  itself is append-only and uncapped by design (evidence); use
+   *  journalSlice for bounded/incremental reads. */
+  get journalLength(): number { return this.#journal.length; }
+  get taintLength(): number { return this.#taint.length; }
+  /** Frozen copy of journal[from..to] only — O(slice), not O(n). */
+  journalSlice(from = 0, to?: number): readonly JournalEntry[] {
+    return Object.freeze(this.#journal.slice(from, to));
+  }
+  taintSlice(from = 0, to?: number): readonly TaintEntry[] {
+    return Object.freeze(this.#taint.slice(from, to));
+  }
+
+  /**
+   * Append a journal entry. SDK-internal entries (token-gated) are
+   * stamped provenance:'sdk'. Public calls are author-asserted
+   * (provenance:'author', authorAsserted:true): the stamp caps at
+   * YELLOW and never counts them as proven exploit steps or neutral
+   * evidence (0.1.6 High1) — manual logging remains available to
+   * disclose privilege the SDK cannot see, but it cannot mint clean
+   * evidence. Use kind 'note' for free-form author notes.
+   */
   logJournal(
     kind: string,
     detail: string,
@@ -3536,6 +4271,8 @@ export class Fork {
       at: nowIso(),
       phase: entryPhase,
       seq: this.#seqCounter++,
+      provenance: internal ? 'sdk' : 'author',
+      authorAsserted: !internal,
     };
     const phaseSeq = this.#lastTransitionSeqByPhase[entryPhase];
     if (phaseSeq !== null) entry.phaseSeq = phaseSeq;
@@ -3564,6 +4301,10 @@ export class Fork {
     if (typeof e.signed === 'boolean') entry.signed = e.signed;
     if (e.signatureScheme === 'ed25519') entry.signatureScheme = 'ed25519';
     if (typeof e.signer === 'string') entry.signer = e.signer;
+    // Signed-tier proof + expiration are SDK-produced evidence only.
+    if (internal && typeof e.signature === 'string') entry.signature = e.signature;
+    if (internal && typeof e.txBytesHash === 'string') entry.txBytesHash = e.txBytesHash;
+    if (internal && typeof e.expiration === 'string') entry.expiration = e.expiration;
     if (typeof e.customClient === 'boolean') entry.customClient = e.customClient;
     if (e.status === 'success' || e.status === 'abort' || e.status === 'error') {
       entry.status = e.status;
@@ -3658,17 +4399,23 @@ export class Fork {
       );
     }
     const entryPhase = phaseOpt ?? this.#currentPhase;
+    const internal = opts?._internal === INTERNAL;
     const entry: TaintEntry = {
       kind,
       phase: entryPhase,
       detail,
       at: nowIso(),
       seq: this.#seqCounter++,
+      provenance: internal ? 'sdk' : 'author',
+      authorAsserted: !internal,
     };
     const taintPhaseSeq = this.#lastTransitionSeqByPhase[entryPhase];
     if (taintPhaseSeq !== null) entry.phaseSeq = taintPhaseSeq;
     if (strategyOpt) entry.strategy = strategyOpt;
     this.#taint.push(Object.freeze(entry));
+    if (kind === 'impersonate') {
+      this.#impersonatedKeys.add(`${entryPhase}:${detail}`);
+    }
   }
 
   /**
@@ -3700,13 +4447,28 @@ export class Fork {
   /** Impersonate an existing address (empty-signature execution). Taint-logged. */
   as(address: string): Actor {
     const normalized = normalizeAddress(address);
-    const already = this.#taint.some(
-      (t) =>
-        t.kind === 'impersonate' &&
-        t.phase === this.#currentPhase &&
-        t.detail === `impersonate ${normalized}`,
+    // 02 L5: impersonating zero/system addresses produces meaningless
+    // proofs (sender=system); refuse like publish rejects zero actor.
+    const SYSTEM_ADDRESSES = new Set([
+      '0x0000000000000000000000000000000000000000000000000000000000000000',
+      '0x0000000000000000000000000000000000000000000000000000000000000005',
+      '0x0000000000000000000000000000000000000000000000000000000000000006',
+      '0x0000000000000000000000000000000000000000000000000000000000000007',
+      '0x0000000000000000000000000000000000000000000000000000000000000008',
+      '0x0000000000000000000000000000000000000000000000000000000000000009',
+      '0x0000000000000000000000000000000000000000000000000000000000000403',
+    ]);
+    if (SYSTEM_ADDRESSES.has(normalized)) {
+      throw new Error(
+        `SuiForge: refusing to impersonate system/zero address ${normalized} ` +
+          '— sender=system proofs are meaningless. Impersonate a real ' +
+          'account address instead.',
+      );
+    }
+    const already = this.#impersonatedKeys.has(
+      `${this.#currentPhase}:impersonate ${normalized}`,
     );
-    if (!already) this.logTaint('impersonate', `impersonate ${normalized}`);
+    if (!already) this.logTaint('impersonate', `impersonate ${normalized}`, { _internal: INTERNAL });
     return new Actor(this, normalized, true);
   }
 
@@ -3746,10 +4508,8 @@ export class Fork {
     this.#knownSeededAddresses.add(normalizeAddress(address));
     // Reentrant + bound phase: deal must not re-sample currentPhase
     // (a flip while ephemeral was queued would downgrade/upgrade it).
-    await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
-    this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, undefined, undefined, { phase, _internal: INTERNAL });
-    return new Actor(this, address, false, INTERNAL);
-    this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, undefined, undefined, { phase });
+    const dealDigest = await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
+    this.logJournal('ephemeral', `ephemeral ${address} funded from whale ${this.whale}`, dealDigest, undefined, { phase, _internal: INTERNAL });
     return new Actor(this, address, false, INTERNAL, { origin: 'ephemeral' });
   }
 
@@ -3788,13 +4548,13 @@ export class Fork {
     }
     const keypair = Ed25519Keypair.generate();
     const address = normalizeAddress(keypair.toSuiAddress());
-    await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
+    const dealDigest = await this.deal(address, amountMist, { from: this.whale, _phase: phase }, INTERNAL);
     this.logJournal(
       'signed-ephemeral',
       `signed-ephemeral ${address} (fresh Ed25519 keypair) funded from whale ${this.whale}`,
+      dealDigest,
       undefined,
-      undefined,
-      { phase },
+      { phase, _internal: INTERNAL },
     );
     return new Actor(this, address, false, INTERNAL, {
       origin: 'signed',
@@ -3831,6 +4591,9 @@ export class Fork {
     this.logJournal(
       'signed-actor',
       `signed-actor ${address} (real Ed25519 keypair held by author)`,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
     );
     return new Actor(this, address, false, INTERNAL, {
       origin: 'signed',
@@ -4348,23 +5111,53 @@ export class Fork {
         `SuiForge: warp seconds must be a positive number, got ${JSON.stringify(seconds)}`,
       );
     }
-    let detail = `warp +${seconds}s`;
+    // 02 L1: safe-integer guard in every mode (attach previously
+    // passed --duration-ms Infinity); journal the APPLIED duration.
+    const durationMs = Math.max(1, Math.round(seconds * 1000));
+    if (!Number.isSafeInteger(durationMs)) {
+      throw new Error(
+        `SuiForge: warp seconds ${JSON.stringify(seconds)} is too large ` +
+          '(duration must fit in a safe integer number of milliseconds)',
+      );
+    }
+    let detail = `warp +${seconds}s appliedMs=${durationMs}`;
     try {
     if (this.engine) {
       const res = await this.engine.warp(seconds);
+      // 02 M4: verify the Clock actually moved (engine also checks).
+      const beforeMs = (res as { before?: ForkStatus }).before?.timestampMs;
+      if (typeof beforeMs === 'number' && beforeMs > 0) {
+        const delta = res.status.timestampMs - beforeMs;
+        if (!(delta >= durationMs - 1)) {
+          throw new Error(
+            `SuiForge: warp unverified — Clock timestampMs moved ${delta}ms, ` +
+              `requested ${durationMs}ms (before=${beforeMs}, after=${res.status.timestampMs}); ` +
+              'refusing to report a warp that did not happen',
+          );
+        }
+        detail += ` observedDeltaMs=${delta}`;
+      }
       if (res.digest) detail += ` digest=${res.digest}`;
       detail += ` timestampMs=${res.status.timestampMs} checkpoint=${res.status.checkpoint}`;
       this.logJournal('warp', detail, res.digest, undefined, { phase, _internal: INTERNAL });
     } else {
-      const durationMs = Math.max(1, Math.round(seconds * 1000));
+      const before = await this.status();
       const stdout = await this.runBinaryCli([
         '--json',
         'advance-clock',
-        '--rpc-addr',
-        this.rpcAddr(),
-        '--duration-ms',
-        String(durationMs),
+        `--rpc-addr=${this.rpcAddr()}`,
+        `--duration-ms=${durationMs}`,
       ]);
+      const after = await this.status();
+      const delta = after.timestampMs - before.timestampMs;
+      if (!(before.timestampMs > 0 && delta >= durationMs - 1)) {
+        throw new Error(
+          `SuiForge: warp unverified — Clock timestampMs moved ${delta}ms, ` +
+            `requested ${durationMs}ms (before=${before.timestampMs}, after=${after.timestampMs}); ` +
+            'refusing to report a warp that did not happen',
+        );
+      }
+      detail += ` observedDeltaMs=${delta} timestampMs=${after.timestampMs} checkpoint=${after.checkpoint}`;
       const digest = parseDigest(stdout);
       if (digest) detail += ` digest=${digest}`;
       this.logJournal('warp', detail, digest, undefined, { phase, _internal: INTERNAL });
@@ -4401,6 +5194,13 @@ export class Fork {
     try {
     if (this.engine) {
       const status = await this.engine.advanceCheckpoint();
+      const beforeCp = (status as { checkpointBefore?: number }).checkpointBefore;
+      if (typeof beforeCp === 'number' && !(status.checkpoint > beforeCp)) {
+        throw new Error(
+          `SuiForge: advanceCheckpoint unverified — checkpoint ${beforeCp} -> ${status.checkpoint}; ` +
+            'refusing to report an advance that did not happen',
+        );
+      }
       this.logJournal(
         'advance',
         `advanceCheckpoint checkpoint=${status.checkpoint} timestampMs=${status.timestampMs}`,
@@ -4409,13 +5209,26 @@ export class Fork {
         { phase, _internal: INTERNAL },
       );
     } else {
+      const before = await this.status();
       await this.runBinaryCli([
         '--json',
         'advance-checkpoint',
-        '--rpc-addr',
-        this.rpcAddr(),
+        `--rpc-addr=${this.rpcAddr()}`,
       ]);
-      this.logJournal('advance', 'advanceCheckpoint', undefined, undefined, { phase, _internal: INTERNAL });
+      const after = await this.status();
+      if (!(after.checkpoint > before.checkpoint)) {
+        throw new Error(
+          `SuiForge: advanceCheckpoint unverified — checkpoint ${before.checkpoint} -> ${after.checkpoint}; ` +
+            'refusing to report an advance that did not happen',
+        );
+      }
+      this.logJournal(
+        'advance',
+        `advanceCheckpoint checkpoint=${after.checkpoint} timestampMs=${after.timestampMs}`,
+        undefined,
+        undefined,
+        { phase, _internal: INTERNAL },
+      );
     }
     } catch (err) {
       // As warp(): a checkpoint may have sealed before the failure
@@ -4440,8 +5253,7 @@ export class Fork {
     const stdout = await this.runBinaryCli([
       '--json',
       'status',
-      '--rpc-addr',
-      this.rpcAddr(),
+      `--rpc-addr=${this.rpcAddr()}`,
     ]);
     return parseStatus(stdout, this.rpcUrl);
   }
@@ -4474,6 +5286,7 @@ export class Fork {
     checkpoint: number;
     checkpointTimestampMs: number | null;
     consistentRange?: PinFreshness['consistentRange'];
+    allowAgedPin?: boolean;
   }> | null {
     return this.#pinInfo ? Object.freeze({ ...this.#pinInfo }) : null;
   }
@@ -4484,6 +5297,7 @@ export class Fork {
     checkpoint: number;
     checkpointTimestampMs?: number | null;
     consistentRange?: PinFreshness['consistentRange'];
+    allowAgedPin?: boolean;
   }): void {
     if (!Number.isSafeInteger(info.checkpoint) || info.checkpoint <= 0) return;
     this.#pinInfo = {
@@ -4502,6 +5316,12 @@ export class Fork {
             this.#pinInfo.consistentRange !== undefined
           ? { consistentRange: this.#pinInfo.consistentRange }
           : {}),
+      ...(info.allowAgedPin !== undefined
+        ? { allowAgedPin: info.allowAgedPin }
+        : this.#pinInfo?.checkpoint === info.checkpoint &&
+            this.#pinInfo.allowAgedPin !== undefined
+          ? { allowAgedPin: this.#pinInfo.allowAgedPin }
+          : {}),
     };
   }
 
@@ -4510,6 +5330,43 @@ export class Fork {
     return this.#seedVerification
       ? Object.freeze(this.#seedVerification.map((c) => Object.freeze({ ...c })))
       : null;
+  }
+
+  /**
+   * Record a seeded-address verification performed at fresh boot by
+   * another process (CLI `start` persists it in state.json; attach
+   * carries it into the run record). Shape-validated; malformed
+   * entries are dropped, never laundered into a clean check.
+   */
+  noteSeedVerification(
+    checks: readonly {
+      address: string;
+      empty: boolean;
+      unverifiable: boolean;
+      objects?: number | null;
+      balances?: number | null;
+      error?: string;
+      countVerified?: boolean;
+    }[],
+  ): void {
+    const clean: SeedAddressCheck[] = [];
+    for (const c of checks ?? []) {
+      try {
+        clean.push({
+          address: normalizeAddress(c.address),
+          empty: c.empty === true,
+          unverifiable: c.unverifiable === true,
+          objects: typeof c.objects === 'number' ? c.objects : null,
+          balances: typeof c.balances === 'number' ? c.balances : null,
+          ...(typeof c.error === 'string' ? { error: c.error } : {}),
+          countVerified: c.countVerified === true,
+        });
+      } catch {
+        /* malformed entry dropped */
+      }
+    }
+    this.#seedVerification = clean;
+    for (const c of clean) this.#knownSeededAddresses.add(c.address);
   }
 
   /** True when strict-seeds mode is on (opts/env): balance assertions
@@ -4586,6 +5443,8 @@ export class Fork {
       unseededReads: [...this.#unseededReads.values()].map((w) => ({ ...w })),
       dynamicFieldLimits: [...this.#dynamicFieldLimits.values()].map((w) => ({ ...w })),
       unknownSeedStatusReads: [...this.#unknownSeedStatusReads.values()].map((w) => ({ ...w })),
+      trackingFailures: [...this.#trackingFailures],
+      dynamicFieldEmptySeededParents: [...this.#dynamicFieldEmptySeededParents],
     });
     return Object.freeze({
       ...snap,
@@ -4597,8 +5456,39 @@ export class Fork {
       unseededReads: Object.freeze(snap.unseededReads.map((w) => Object.freeze({ ...w }))) as UnseededReadWarning[],
       dynamicFieldLimits: Object.freeze(snap.dynamicFieldLimits.map((w) => Object.freeze({ ...w }))) as DynamicFieldLimitHit[],
       unknownSeedStatusReads: Object.freeze(snap.unknownSeedStatusReads.map((w) => Object.freeze({ ...w }))) as UnknownSeedStatusRead[],
+      dynamicFieldEmptySeededParents: Object.freeze([...snap.dynamicFieldEmptySeededParents]) as string[],
+      caveats: Object.freeze([...snap.caveats]) as string[],
       warnings: Object.freeze([...snap.warnings]) as string[],
     });
+  }
+
+  /**
+   * 08L6: record that provenance tracking itself failed (a hook
+   * threw). Latched in stateCompleteness and journalled as
+   * 'tracking-failed' (stamp caps YELLOW) instead of silently
+   * under-reporting completeness. Never throws.
+   */
+  noteTrackingFailure(source: string, err?: unknown): void {
+    const detail =
+      `tracking-failed source=${String(source).replace(/\s+/g, ' ')}` +
+      (err !== undefined
+        ? ` error=${(err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 200)}`
+        : '');
+    if (!this.#trackingFailures.includes(detail)) {
+      this.#trackingFailures.push(detail);
+    }
+    try {
+      this.logJournal('tracking-failed', detail, undefined, undefined, {
+        _internal: INTERNAL,
+      });
+    } catch {
+      // Latch above is the record; journal failure cannot be journalled.
+    }
+  }
+
+  /** True once any provenance tracking hook has failed this run. */
+  get trackingFailed(): boolean {
+    return this.#trackingFailures.length > 0;
   }
 
   #recordUnseededRead(
@@ -4629,7 +5519,7 @@ export class Fork {
       `${id.address ? `address=${id.address} ` : ''}` +
       `${id.objectId ? `objectId=${id.objectId} ` : ''}` +
       `seedStatus=${seedStatus} — ${detail}`;
-    this.logJournal('unseeded-read', line);
+    this.logJournal('unseeded-read', line, undefined, undefined, { _internal: INTERNAL });
     if (warn) process.stderr.write(`WARNING: STATE_COMPLETENESS ${line}\n`);
   }
 
@@ -4710,7 +5600,29 @@ export class Fork {
     let n: string;
     try { n = normalizeAddress(parentId); } catch { return; }
     const seeded = this.isSeededObject(n);
-    if (seeded === true) return;
+    if (seeded === true) {
+      // Seeded parent, empty list: dynamic-field enumeration is
+      // local-writes-only, so this does NOT prove no mainnet children.
+      // Track + journal once per parent (stamp caps YELLOW).
+      if (!this.#dynamicFieldEmptySeededParents.has(n)) {
+        this.#dynamicFieldEmptySeededParents.add(n);
+        this.logJournal(
+          'dynamic-field-empty-seeded',
+          `dynamic-field-empty-seeded parent=${n} — seeded parent ` +
+            'enumerates no dynamic fields; enumeration is ' +
+            'local-writes-only, so empty does not prove no mainnet children',
+          undefined,
+          undefined,
+          { _internal: INTERNAL },
+        );
+        process.stderr.write(
+          `WARNING: STATE_COMPLETENESS dynamic-field enumeration of seeded ` +
+            `parent ${n} returned empty (local-writes-only; does not prove ` +
+            'no mainnet children)\n',
+        );
+      }
+      return;
+    }
     if (seeded === null) return this.#recordUnknownRead('dynamic-fields', { objectId: n });
     this.#recordUnseededRead(
       'dynamic-fields', { objectId: n }, 'unseeded',
@@ -4731,7 +5643,7 @@ export class Fork {
     });
     const line =
       `dynamic-field-limit kind=${kind} ${parent ? `parent=${parent} ` : ''}— ${detail}`;
-    this.logJournal('dynamic-field-limit', line);
+    this.logJournal('dynamic-field-limit', line, undefined, undefined, { _internal: INTERNAL });
     process.stderr.write(`WARNING: STATE_COMPLETENESS ${line}\n`);
   }
 
@@ -4746,9 +5658,13 @@ export class Fork {
     seedAddresses: readonly string[],
     opts?: { strict?: boolean },
   ): Promise<SeedAddressCheck[]> {
-    const core = coreOf(this.#client);
-    const checks: SeedAddressCheck[] = [];
-    for (const raw of seedAddresses) {
+    const core = coreOf(clientOfFork(this));
+    // Bounded concurrency (P-3): 2 RPCs/address strictly serially
+    // made large seed manifests a boot-time round-trip storm.
+    // Order preserved; per-address failure still captured, not thrown.
+    const checks: SeedAddressCheck[] = new Array(seedAddresses.length);
+    let nextCheck = 0;
+    const checkOne = async (raw: string): Promise<SeedAddressCheck> => {
       const address = normalizeAddress(raw);
       let objects: number | null = null;
       let balances: number | null = null;
@@ -4764,13 +5680,14 @@ export class Fork {
             : null;
           if (ownedRes?.hasNextPage) objects = Math.max(objects ?? 0, 1);
         }
+        const bounded = clientOfFork(this);
         const getAll =
           core?.listBalances ??
-          this.#client?.listBalances ??
+          bounded?.listBalances ??
           core?.getAllBalances ??
-          this.#client?.getAllBalances;
+          bounded?.getAllBalances;
         if (typeof getAll === 'function') {
-          const res: any = await getAll.call(core ?? this.#client, { address, owner: address, limit: 50, cursor: null });
+          const res: any = await getAll.call(core ?? bounded, { address, owner: address, limit: 50, cursor: null });
           balances = Array.isArray(res?.balances)
             ? res.balances.filter((b: any) => { try { return BigInt(b?.balance ?? 0) > 0n; } catch { return true; } }).length
             : null;
@@ -4781,8 +5698,16 @@ export class Fork {
       const empty = error === undefined && (objects ?? 0) === 0 && (balances ?? 0) === 0 &&
         (objects !== null || balances !== null);
       const unverifiable = error !== undefined || (objects === null && balances === null);
-      checks.push({ address, empty, unverifiable, objects, balances, ...(error ? { error } : {}) });
-    }
+      return { address, empty, unverifiable, objects, balances, countVerified: false, ...(error ? { error } : {}) };
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(8, seedAddresses.length) }, async () => {
+        while (nextCheck < seedAddresses.length) {
+          const i = nextCheck++;
+          checks[i] = await checkOne(seedAddresses[i] as string);
+        }
+      }),
+    );
     this.#seedVerification = checks;
     for (const c of checks) this.#knownSeededAddresses.add(c.address);
     const bad = checks.filter((c) => c.empty || c.unverifiable);
@@ -4814,11 +5739,11 @@ export class Fork {
         'it may legitimately hold nothing; seed-bounded reads of it ' +
         'prove nothing. Remedy: re-pin to a recent checkpoint or ' +
         'seed specific object IDs (seedObjects) instead of addresses';
-      this.logJournal('seed-check', detail);
+      this.logJournal('seed-check', detail, undefined, undefined, { _internal: INTERNAL });
       process.stderr.write(`WARNING: ${detail}\n`);
     }
     if (bad.length === 0 && checks.length > 0) {
-      this.logJournal('seed-check', `seed-check: ${checks.length} seeded address(es) enumerated non-empty`);
+      this.logJournal('seed-check', `seed-check: ${checks.length} seeded address(es) enumerated non-empty`, undefined, undefined, { _internal: INTERNAL });
     }
     if (opts?.strict && bad.length > 0) {
       throw new SeedIntegrityError(
@@ -4912,7 +5837,7 @@ export class Fork {
         `SuiForge: ownedObjects limit must be a positive integer, got ${JSON.stringify(opts.limit)}`,
       );
     }
-    const core = coreOf(this.#client);
+    const core = coreOf(clientOfFork(this));
     const res: any = await ownedObjectsPage(core, owner, {
       ...(opts?.type !== undefined ? { type: opts.type } : {}),
       limit: opts?.limit ?? 50,
@@ -4962,7 +5887,7 @@ export class Fork {
   balanceProxy(
     opts?: BalanceProxyOptions | Iterable<string>,
   ): BalanceProxy {
-    return new BalanceProxy(this.#client, opts);
+    return new BalanceProxy(clientOfFork(this), opts);
   }
 
   /**
@@ -5082,21 +6007,31 @@ export class Fork {
           `snapshot destination ${dest} already exists; refusing to reuse snapshot id ${id}`,
         );
       }
-      await cp(dataDir, staging, {
-        recursive: true,
-        dereference: false,
-        errorOnExist: true,
-        force: false,
-      });
+      await withTimeout(
+        cp(dataDir, staging, {
+          recursive: true,
+          dereference: false,
+          errorOnExist: true,
+          force: false,
+          mode: fsConstants.COPYFILE_FICLONE,
+        }),
+        600_000,
+        () => new ReadTimeoutError('snapshot copy', 600_000),
+      );
       await assertSafeTree(staging);
       await rename(staging, dest);
     } catch (err) {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
-      await this.restartEngine().catch(() => undefined);
+      const restarted = await this.restartEngine()
+        .then(() => true)
+        .catch(() => false);
       throw new Error(
-        `SuiForge: snapshot copy ${dataDir} -> ${dest} failed: ` +
-          `${err instanceof Error ? err.message : String(err)} ` +
-          '(engine restart attempted)',
+        snapshotFailureMessage({
+          dataDir,
+          dest,
+          cause: err instanceof Error ? err.message : String(err),
+          restarted,
+        }),
       );
     }
     // Taint before restart: the snapshot exists on disk even if the
@@ -5199,12 +6134,17 @@ export class Fork {
       assertSafeDir(snapRoot);
       await assertSafeTree(src);
       assertSafeDir(dataDir, { allowMissing: true });
-      await cp(src, staging, {
-        recursive: true,
-        dereference: false,
-        errorOnExist: true,
-        force: false,
-      });
+      await withTimeout(
+        cp(src, staging, {
+          recursive: true,
+          dereference: false,
+          errorOnExist: true,
+          force: false,
+          mode: fsConstants.COPYFILE_FICLONE,
+        }),
+        600_000,
+        () => new ReadTimeoutError('revert copy', 600_000),
+      );
       await assertSafeTree(staging);
       let movedAside = false;
       try {
@@ -5216,9 +6156,21 @@ export class Fork {
       try {
         await rename(staging, dataDir);
       } catch (err) {
-        // Put the original dataDir back before reporting failure.
-        if (movedAside) await rename(oldDir, dataDir).catch(() => undefined);
-        throw err;
+        // Put the original dataDir back before reporting failure —
+        // and record whether that restore actually worked. The old
+        // message claimed "original dataDir preserved" even when the
+        // restore failed and the tree was stranded at oldDir.
+        let restored: boolean | null = null;
+        if (movedAside) {
+          restored = await rename(oldDir, dataDir)
+            .then(() => true)
+            .catch(() => false);
+        }
+        const wrapped = new Error(
+          err instanceof Error ? err.message : String(err),
+        ) as Error & { revertState?: unknown };
+        wrapped.revertState = { movedAside, restored, oldDir };
+        throw wrapped;
       }
       if (movedAside) {
         // The swap already landed; a leftover old tree is clutter,
@@ -5232,11 +6184,20 @@ export class Fork {
       const restarted = await this.restartEngine()
         .then(() => true)
         .catch(() => false);
+      const rs = (
+        err as { revertState?: { movedAside: boolean; restored: boolean | null; oldDir: string } }
+      )?.revertState;
       throw new Error(
-        `SuiForge: revert to snapshot ${id} failed while replacing ` +
-          `${dataDir}: ${err instanceof Error ? err.message : String(err)}. ` +
-          `Snapshot preserved at ${src}; original dataDir preserved; ` +
-          (restarted ? 'engine restarted.' : 'engine restart also failed.'),
+        revertFailureMessage({
+          id,
+          dataDir,
+          src,
+          cause: err instanceof Error ? err.message : String(err),
+          movedAside: rs?.movedAside ?? false,
+          restored: rs?.restored ?? null,
+          oldDir: rs?.oldDir ?? oldDir,
+          restarted,
+        }),
       );
     }
     // Taint before restart: state already reverted even if the engine
@@ -5247,18 +6208,120 @@ export class Fork {
     await this.restartEngine();
   }
 
+  /** Snapshot ids currently retained (oldest first), [] when none.
+   *  Staging dirs are never listed. Owned engine only. */
+  async listSnapshots(): Promise<string[]> {
+    const { snapRoot } = this.snapshotPaths();
+    let entries: string[];
+    try {
+      entries = await readdir(snapRoot);
+    } catch {
+      return [];
+    }
+    const out: { id: string; mtimeMs: number }[] = [];
+    for (const id of entries) {
+      if (id.startsWith('.staging-')) continue;
+      try {
+        const st = await lstat(join(snapRoot, id));
+        if (st.isDirectory() && !st.isSymbolicLink()) out.push({ id, mtimeMs: st.mtimeMs });
+      } catch { /* vanished mid-list */ }
+    }
+    return out.sort((a, b) => a.mtimeMs - b.mtimeMs).map((e) => e.id);
+  }
+
+  /** Delete one retained snapshot. Refuses symlinked/planted entries
+   *  and invalid ids; missing id is an error (never silent). */
+  async deleteSnapshot(id: string): Promise<void> {
+    const { snapRoot } = this.snapshotPaths();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) || id.includes('..')) {
+      throw new Error(`SuiForge: invalid snapshot id ${JSON.stringify(id)}`);
+    }
+    const target = join(snapRoot, id);
+    if (dirname(target) !== snapRoot) {
+      throw new Error(`SuiForge: invalid snapshot id ${JSON.stringify(id)}`);
+    }
+    const st = await lstat(target).catch(() => null);
+    if (!st) throw new Error(`SuiForge: snapshot ${JSON.stringify(id)} not found under ${snapRoot}`);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`SuiForge: refusing to delete snapshot ${JSON.stringify(id)}: ${target} is not a real snapshot directory`);
+    }
+    assertSafeDir(snapRoot);
+    await rm(target, { recursive: true, force: false });
+    this.logJournal('snapshot-delete', `snapshot-delete ${id}`, undefined, undefined, { _internal: INTERNAL });
+  }
+
+  /** Bounded retention: delete all but the newest `keep` snapshots.
+   *  Returns the deleted ids. Default keep=0 deletes all. */
+  async pruneSnapshots(opts?: { keep?: number }): Promise<string[]> {
+    const keep = opts?.keep ?? 0;
+    if (!Number.isSafeInteger(keep) || keep < 0) {
+      throw new Error(`SuiForge: pruneSnapshots keep must be a non-negative integer, got ${JSON.stringify(opts?.keep)}`);
+    }
+    const ids = await this.listSnapshots();
+    const doomed = ids.slice(0, Math.max(0, ids.length - keep));
+    for (const id of doomed) await this.deleteSnapshot(id);
+    return doomed;
+  }
+
   /**
    * Close the fork. Owned mode stops the engine; attach mode is a no-op
    * (SuiForge never kills a fork it did not start). Idempotent.
    */
   async close(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed && !this.#closeError) return;
+    if (this.#closing) return this.#closing;
     this.closed = true;
-    this.logJournal(
-      'close',
-      this.engine ? 'close (stopping owned engine)' : 'close (attach mode, fork left running)',
-    );
-    if (this.engine) await this.engine.stop();
+    this.#closing = (async () => {
+      // 08 M1: never finalise/close over an in-flight timed-out
+      // submission silently — wait (bounded) for settlement so its
+      // journal/taint lands first; disclose if it never settles.
+      if (pendingSubmissionCount(this) > 0) {
+        const settled = await awaitPendingSubmissions(this, 120_000);
+        if (!settled) {
+          this.logJournal(
+            'close',
+            'close with timed-out submission STILL in flight after 120s — ' +
+              'record understates what may have executed',
+            undefined,
+            undefined,
+            { _internal: INTERNAL },
+          );
+          process.stderr.write(
+            'SuiForge: WARNING close() with a timed-out submission still ' +
+              'in flight; its outcome is not in the journal.\n',
+          );
+        }
+      }
+      this.logJournal(
+        'close',
+        this.engine ? 'close (stopping owned engine)' : 'close (attach mode, fork left running)',
+        undefined,
+        undefined,
+        { _internal: INTERNAL },
+      );
+      try {
+        if (this.engine) await this.engine.stop();
+        this.#closeError = null;
+      } catch (err) {
+        // Latch the FAILURE, not success: a second close() retries the
+        // stop instead of returning success while the owned engine
+        // may still be running.
+        this.#closeError =
+          err instanceof Error ? err : new Error(String(err));
+        this.logJournal(
+          'close',
+          `close FAILED (owned engine may still be running; close() is ` +
+            `retryable): ${this.#closeError.message}`,
+          undefined,
+          undefined,
+          { _internal: INTERNAL },
+        );
+        throw this.#closeError;
+      } finally {
+        this.#closing = null;
+      }
+    })();
+    return this.#closing;
   }
 
   // -- internals ------------------------------------------------------------
@@ -5278,17 +6341,34 @@ export class Fork {
   private async restartEngine(): Promise<void> {
     const engine = this.engine as Engine;
     const cfg = engine.config;
+    let swapped: Engine | null = null;
     if (cfg.seedAddresses?.length || cfg.seedObjects?.length) {
-      this.engine = new Engine({
+      swapped = new Engine({
         ...cfg,
         seedAddresses: undefined,
         seedObjects: undefined,
       });
-      // Snapshot/revert may hold the lifecycle lock across this
-      // restart; the replacement engine reenters that hold.
-      this.engine.inheritLifecycleHoldFrom(engine);
+      swapped.inheritLifecycleHoldFrom(engine);
+      this.engine = swapped;
+      // 08 L7: disclose the seedless swap (state.json seed lists are
+      // rewritten empty by the resumed engine) in the journal.
+      this.logJournal(
+        'restart',
+        'engine restarted seedless for snapshot/revert resume; ' +
+          'state.json seed lists rewritten empty (manifest in dataDir ' +
+          'still carries seed scope)',
+        undefined,
+        undefined,
+        { _internal: INTERNAL },
+      );
     }
-    await (this.engine as Engine).start();
+    try {
+      await (this.engine as Engine).start();
+    } catch (err) {
+      // Restore the seeded engine config so a retry is not seedless.
+      if (swapped) this.engine = engine;
+      throw err;
+    }
     this.recreateClient();
   }
 
@@ -5445,6 +6525,9 @@ function parseStatus(stdout: string, rpcUrl: string): ForkStatus {
     timestampMs: num('timestamp_ms', 'timestampMs'),
     forkedAtCheckpoint: num('forked_at_checkpoint', 'forkedAtCheckpoint'),
     rpcUrl,
+    ...((raw.network === 'mainnet' || raw.network === 'testnet' || raw.network === 'devnet')
+      ? { network: raw.network as Network }
+      : {}),
   };
   if (
     !Number.isSafeInteger(status.epoch) ||
@@ -5479,6 +6562,141 @@ function parseStatus(stdout: string, rpcUrl: string): ForkStatus {
  * Owned mode (no rpcUrl): constructs an Engine (dataDir default
  * '.suiforge/data') and starts it unless `start: false`.
  */
+/**
+ * Independent spot verification (01 F2): compare Clock 0x6 + seed
+ * objects (deterministic sample, cap 16) on the fork against upstream
+ * GraphQL object(atCheckpoint: pin) version+digest. Digest covers
+ * contents, so a match is byte-identity evidence for the sampled
+ * objects; it is not a proof for unsampled state. Outcomes:
+ * verified / mismatch (proven divergence) / unverified (upstream or
+ * fork read unavailable — disclosed, stamp YELLOW, never silent).
+ */
+export async function spotVerifyForkState(
+  fork: Fork,
+  checkpoint: number,
+  opts?: {
+    seedObjects?: readonly string[];
+    fetchFn?: typeof fetch;
+    graphqlUrl?: string;
+    timeoutMs?: number;
+  },
+): Promise<{ outcome: 'verified' | 'mismatch' | 'unverified'; detail: string; checked: string[] }> {
+  const timeoutMs = assertTimeoutMs(opts?.timeoutMs, 'timeoutMs', {
+    defaultMs: 10_000,
+  });
+  const network = assertNetwork(
+    (fork as { network?: unknown })?.network,
+    'fork network',
+  );
+  const graphqlUrl =
+    opts?.graphqlUrl !== undefined
+      ? assertGraphqlUrl(opts.graphqlUrl).url
+      : graphqlUrlForNetwork(network);
+  const ids = [
+    ...new Set([
+      '0x0000000000000000000000000000000000000000000000000000000000000006',
+      ...(opts?.seedObjects ?? []).map((id) => {
+        try { return normalizeAddress(id); } catch { return id; }
+      }),
+    ]),
+  ].slice(0, 17);
+  let forkObjects: Map<string, FetchedObject>;
+  try {
+    const { objects, missing } = await fetchObjects(fork, ids);
+    if (missing.length > 0) {
+      return {
+        outcome: 'unverified',
+        detail:
+          `state spot-verification unverified: ${missing.length} sampled ` +
+          'object(s) not readable on fork',
+        checked: [],
+      };
+    }
+    forkObjects = objects;
+  } catch (err) {
+    return {
+      outcome: 'unverified',
+      detail:
+        'state spot-verification unverified: fork read failed (' +
+        `${err instanceof Error ? err.message : String(err)})`,
+      checked: [],
+    };
+  }
+  const fetchFn = opts?.fetchFn ?? fetch;
+  const checked: string[] = [];
+  for (const id of ids) {
+    const obj = [...forkObjects.values()].find(
+      (o) => normalizeAddress(o.objectId) === normalizeAddress(id),
+    );
+    if (!obj) continue;
+    let body: any;
+    try {
+      body = await withTimeout(
+        (async () => {
+          const res = await fetchFn(graphqlUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+            body: JSON.stringify({
+              query: `query { object(address: "${normalizeAddress(id)}", atCheckpoint: ${checkpoint}) { version digest } }`,
+            }),
+          });
+          return res.json();
+        })(),
+        timeoutMs,
+        () => new ReadTimeoutError('spot-verification GraphQL fetch', timeoutMs),
+      );
+    } catch (err) {
+      return {
+        outcome: 'unverified',
+        detail:
+          'state spot-verification unverified: upstream GraphQL ' +
+          `unreachable (${err instanceof Error ? err.message : String(err)}); ` +
+          'G2 exactness is engine-asserted for this run',
+        checked,
+      };
+    }
+    const upstream = body?.data?.object;
+    if (!upstream) {
+      return {
+        outcome: 'unverified',
+        detail:
+          `state spot-verification unverified: upstream has no object ${id} ` +
+          `at checkpoint ${checkpoint}`,
+        checked,
+      };
+    }
+    checked.push(normalizeAddress(id));
+    if (
+      String(obj.version) !== String(upstream.version) ||
+      obj.digest !== String(upstream.digest)
+    ) {
+      return {
+        outcome: 'mismatch',
+        detail:
+          `object ${id} fork version/digest ${obj.version}/${obj.digest} != ` +
+          `upstream at pin ${upstream.version}/${upstream.digest}`,
+        checked,
+      };
+    }
+  }
+  if (checked.length === 0) {
+    return {
+      outcome: 'unverified',
+      detail: 'state spot-verification unverified: no sampled objects checked',
+      checked,
+    };
+  }
+  return {
+    outcome: 'verified',
+    detail:
+      `state spot-verified vs upstream GraphQL at pin ${checkpoint}: ` +
+      `${checked.length} object(s) version+digest match (Clock + seed sample)`,
+    checked,
+  };
+}
+
 export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
   // Network enum first: a typo'd network must fail before a client or
   // engine exists, never boot/report as some other chain.
@@ -5507,6 +6725,14 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       allowZeroDisable: true,
     });
   }
+  if (opts.readTimeoutMs !== undefined) {
+    assertTimeoutMs(opts.readTimeoutMs, 'readTimeoutMs', {
+      defaultMs: DEFAULT_READ_TIMEOUT_MS,
+    });
+  }
+  if (opts.spotVerifyGraphqlUrl !== undefined) {
+    assertGraphqlUrl(opts.spotVerifyGraphqlUrl);
+  }
   if (opts.rpcUrl !== undefined) {
     assertLoopbackRpc(opts.rpcUrl);
     // Boot timeout is a boot-time property, like seeds: refusing
@@ -5522,6 +6748,13 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     // Attach cannot change a running fork's seed manifest (seeds are a
     // boot-time property). Silently ignoring requested seeds made
     // reports claim a manifest the fork never had — refuse loudly.
+    if (opts.port !== undefined || opts.stateDir !== undefined) {
+      throw new Error(
+        'SuiForge: port/stateDir cannot be applied when attaching to ' +
+          'a running fork (rpcUrl set) — the running fork already has ' +
+          'both. Omit them to attach, or drop rpcUrl for owned mode.',
+      );
+    }
     const requestedSeeds =
       (opts.seedAddresses?.length ?? 0) +
       (opts.seedObjects?.length ?? 0) +
@@ -5541,13 +6774,65 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       treasuryCapId: opts.treasuryCapId,
       strictSeeds: opts.strictSeeds,
       executeTimeoutMs: opts.executeTimeoutMs,
+      readTimeoutMs: opts.readTimeoutMs,
+      allowSignedViaCustomClient: opts.allowSignedViaCustomClient,
       network,
       binaryPath: opts.binaryPath,
       binarySource: opts.binarySource,
       binarySha256: opts.binarySha256,
     });
-    fork.logJournal('attach', `attach rpcUrl=${opts.rpcUrl} network=${network}`);
-    fork.logJournal('attach', `attach rpcUrl=${fork.rpcUrl}`);
+    // Asserted checkpoint/network verified, not journalled as fact.
+    let identityNote = 'identity not asserted';
+    if (opts.attachIdentityVerified === true) {
+      identityNote = 'checkpoint/network/manifest verified by caller (state identity)';
+    } else if (opts.checkpoint !== undefined || opts.network !== undefined) {
+      const status = await fork.status().catch(() => null);
+      if (opts.checkpoint !== undefined) {
+        if (!status) {
+          throw new Error(
+            `SuiForge: attach checkpoint ${opts.checkpoint} cannot be ` +
+              `verified: fork at ${fork.rpcUrl} did not answer status. ` +
+              'Refusing to assert the pin — start the fork or attach ' +
+              'without checkpoint.',
+          );
+        }
+        if (status.forkedAtCheckpoint !== opts.checkpoint) {
+          throw new Error(
+            `SuiForge: attach checkpoint mismatch: requested ` +
+              `${opts.checkpoint}, running fork is pinned at ` +
+              `${status.forkedAtCheckpoint}.`,
+          );
+        }
+        identityNote = `checkpoint ${opts.checkpoint} verified against running fork`;
+        fork.notePinInfo({ checkpoint: opts.checkpoint });
+      }
+      if (opts.network !== undefined) {
+        if (status?.network !== undefined) {
+          if (status.network !== network) {
+            throw new Error(
+              `SuiForge: attach network mismatch: requested ${network}, ` +
+                `running fork reports ${status.network}.`,
+            );
+          }
+          identityNote += '; network verified against running fork';
+        } else {
+          identityNote += '; network declared-unverified (status reports no network)';
+          process.stderr.write(
+            `WARNING: attach network ${network} is declared, not verified ` +
+              '(engine status reports no network identity)\n',
+          );
+        }
+      }
+    }
+    fork.logJournal(
+      'attach',
+      `attach rpcUrl=${opts.rpcUrl} network=${network}` +
+        (opts.checkpoint !== undefined ? ` checkpoint=${opts.checkpoint}` : '') +
+        ` (${identityNote})`,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
+    );
     return fork;
   }
 
@@ -5566,7 +6851,7 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
   ) {
     pinFreshness = await checkPinFreshness(opts.checkpoint, {
       network,
-      probeAddress: (opts.seedAddresses as string[])[0],
+      probeAddresses: opts.seedAddresses ?? [],
       fetchFn: opts.pinPreflightFetchFn,
     });
     if (pinFreshness.consistentRange === 'out' && opts.allowAgedPin !== true) {
@@ -5591,11 +6876,25 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     }
   }
 
+  const stateDir =
+    opts.stateDir ??
+    (process.env.SUIFORGE_STATE_DIR?.trim()
+      ? process.env.SUIFORGE_STATE_DIR
+      : undefined);
+  // Parallel lanes by default: an explicit stateDir with no port
+  // (and no $SUIFORGE_PORT) auto-allocates instead of colliding on
+  // 9000. Allocate here so fork.rpcUrl is real before start.
+  const port =
+    opts.port ??
+    (stateDir !== undefined && !process.env.SUIFORGE_PORT?.trim()
+      ? 'auto'
+      : undefined);
   const engine = new Engine({
     network,
     checkpoint: opts.checkpoint,
-    port: opts.port,
-    dataDir: opts.dataDir ?? '.suiforge/data',
+    port: port === 'auto' || port === 0 ? await allocateFreePort() : port,
+    dataDir: opts.dataDir ?? (stateDir ? join(stateDir, 'data') : '.suiforge/data'),
+    stateDir,
     seedAddresses: opts.seedAddresses,
     seedObjects: opts.seedObjects,
     binaryPath: opts.binaryPath,
@@ -5616,6 +6915,8 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     seedObjects: opts.seedObjects ?? [],
     strictSeeds: opts.strictSeeds,
     executeTimeoutMs: opts.executeTimeoutMs,
+    readTimeoutMs: opts.readTimeoutMs,
+    allowSignedViaCustomClient: opts.allowSignedViaCustomClient,
     network,
     binaryPath: opts.binaryPath,
     binarySource: opts.binarySource,
@@ -5626,7 +6927,21 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       checkpoint: pinFreshness.checkpoint,
       checkpointTimestampMs: pinFreshness.checkpointTimestampMs,
       consistentRange: pinFreshness.consistentRange,
+      allowAgedPin: opts.allowAgedPin === true,
     });
+    fork.logJournal(
+      'pin-freshness',
+      `pin-freshness checkpoint=${pinFreshness.checkpoint} ` +
+        `consistentRange=${pinFreshness.consistentRange}` +
+        (opts.allowAgedPin === true ? ' allowAgedPin=true' : '') +
+        (pinFreshness.endpointAsserted
+          ? ` endpointAsserted=${pinFreshness.graphqlUrl}`
+          : '') +
+        (pinFreshness.detail ? ` — ${pinFreshness.detail}` : ''),
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
+    );
   }
   if (opts.start !== false) {
     const status = await engine.start();
@@ -5651,7 +6966,14 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
           opts.expectedSeedObjects,
         );
       } catch (err) {
-        await engine.stop().catch(() => undefined);
+        const stopped = await engine.stop().then(() => true).catch(() => false);
+        if (!stopped) {
+          const base = err instanceof Error ? err : new Error(String(err));
+          base.message +=
+            ' (WARNING: stopping the fork after this failure also failed — ' +
+            'it may still be running; state.json is the handle, run `suiforge stop`)';
+          throw base;
+        }
         throw err;
       }
     }
@@ -5661,17 +6983,58 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
           strict: opts.strictSeeds === true || process.env.SUIFORGE_STRICT_SEEDS === '1',
         });
       } catch (err) {
-        await engine.stop().catch(() => undefined);
+        const stopped = await engine.stop().then(() => true).catch(() => false);
+        if (!stopped) {
+          const base = err instanceof Error ? err : new Error(String(err));
+          base.message +=
+            ' (WARNING: stopping the fork after this failure also failed — ' +
+            'it may still be running; state.json is the handle, run `suiforge stop`)';
+          throw base;
+        }
         throw err;
+      }
+    }
+    // 01 F2: default independent spot verification vs upstream at pin.
+    if (status.resumed !== true) {
+      if (opts.spotVerify === false) {
+        fork.noteStateVerification(
+          'unverified',
+          'state spot-verification skipped (spotVerify:false) — G2 ' +
+            'exactness is engine-asserted, not independently verified',
+          INTERNAL,
+        );
+      } else {
+        const spot = await spotVerifyForkState(fork, status.forkedAtCheckpoint, {
+          seedObjects: opts.seedObjects ?? [],
+          fetchFn: opts.spotVerifyFetchFn,
+          graphqlUrl: opts.spotVerifyGraphqlUrl,
+        });
+        if (spot.outcome === 'mismatch') {
+          await engine.stop().catch(() => undefined);
+          throw new Error(
+            'SuiForge: state spot-verification MISMATCH at pin ' +
+              `${status.forkedAtCheckpoint}: ${spot.detail}. The fork ` +
+              'state does not match upstream at the pin; refusing to ' +
+              'hand back a fork whose starting state is not the pin.',
+          );
+        }
+        fork.noteStateVerification(
+          spot.outcome === 'verified' ? 'verified' : 'unverified',
+          spot.detail,
+          INTERNAL,
+        );
       }
     }
     fork.logJournal(
       'create',
       `create rpcUrl=${engine.rpcUrl} network=${network} checkpoint=${status.checkpoint} ` +
         `forkedAtCheckpoint=${status.forkedAtCheckpoint} epoch=${status.epoch}`,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
     );
   } else {
-    fork.logJournal('create', `create rpcUrl=${engine.rpcUrl} network=${network} (engine not started)`);
+    fork.logJournal('create', `create rpcUrl=${engine.rpcUrl} network=${network} (engine not started)`, undefined, undefined, { _internal: INTERNAL });
   }
   return fork;
 }

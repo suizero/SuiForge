@@ -34,6 +34,8 @@
 // string inputs are parsed exactly; grouping is done by string surgery,
 // never via Number, so >2^53 MIST values render digit-for-digit.
 
+import { sanitizeTerminalText } from '../markdown.js';
+
 export interface TraceOptions {
   /** Show full addresses/object ids instead of 0x1234…cdef shortening. */
   fullIds?: boolean;
@@ -157,7 +159,13 @@ function safeJsonValue(v: unknown, seen = new WeakSet<object>()): unknown {
     if (seen.has(v)) return '<cycle>';
     seen.add(v);
     const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v)) out[k] = safeJsonValue(val, seen);
+    for (const [k, val] of Object.entries(v)) {
+      // defineProperty: a '__proto__' key must land as data, not set
+      // the copy's prototype and vanish from the rendered trace.
+      Object.defineProperty(out, k, {
+        value: safeJsonValue(val, seen), enumerable: true, writable: true, configurable: true,
+      });
+    }
     return out;
   }
   return v;
@@ -190,7 +198,11 @@ function unwrapProtoValue(v: unknown): unknown {
   }
   if (isObj(v.fields)) {
     const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v.fields)) out[k] = unwrapProtoValue(val);
+    for (const [k, val] of Object.entries(v.fields)) {
+      Object.defineProperty(out, k, {
+        value: unwrapProtoValue(val), enumerable: true, writable: true, configurable: true,
+      });
+    }
     return out;
   }
   return undefined;
@@ -1193,7 +1205,9 @@ export function formatTrace(result: unknown, opts: TraceOptions = {}): string {
     if (hidden > 0) lines.push(`  … and ${hidden} more`);
   }
 
-  return lines.join('\n');
+  // Terminal safety (04 L5): abort/event strings are attacker-
+  // influenced; strip ANSI/control/bidi spoofing and cap line length.
+  return sanitizeTerminalText(lines.join('\n'));
 }
 
 // ---------------------------------------------------------------------------

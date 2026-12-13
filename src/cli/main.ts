@@ -1,8 +1,8 @@
 /**
  * suiforge CLI.
  *
- * Commands: init, start, stop, status, warp, advance, test, run, report,
- * doctor, engine pull|status. Global --json on every command (stdout stays
+ * Commands: init, start, stop, status, warp, advance, test, run, publish,
+ * report, verify, doctor, engine pull|status. Global --json on every command (stdout stays
  * machine-parseable; the fidelity banner moves to stderr in JSON mode).
  *
  * Exit codes: 0 ok · 1 test/script failure · 2 usage (incl. bad config)
@@ -16,7 +16,6 @@ import {
   existsSync,
   lstatSync,
   readdirSync,
-  readFileSync,
   realpathSync,
   statSync,
 } from 'node:fs';
@@ -66,11 +65,12 @@ import {
   assertSafeDir,
   assertSafeLeaf,
   ensureSafeDir,
+  readCappedRegularFileSync,
   safeWriteFileSync,
   SafeWriteError,
 } from '../fs/safe-write.js';
 
-export const VERSION = '0.1.5';
+export const VERSION = '0.1.6';
 
 export const FIDELITY_BANNER =
   'Exact state, exact execution — not exact network, time, randomness, or economics.';
@@ -99,6 +99,8 @@ export interface MainOptions {
 interface Ctx {
   cwd: string;
   json: boolean;
+  stateDirOverride?: string;
+  portOverride?: number | 'auto';
   out: (s: string) => void;
   err: (s: string) => void;
   env: NodeJS.ProcessEnv;
@@ -119,14 +121,24 @@ Commands:
   status                fork status (exit 3 when not running)
   warp <seconds>        advance fork clock
   advance               advance one checkpoint
-  test [dir] [--no-isolation]
-                        run *.fork.js tests (default: tests/ or .)
+  test [dir] [--no-isolation] [--test-timeout-ms N]
+                        run *.fork.js tests (default: tests/ or .);
+                        isolation snapshot failure fails the test
+                        without running it (attached forks warn);
+                        per-test timeout default 600000ms, 0 disables
   publish <dir> --as <addr>
                         publish a Move package onto the fork (never mainnet)
   run <file>            run a module: export default async (fork) => {}
   report [--out <file>] regenerate Markdown report from latest run
                         (--out - prints to stdout)
   doctor                check node, engine binary, config, port
+  reset [--delete]      archive data+snapshots aside (or delete with
+                        --delete) so the next start re-forks fresh
+  clean [--keep-runs N] prune snapshots, old runs (default keep 20),
+                        engine.log rotation; fork must be stopped
+  Parallel lanes: --state-dir <dir> (or SUIFORGE_STATE_DIR) isolates
+  state; with no explicit port it auto-allocates a free port.
+  --port <n|auto> / SUIFORGE_PORT overrides the config port.
   engine pull           download the pinned sui-fork engine
   engine status         engine binary + pin status
   verify <bundle.json> [--allow-unsigned]
@@ -165,7 +177,7 @@ function parseArgs(
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
-      const kind = spec[name];
+      const kind = Object.hasOwn(spec, name) ? spec[name] : undefined;
       if (!kind) throw usage(`suiforge ${cmd}: unknown option --${name}\n\n${USAGE}`);
       if (kind === 'bool') {
         if (eq !== -1) throw usage(`suiforge ${cmd}: --${name} takes no value`);
@@ -174,7 +186,7 @@ function parseArgs(
         // A repeated value flag silently taking the last value is how
         // `--port 9000 --port 1` boots somewhere nobody asked for;
         // publish --as already refuses duplicates — match it.
-        if (name in flags) {
+        if (Object.hasOwn(flags, name)) {
           throw usage(`suiforge ${cmd}: --${name} given more than once`);
         }
         if (eq !== -1) {
@@ -216,9 +228,21 @@ function intFlag(value: string | boolean | undefined, name: string): number | un
 // ---------------------------------------------------------------- output
 
 /** Human lines to stdout, or one JSON object when --json. */
+/**
+ * Strip terminal control sequences from human output: config/state
+ * values (network, rpcUrl, paths) must not clear lines or forge log
+ * entries. JSON mode is safe by construction; human keeps \n/\t.
+ */
+export function sanitizeTerminal(text: string): string {
+  return String(text).replace(
+    /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g,
+    '?',
+  );
+}
+
 function emit(ctx: Ctx, human: string[], jsonObj: Record<string, unknown>): void {
   if (ctx.json) ctx.out(JSON.stringify({ ok: true, ...jsonObj }, null, 2));
-  else for (const line of human) ctx.out(line);
+  else for (const line of human) ctx.out(sanitizeTerminal(line));
 }
 
 function banner(ctx: Ctx): void {
@@ -269,10 +293,15 @@ function engineConfig(
 ) {
   const c = loaded.config;
   return {
-    network: c.network,
+    // Config network is a raw string; semantic validation gates
+    // start/test/run/publish, while stop/status/doctor must tolerate
+    // an invalid value — pass undefined (engine default) there rather
+    // than laundering an unchecked string into the typed config.
+    network: isNetwork(c.network) ? c.network : undefined,
     checkpoint: c.checkpoint,
-    port: c.port,
+    port: loaded.port,
     dataDir: loaded.dataDir,
+    stateDir: loaded.stateDir,
     seedAddresses: c.seedAddresses,
     seedObjects: c.seedObjects,
     ...(c.startTimeoutMs !== undefined ? { startTimeoutMs: c.startTimeoutMs } : {}),
@@ -282,6 +311,61 @@ function engineConfig(
     binaryPath: binary?.path,
     binarySource: binary?.source,
   };
+}
+
+function parsePortValue(raw: string, label: string): number | 'auto' {
+  const v = raw.trim().toLowerCase();
+  if (v === 'auto' || v === '0') return 'auto';
+  if (!/^\d+$/.test(v)) throw usage(`${label} must be an integer 1-65535 or 'auto', got ${raw}`);
+  const n = Number(v);
+  if (n < 1 || n > 65535) throw usage(`${label} must be 1-65535 or 'auto', got ${raw}`);
+  return n;
+}
+
+function applyLaneFlags(ctx: Ctx, flags: Record<string, string | boolean>): void {
+  if (typeof flags['state-dir'] === 'string') ctx.stateDirOverride = flags['state-dir'];
+  if (typeof flags.port === 'string') ctx.portOverride = parsePortValue(flags.port, '--port');
+}
+
+/**
+ * Load config honouring --state-dir/$SUIFORGE_STATE_DIR and
+ * --port/$SUIFORGE_PORT. Parallel lanes: an explicit state dir with
+ * no explicit port auto-allocates (never collides on 9000); a
+ * recorded state.json rpcUrl port is reused so stop/status/test
+ * find the lane's running fork (freshAuto forces re-allocation).
+ */
+function loadCtx(ctx: Ctx, opts: { freshAuto?: boolean } = {}): LoadedConfig {
+  const stateDirOverride =
+    ctx.stateDirOverride ??
+    (ctx.env.SUIFORGE_STATE_DIR?.trim() ? ctx.env.SUIFORGE_STATE_DIR : undefined);
+  const loaded = loadConfig(ctx.cwd, stateDirOverride);
+  let port: number | 'auto' =
+    ctx.portOverride ??
+    (ctx.env.SUIFORGE_PORT?.trim()
+      ? parsePortValue(ctx.env.SUIFORGE_PORT, 'SUIFORGE_PORT')
+      : loaded.stateDirExplicit && !loaded.portExplicit
+        ? 'auto'
+        : loaded.config.port);
+  if (port === 'auto' && !opts.freshAuto) {
+    try {
+      const st = lstatSync(join(loaded.stateDir, 'state.json'));
+      if (st.isFile() && !st.isSymbolicLink() && st.size <= 1024 * 1024) {
+        // Capped, symlink-refusing read (lane B rail), not raw fs.
+        const state = JSON.parse(
+          readCappedRegularFileSync(join(loaded.stateDir, 'state.json'), 1024 * 1024, {
+            label: 'state.json',
+            refuseSymlink: true,
+          }),
+        );
+        const m = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):(\d{1,5})$/.exec(
+          typeof state?.rpcUrl === 'string' ? state.rpcUrl : '',
+        );
+        if (m && Number(m[1]) >= 1 && Number(m[1]) <= 65535) port = Number(m[1]);
+      }
+    } catch { /* no recorded fork: stay auto */ }
+  }
+  loaded.port = port;
+  return loaded;
 }
 
 async function makeEngine(
@@ -537,6 +621,9 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
   ensureLayout({
     config: cfg,
     configPath: null,
+    port: cfg.port,
+    stateDirExplicit: false,
+    portExplicit: true,
     stateDir,
     dataDir: join(stateDir, 'data'),
     runsDir: join(stateDir, 'runs'),
@@ -554,7 +641,7 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
     });
   }
 
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
 
   // A runnable smoke test, only when the project has no tests/ yet.
   let example: string | null = null;
@@ -590,9 +677,10 @@ async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'start');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'start');
   if (positionals.length) throw usage(`suiforge start: unexpected argument ${positionals[0]}`);
-  const loaded = loadConfig(ctx.cwd);
+  applyLaneFlags(ctx, flags);
+  const loaded = loadCtx(ctx, { freshAuto: ctx.portOverride === 'auto' });
   assertValidConfig(loaded.config, loaded.configPath, ctx);
   ensureLayout(loaded);
   const { engine, binary, readState } = await makeEngine(ctx, loaded, { requireBinary: true });
@@ -616,27 +704,187 @@ async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
       liveForkedAtCheckpoint: live?.forkedAtCheckpoint,
       warnUnknown: UNKNOWN_MANIFEST_WARNING,
     });
+    // Surface a recorded bad seed verification instead of blessing it.
+    try {
+      const st = readState(loaded.stateDir);
+      if (Array.isArray(st?.seedVerification)) {
+        for (const c of st.seedVerification as Array<Record<string, unknown>>) {
+          if (c.empty === true || c.unverifiable === true) {
+            ctx.err(
+              `WARNING: seeded address ${String(c.address)} enumerated ` +
+                `${c.empty === true ? 'EMPTY' : 'unverifiable'} at fresh boot ` +
+                '(recorded in state.json); seed-bounded reads may be misleading',
+            );
+          }
+        }
+      }
+      if (st?.pinConsistentRange === 'out' || st?.pinConsistentRange === 'unknown') {
+        ctx.err(
+          `WARNING: pin-freshness verdict at boot was ` +
+            `${String(st.pinConsistentRange)} (recorded in state.json); ` +
+            'seeded addresses may have seeded EMPTY',
+        );
+      }
+    } catch { /* identity already verified above */ }
+  }
+  // Pin-freshness preflight (High 3): an aged pin's address seeding
+  // silently seeds EMPTY (consistent-range). The SDK owned path probes
+  // before boot; CLI start must not bypass it. Aged-out = refuse
+  // (exit 4) unless SUIFORGE_ALLOW_AGED_PIN=1, which is loud and
+  // recorded. SUIFORGE_PIN_PREFLIGHT=0 skips the probe, also loud.
+  const cfg = loaded.config;
+  const allowAgedPin = ctx.env.SUIFORGE_ALLOW_AGED_PIN === '1';
+  const preflightOff = ['0', 'off', 'false'].includes(
+    (ctx.env.SUIFORGE_PIN_PREFLIGHT ?? '').trim().toLowerCase(),
+  );
+  const strictSeeds = ctx.env.SUIFORGE_STRICT_SEEDS === '1';
+  let pinFreshness: {
+    consistentRange: 'in' | 'out' | 'unknown';
+    detail: string | null;
+  } | null = null;
+  if (
+    !alreadyRunning &&
+    cfg.checkpoint !== null &&
+    cfg.seedAddresses.length > 0
+  ) {
+    if (preflightOff) {
+      pinFreshness = {
+        consistentRange: 'unknown',
+        detail: 'pin preflight disabled via SUIFORGE_PIN_PREFLIGHT',
+      };
+      ctx.err(
+        'WARNING: pin-freshness preflight disabled ' +
+          '(SUIFORGE_PIN_PREFLIGHT) — an aged pin may seed addresses EMPTY',
+      );
+    } else {
+      const sdk = await loadSdk();
+      if (sdk.checkPinFreshness) {
+        pinFreshness = await sdk.checkPinFreshness(cfg.checkpoint as number, {
+          network: isNetwork(cfg.network) ? cfg.network : undefined,
+          probeAddresses: cfg.seedAddresses,
+          // Archive-provider override; validated https/loopback inside
+          // checkPinFreshness, verdict marked endpoint-asserted.
+          ...(ctx.env.SUIFORGE_GRAPHQL_URL
+            ? {
+                graphqlUrl: ctx.env.SUIFORGE_GRAPHQL_URL,
+                // Explicit operator env override is the opt-in for a
+                // loopback http archive; verdict stays endpoint-asserted.
+                allowLoopbackGraphql: true,
+              }
+            : {}),
+        });
+        if (pinFreshness.consistentRange === 'out' && !allowAgedPin) {
+          throw new CliError(
+            `SuiForge: checkpoint ${cfg.checkpoint} is outside the ` +
+              `${cfg.network} GraphQL consistent range — address seeding ` +
+              'would silently seed EMPTY. Re-pin to a recent checkpoint, ' +
+              'seed object IDs instead, or set SUIFORGE_ALLOW_AGED_PIN=1 ' +
+              'to boot anyway (recorded, stamp capped). ' +
+              (pinFreshness.detail ?? ''),
+            EXIT.SEED_ABORT,
+          );
+        }
+        if (pinFreshness.consistentRange !== 'in') {
+          ctx.err(
+            `WARNING: pin-freshness consistentRange=` +
+              `${pinFreshness.consistentRange} for checkpoint ` +
+              `${cfg.checkpoint}${allowAgedPin ? ' (SUIFORGE_ALLOW_AGED_PIN=1)' : ''}` +
+              ' — seeded addresses may enumerate EMPTY; verdict recorded ' +
+              'in state.json and the run record',
+          );
+        }
+      }
+    }
   }
   const s = await engine.start(); // seed failures classify to exit 4
-  // Seed integrity on a FRESH boot (Wave 9): seeded objects must be
-  // present in actual fork state, not merely claimed by the manifest.
+  // Seed integrity on a FRESH boot: seeded objects present AND seeded
+  // addresses enumerated (empty/unverifiable loud; strict = refuse).
   // Adopted/resumed forks are exempt — they may legitimately have
-  // consumed seeded objects since boot. Failure stops the fork we
-  // just spawned and exits 4; partial state is never reported ready.
-  if (s.resumed !== true && loaded.config.seedObjects.length > 0) {
+  // consumed seeded state since boot.
+  let seedVerification: readonly {
+    address: string;
+    empty: boolean;
+    unverifiable: boolean;
+  }[] | null = null;
+  if (
+    s.resumed !== true &&
+    (cfg.seedObjects.length > 0 || cfg.seedAddresses.length > 0)
+  ) {
     try {
       const sdk = await loadSdk();
       const fork = await sdk.createFork({
         rpcUrl: engine.rpcUrl,
+        network: isNetwork(cfg.network) ? cfg.network : undefined,
+        ...(cfg.checkpoint != null ? { checkpoint: cfg.checkpoint } : {}),
+        attachIdentityVerified: true,
         binaryPath: binary?.path,
         binarySource: binary?.source,
       });
-      await fork.verifySeedObjects(loaded.config.seedObjects);
+      if (cfg.seedObjects.length > 0) {
+        await fork.verifySeedObjects(cfg.seedObjects);
+      }
+      if (cfg.seedAddresses.length > 0) {
+        if (!fork.checkSeededAddresses) {
+          throw new Error(
+            'SDK fork does not expose checkSeededAddresses; refusing to ' +
+              'report seeded addresses as verified',
+          );
+        }
+        seedVerification = await fork.checkSeededAddresses(
+          cfg.seedAddresses,
+          { strict: strictSeeds },
+        );
+      }
     } catch (err) {
-      await engine.stop().catch(() => undefined);
+      const stopped = await engine.stop()
+        .then(() => true)
+        .catch(() => false);
+      const msg = err instanceof Error ? err.message : String(err);
+      const orphan = stopped
+        ? ''
+        : ' (WARNING: stopping the fork also failed — it may still be ' +
+          'running; state.json is the handle, run `suiforge stop`)';
+      const name = (err as Error)?.name ?? '';
+      const code = (err as { code?: unknown })?.code;
+      const seedClass =
+        name === 'SeedIntegrityError' ||
+        name === 'PinAgedOutError' ||
+        code === 'seed-integrity';
       throw new CliError(
-        err instanceof Error ? err.message : String(err),
-        EXIT.SEED_ABORT,
+        msg + orphan,
+        seedClass ? EXIT.SEED_ABORT : EXIT.INFRA,
+      );
+    }
+    // Persist boot verdicts into belonging state.json for attach.
+    try {
+      const st = readState(loaded.stateDir);
+      if (
+        st &&
+        stateBelongsToFork(st, {
+          forkedAtCheckpoint: s.forkedAtCheckpoint,
+          rpcUrl: engine.rpcUrl,
+          dataDir: loaded.dataDir,
+        })
+      ) {
+        safeWriteFileSync(
+          join(loaded.stateDir, 'state.json'),
+          JSON.stringify(
+            {
+              ...st,
+              seedVerification,
+              pinConsistentRange: pinFreshness?.consistentRange ?? null,
+              allowAgedPin: allowAgedPin ? true : null,
+            },
+            null,
+            2,
+          ) + '\n',
+          { mode: 'atomic', anchor: loaded.stateDir },
+        );
+      }
+    } catch (err) {
+      ctx.err(
+        `WARNING: could not record seed verification in state.json: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -656,6 +904,9 @@ async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
       network: loaded.config.network,
       alreadyRunning,
       seedManifestVerified: actualManifest !== null,
+      seedVerification,
+      pinFreshness,
+      allowAgedPin,
       fidelity: FIDELITY_BANNER,
       status: s,
     },
@@ -664,7 +915,8 @@ async function cmdStart(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdStop(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'stop');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'stop');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge stop: unexpected argument ${positionals[0]}`);
   // Stop must never be trapped (GAP 8): even a config edited into an
   // unparseable state after start (e.g. checkpoint = 0, now a parse
@@ -673,17 +925,22 @@ async function cmdStop(ctx: Ctx, args: string[]): Promise<number> {
   // dataDir check does not need the config's port/checkpoint.
   let loaded: LoadedConfig;
   try {
-    loaded = loadConfig(ctx.cwd);
+    loaded = loadCtx(ctx);
   } catch (err) {
     if (!(err instanceof ConfigError)) throw err;
     ctx.err(
       `suiforge: warning: suiforge.toml is invalid (${err.message}); ` +
         'stopping via recorded state anyway',
     );
-    const stateDir = join(ctx.cwd, '.suiforge');
+    const stateDir = ctx.stateDirOverride
+      ? resolve(ctx.cwd, ctx.stateDirOverride)
+      : join(ctx.cwd, '.suiforge');
     loaded = {
       config: { ...DEFAULT_CONFIG, seedAddresses: [], seedObjects: [] },
       configPath: join(ctx.cwd, 'suiforge.toml'),
+      port: ctx.portOverride ?? DEFAULT_CONFIG.port,
+      stateDirExplicit: ctx.stateDirOverride !== undefined,
+      portExplicit: false,
       stateDir,
       dataDir: join(stateDir, 'data'),
       runsDir: join(stateDir, 'runs'),
@@ -769,9 +1026,10 @@ async function cmdStop(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'status');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'status');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge status: unexpected argument ${positionals[0]}`);
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
   const { engine, readState } = await makeEngine(ctx, loaded);
   if (!(await isRunning(engine))) {
     if (ctx.json) ctx.out(JSON.stringify({ ok: false, running: false }, null, 2));
@@ -797,6 +1055,8 @@ async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
     );
   }
   emit(ctx, ['Fork running.', ...statusLines(s, loaded.config.network)], {
+    ok: mismatch === null && actual !== null,
+    degraded: mismatch !== null || actual === null,
     running: true,
     network: loaded.config.network,
     seedManifestVerified: actual !== null,
@@ -807,7 +1067,7 @@ async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function runningEngine(ctx: Ctx, cmd: string) {
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
   const made = await makeEngine(ctx, loaded, { requireBinary: true });
   let status;
   try {
@@ -828,7 +1088,8 @@ async function runningEngine(ctx: Ctx, cmd: string) {
 }
 
 async function cmdWarp(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'warp');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'warp');
+  applyLaneFlags(ctx, flags);
   if (positionals.length !== 1) throw usage('usage: suiforge warp <seconds>');
   // Strict decimal (Number() accepts 0x10 / Infinity spellings), and
   // the millisecond duration handed to the engine must stay a safe
@@ -858,7 +1119,8 @@ async function cmdWarp(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 async function cmdAdvance(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'advance');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'advance');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge advance: unexpected argument ${positionals[0]}`);
   const { engine } = await runningEngine(ctx, 'advance');
   const s = await engine.advanceCheckpoint();
@@ -960,7 +1222,7 @@ async function capturePin(
 }
 
 async function acquireFork(ctx: Ctx): Promise<Acquired> {
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
   assertValidConfig(loaded.config, loaded.configPath, ctx);
   ensureLayout(loaded);
   const { engine, binary, binaryPath, pinTag, readState } =
@@ -984,11 +1246,41 @@ async function acquireFork(ctx: Ctx): Promise<Acquired> {
       warnUnknown: UNKNOWN_MANIFEST_WARNING,
     });    const fork = await sdk.createFork({
       rpcUrl: engine.rpcUrl, // attach; SDK asserts loopback (mainnet refusal)
+      network: isNetwork(c.network) ? c.network : undefined,
+      ...(c.checkpoint != null ? { checkpoint: c.checkpoint } : {}),
+      ...(actual ? { attachIdentityVerified: true } : {}),
       whale: c.whale,
       ...(c.executeTimeoutMs !== undefined ? { executeTimeoutMs: c.executeTimeoutMs } : {}),
       binaryPath: binary?.path,
       binarySource: binary?.source,
     });
+    // Carry fresh-boot seed verification + pin verdict recorded by
+    // `suiforge start` (belonging state.json only).
+    if (actual) {
+      let bootState: Record<string, unknown> | null = null;
+      try { bootState = readState(loaded.stateDir); } catch { bootState = null; }
+      if (bootState) {
+        if (Array.isArray(bootState.seedVerification)) {
+          fork.noteSeedVerification?.(
+            bootState.seedVerification as Parameters<
+              NonNullable<ForkHandle['noteSeedVerification']>
+            >[0],
+          );
+        }
+        if (c.checkpoint !== null && c.checkpoint !== undefined) {
+          fork.notePinInfo?.({
+            checkpoint: c.checkpoint,
+            consistentRange:
+              bootState.pinConsistentRange === 'in' ||
+              bootState.pinConsistentRange === 'out' ||
+              bootState.pinConsistentRange === 'unknown'
+                ? bootState.pinConsistentRange
+                : undefined,
+            allowAgedPin: bootState.allowAgedPin === true,
+          });
+        }
+      }
+    }
     // STATE_COMPLETENESS: declare the verified actual manifest so
     // unseeded reads during the run are tracked/warned. Unknown
     // manifest stays unknown (never assumed).
@@ -1038,11 +1330,13 @@ async function acquireFork(ctx: Ctx): Promise<Acquired> {
     );
   }
   banner(ctx);
+  if (!isNetwork(c.network)) throw usage(`invalid network in config: ${c.network}`);
   const fork = await sdk.createFork({
     network: c.network,
     checkpoint: c.checkpoint,
-    port: c.port,
+    port: loaded.port,
     dataDir: loaded.dataDir,
+    stateDir: loaded.stateDir,
     seedAddresses: c.seedAddresses,
     seedObjects: c.seedObjects,
     binaryPath: binaryPath ?? undefined,
@@ -1176,6 +1470,60 @@ async function writeRecord(
     attached: acq.attached,
     provenance: testProvenance,
   });
+  // Snapshot completeness BEFORE balance reads below: fork.balances()
+  // is an instrumented read and must not add its own unseeded-read
+  // warnings to the record it is helping to substantiate.
+  const stateCompletenessSnapshot = acq.fork.stateCompleteness
+    ? JSON.parse(JSON.stringify(acq.fork.stateCompleteness))
+    : undefined;
+  const seedVerificationSnapshot = acq.fork.seedVerification
+    ? [...acq.fork.seedVerification]
+    : undefined;
+  // Tracked balances (04 M4): the CLI record must carry the impact
+  // evidence, not leave the report's balance table empty. When no
+  // test was reverted, current balances minus net journal movement
+  // give exact before/after per address+coin. After an isolation
+  // revert the state was restored, so that arithmetic would lie —
+  // balances stay unset and generateReport shows the labelled
+  // journal-derived net movement instead. Query failure likewise
+  // leaves balances unset (disclosed by that fallback), never
+  // fabricated.
+  let trackedBalances: RunRecord['balances'];
+  const anyReverted = testProvenance.some((t) => t.reverted);
+  if (!anyReverted && typeof acq.fork.balances === 'function') {
+    try {
+      const addresses = [
+        ...new Set(
+          journal.flatMap((j) =>
+            (Array.isArray(j.balanceChanges) ? j.balanceChanges : [])
+              .map((b) => (b as { address?: unknown })?.address)
+              .filter((a): a is string => typeof a === 'string' && a !== ''),
+          ),
+        ),
+      ].slice(0, 50);
+      const current = new Map<string, bigint>();
+      for (const address of addresses) {
+        const entries = await Promise.race([
+          acq.fork.balances(address),
+          new Promise<never>((_resolve, reject) =>
+            setTimeout(
+              () => reject(new Error('balance query timed out')),
+              10_000,
+            ).unref?.(),
+          ),
+        ]);
+        for (const e of entries) {
+          if (typeof e?.coinType === 'string' && typeof e?.balance === 'bigint') {
+            current.set(`${address}\0${e.coinType}`, e.balance);
+          }
+        }
+      }
+      const derived = report.deriveTrackedBalances(journal, current);
+      if (derived.length > 0) trackedBalances = derived;
+    } catch {
+      trackedBalances = undefined;
+    }
+  }
   const testsWithStamps = tests.map((t, i) => ({
     ...t,
     provenance: testProvenance[i],
@@ -1207,10 +1555,8 @@ async function writeRecord(
     seedObjects: acq.seedObjects,
     seedManifestVerified: acq.seedManifestVerified,
     customClientUsed,
-    seedVerification: acq.fork.seedVerification ? [...acq.fork.seedVerification] : undefined,
-    stateCompleteness: acq.fork.stateCompleteness
-      ? JSON.parse(JSON.stringify(acq.fork.stateCompleteness))
-      : undefined,
+    seedVerification: seedVerificationSnapshot,
+    stateCompleteness: stateCompletenessSnapshot,
     requestedSeedAddresses: acq.loaded.config.seedAddresses,
     requestedSeedObjects: acq.loaded.config.seedObjects,
     // Spread the frozen snapshot views into plain record arrays.
@@ -1220,6 +1566,7 @@ async function writeRecord(
     attached: acq.attached,
     isolationEnabled: opts.isolationEnabled,
     testProvenance,
+    ...(trackedBalances ? { balances: trackedBalances } : {}),
     command,
     phaseProvenance: equivalenceStamp.phaseProvenance,
     stamp: equivalenceStamp,
@@ -1265,20 +1612,46 @@ async function writeRecord(
   };
 }
 
-async function releaseFork(acq: Acquired): Promise<void> {
+async function releaseFork(acq: Acquired): Promise<string | null> {
   // Attached forks belong to `suiforge start`; only close forks we started.
-  if (!acq.attached) {
-    try {
-      await acq.fork.close();
-    } catch {
-      /* closing must not mask the test result */
-    }
+  // A failed owned close surfaces as infra — never swallowed to exit 0
+  // while the engine may still be running.
+  if (acq.attached) return null;
+  try {
+    await acq.fork.close();
+    return null;
+  } catch (err) {
+    return (
+      'failed to stop the owned fork (it may still be running; run ' +
+      `\`suiforge stop\`): ${err instanceof Error ? err.message : String(err)}`
+    );
   }
 }
 
 async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
-  const { flags, positionals } = parseArgs(args, { 'no-isolation': 'bool' }, 'test');
+  const { flags, positionals } = parseArgs(
+    args,
+    {
+      'no-isolation': 'bool',
+      'test-timeout-ms': 'value',
+      'state-dir': 'value',
+      port: 'value',
+    },
+    'test',
+  );
+  applyLaneFlags(ctx, flags);
   if (positionals.length > 1) throw usage('usage: suiforge test [dir]');
+  let testTimeoutMs: number | undefined;
+  if (flags['test-timeout-ms'] !== undefined) {
+    const raw = String(flags['test-timeout-ms']);
+    if (!/^\d+$/.test(raw) || Number(raw) > 86_400_000) {
+      throw usage(
+        `suiforge test: --test-timeout-ms must be an integer 0..86400000 ` +
+          `(0 disables), got ${JSON.stringify(raw)}`,
+      );
+    }
+    testTimeoutMs = Number(raw);
+  }
   const dirArg =
     positionals[0] ?? (existsSync(join(ctx.cwd, 'tests')) ? 'tests' : '.');
   const dir = isAbsolute(dirArg) ? dirArg : join(ctx.cwd, dirArg);
@@ -1293,6 +1666,10 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
   }
 
   await signingOptions(ctx); // fail on broken signing config pre-run
+  // Trust boundary (docs/security.md): test files are imported and run
+  // in-process, unsandboxed, with full process privileges. Say so at
+  // runtime, not only in docs — a cloned repo's tests are code exec.
+  ctx.err('note: fork tests run in-process, unsandboxed, with full process privileges (docs/security.md)');
   const startedAt = new Date();
   const acq = await acquireFork(ctx);
   try {
@@ -1308,10 +1685,15 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
       fork: acq.fork,
       isolation: isolationEnabled,
       attached: acq.attached,
+      // Fail-closed isolation on owned forks (08 M5); attached forks
+      // keep the disclosed warn-and-run degradation (stamp YELLOW).
+      strictIsolation: !acq.attached,
+      ...(testTimeoutMs !== undefined ? { testTimeoutMs } : {}),
     });
-    const tests =
+    const tests: RunRecord['tests'] =
       results.length > 0
-        ? results
+        ? // Runner gasUsed may be bigint; the run record stores string|number.
+          results.map((r) => ({ ...r, gasUsed: r.gasUsed?.toString() }))
         : [{ name: '(discovery)', ok: false, detail: `no *.fork.js tests found in ${dirArg}` }];
     const { recordPath, reportPath, record, stampLine } = await writeRecord(
       ctx,
@@ -1322,16 +1704,19 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
       { isolationEnabled },
     );
     const passed = tests.filter((t) => t.ok).length;
+    const closeError = await releaseFork(acq);
+    if (closeError) ctx.err(`WARNING: ${sanitizeTerminal(closeError)}`);
     emit(
       ctx,
       [
-        ...(runner.formatResults
-          ? runner.formatResults(tests).split('\n')
+        ...(results.length > 0
+          ? runner.formatResults(results).split('\n')
           : tests.map((t) => `${t.ok ? '✓' : '✗'} ${t.name}${t.detail ? ` — ${t.detail}` : ''}`)),
         stampLine,
         signatureSummary(record).line,
         `run record: ${recordPath}`,
         `report:     ${reportPath}`,
+        ...(closeError ? [`fork close: FAILED — ${closeError}`] : []),
       ],
       {
         recordSignature: signatureSummary(record),
@@ -1343,16 +1728,21 @@ async function cmdTest(ctx: Ctx, args: string[]): Promise<number> {
         stamp: record.stamp,
         recordPath,
         reportPath,
+        ...(closeError ? { ok: false, forkCloseError: closeError } : {}),
       },
     );
-    return passed === tests.length ? EXIT.OK : EXIT.TEST_FAIL;
-  } finally {
-    await releaseFork(acq);
+    if (passed !== tests.length) return EXIT.TEST_FAIL;
+    return closeError ? EXIT.INFRA : EXIT.OK;
+  } catch (err) {
+    const closeError = await releaseFork(acq);
+    if (closeError) ctx.err(`WARNING: ${sanitizeTerminal(closeError)}`);
+    throw err;
   }
 }
 
 async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'run');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'run');
+  applyLaneFlags(ctx, flags);
   if (positionals.length !== 1) throw usage('usage: suiforge run <file>');
   const fileArg = positionals[0];
   const file = isAbsolute(fileArg) ? fileArg : join(ctx.cwd, fileArg);
@@ -1366,9 +1756,12 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
   // Validate config BEFORE importing the module: top-level code in the
   // script must not execute for a run that config validation refuses.
   // (acquireFork re-loads/re-validates; this is the pre-import gate.)
-  const preLoaded = loadConfig(ctx.cwd);
+  const preLoaded = loadCtx(ctx);
   assertValidConfig(preLoaded.config, preLoaded.configPath); // warnings: acquireFork prints them
   await signingOptions(ctx); // fail on broken signing config pre-run
+  // Trust boundary (docs/security.md): the module is imported and run
+  // in-process, unsandboxed; top-level code executes on import.
+  ctx.err('note: run files execute in-process, unsandboxed, with full process privileges (docs/security.md)');
 
   let mod: { default?: unknown };
   try {
@@ -1398,10 +1791,14 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
     await fn(acq.fork);
   } catch (err) {
     const c = classify(err);
-    // A script throwing is a test failure (1) unless it is an abort (4).
+    // Script failure (1), but infra (3, incl. ambiguous execution
+    // timeouts) and seed/abort (4) keep their class.
     failure = {
       message: c.message,
-      exitCode: c.exitCode === EXIT.SEED_ABORT ? EXIT.SEED_ABORT : EXIT.TEST_FAIL,
+      exitCode:
+        c.exitCode === EXIT.SEED_ABORT || c.exitCode === EXIT.INFRA
+          ? c.exitCode
+          : EXIT.TEST_FAIL,
     };
   }
   try {
@@ -1418,6 +1815,8 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
       tests,
       { isolationEnabled: false },
     );
+    const closeError = await releaseFork(acq);
+    if (closeError) ctx.err(`WARNING: ${sanitizeTerminal(closeError)}`);
     if (failure) {
       if (ctx.json) {
         ctx.out(
@@ -1425,6 +1824,7 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
             {
               ok: false,
               error: { exitCode: failure.exitCode, message: failure.message },
+              ...(closeError ? { forkCloseError: closeError } : {}),
               recordPath,
               reportPath,
             },
@@ -1433,14 +1833,14 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
           ),
         );
       } else {
-        ctx.err(`suiforge run: ${failure.message}`);
+        ctx.err(sanitizeTerminal(`suiforge run: ${failure.message}`));
         ctx.out(
           `${signatureSummary(record).line}\nrun record: ${recordPath}\nreport:     ${reportPath}`,
         );
       }
       return failure.exitCode;
     }
-    emit(ctx, [`✓ ${fileArg}`, stampLine, signatureSummary(record).line, `run record: ${recordPath}`, `report:     ${reportPath}`], {
+    emit(ctx, [`✓ ${fileArg}`, stampLine, signatureSummary(record).line, `run record: ${recordPath}`, `report:     ${reportPath}`, ...(closeError ? [`fork close: FAILED — ${closeError}`] : [])], {
       recordSignature: signatureSummary(record),
       stamp: record.stamp,
       file: fileArg,
@@ -1448,17 +1848,21 @@ async function cmdRun(ctx: Ctx, args: string[]): Promise<number> {
       isolationEnabled: false,
       recordPath,
       reportPath,
+      ...(closeError ? { ok: false, forkCloseError: closeError } : {}),
     });
-    return EXIT.OK;
-  } finally {
-    await releaseFork(acq);
+    return closeError ? EXIT.INFRA : EXIT.OK;
+  } catch (err) {
+    const closeError = await releaseFork(acq);
+    if (closeError) ctx.err(`WARNING: ${sanitizeTerminal(closeError)}`);
+    throw err;
   }
 }
 
 async function cmdReport(ctx: Ctx, args: string[]): Promise<number> {
-  const { flags, positionals } = parseArgs(args, { out: 'value' }, 'report');
+  const { flags, positionals } = parseArgs(args, { out: 'value', 'state-dir': 'value' }, 'report');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge report: unexpected argument ${positionals[0]}`);
-  const loaded = loadConfig(ctx.cwd);
+  const loaded = loadCtx(ctx);
 
   let records: string[] = [];
   if (existsSync(loaded.runsDir)) {
@@ -1515,7 +1919,10 @@ async function cmdReport(ctx: Ctx, args: string[]): Promise<number> {
     });
   } catch (err) {    throw infra(`latest run record is unreadable (${recordPath}): ${(err as Error).message}`);
   }
-  const markdown = report.generateReport(record);
+  const markdown = report.generateReport(record, {
+    requireSigned: requireRaw !== undefined,
+    expectedFingerprint,
+  });
 
   const out = typeof flags.out === 'string' ? flags.out : undefined;
   if (out === '-') {
@@ -1573,23 +1980,28 @@ function portFree(port: number): Promise<boolean> {
 }
 
 async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parseArgs(args, {}, 'doctor');
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value' }, 'doctor');
+  applyLaneFlags(ctx, flags);
   if (positionals.length) throw usage(`suiforge doctor: unexpected argument ${positionals[0]}`);
   const checks: Check[] = [];
 
   const major = Number(process.versions.node.split('.')[0]);
   checks.push({
     name: 'node',
-    status: major >= 24 ? 'ok' : major >= 20 ? 'warn' : 'fail',
+    // package.json engines is >=22: below that is a failure, not a
+    // warning doctor can call "ready" over.
+    status: major >= 24 ? 'ok' : major >= 22 ? 'warn' : 'fail',
     detail:
       major >= 24
         ? `node ${process.version}`
-        : `node ${process.version} (supported: Node >=20 ESM; Node 24 recommended — .fork.ts type-stripping needs it)`,
+        : major >= 22
+          ? `node ${process.version} (supported >=22; Node 24 recommended — .fork.ts type-stripping needs it)`
+          : `node ${process.version} is UNSUPPORTED (engines: Node >=22; Node 24 recommended)`,
   });
 
   let loaded: LoadedConfig | null = null;
   try {
-    loaded = loadConfig(ctx.cwd);
+    loaded = loadCtx(ctx);
     checks.push(
       loaded.configPath
         ? {
@@ -1801,8 +2213,9 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
         name: 'sui compiler',
         status: 'warn',
         detail:
-          `${compiler.path} (source=${compiler.source}) could not be ` +
-          `probed: ${compiler.error ?? 'unknown error'} — Move ` +
+          `${compiler.path} (source=${compiler.source}) ` +
+          `${compiler.notExecuted ? 'was not executed' : 'could not be probed'}: ` +
+          `${compiler.error ?? 'unknown error'} — Move ` +
           'publish/upgrade will fail until this is fixed; a named ' +
           'SUIFORGE_SUI is reported broken, not replaced via PATH',
       });
@@ -1811,8 +2224,8 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
         compiler.version === move.SUI_COMPILER_PIN ||
         compiler.version.startsWith(`${move.SUI_COMPILER_PIN}-`);
       const fallbackNote =
-        compiler.source === 'dev-fallback'
-          ? ' (dev-VM fallback path — set SUIFORGE_SUI or install sui on PATH for a portable setup)'
+        compiler.source === 'path'
+          ? ' (ambient PATH compiler, explicitly opted in)'
           : '';
       checks.push(
         matchesPin
@@ -1828,9 +2241,10 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
               status: 'warn',
               detail:
                 `${compiler.path} (sui ${compiler.version}; pinned ` +
-                `compiler is ${move.SUI_COMPILER_PIN} — builds still ` +
-                'work, bytecode reproducibility is claimed against the ' +
-                `pin)${fallbackNote}`,
+                `compiler is ${move.SUI_COMPILER_PIN} — builds refuse ` +
+                'this compiler by default (version pin enforced); pass ' +
+                'expectedSuiVersion or install the pin' +
+                `)${fallbackNote}`,
             },
       );
     }
@@ -1916,7 +2330,7 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
   } else {
     let state: Record<string, unknown> | null = null;
     try {
-      const parsed: unknown = JSON.parse(readFileSync(statePath, 'utf8'));
+      const parsed: unknown = JSON.parse(readCappedRegularFileSync(statePath, 4 * 1024 * 1024, { label: 'state.json', refuseSymlink: true }));
       state =
         parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
@@ -1986,17 +2400,26 @@ async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
   }
 
   const failed = checks.filter((c) => c.status === 'fail');
+  const warned = checks.filter((c) => c.status === 'warn');
   const mark = { ok: '✓', warn: '!', fail: '✗' } as const;
   if (ctx.json) {
     ctx.out(
-      JSON.stringify({ ok: failed.length === 0, checks }, null, 2),
+      JSON.stringify(
+        { ok: failed.length === 0, warnings: warned.length, checks },
+        null,
+        2,
+      ),
     );
   } else {
-    for (const c of checks) ctx.out(`${mark[c.status]} ${c.name}: ${c.detail}`);
+    for (const c of checks) {
+      ctx.out(sanitizeTerminal(`${mark[c.status]} ${c.name}: ${c.detail}`));
+    }
     ctx.out(
-      failed.length === 0
-        ? '\nDoctor: ready.'
-        : `\nDoctor: ${failed.length} problem(s) to fix.`,
+      failed.length > 0
+        ? `\nDoctor: ${failed.length} problem(s) to fix.`
+        : warned.length > 0
+          ? `\nDoctor: ready with ${warned.length} warning(s).`
+          : '\nDoctor: ready.',
     );
   }
   return failed.length === 0 ? EXIT.OK : EXIT.INFRA;
@@ -2007,7 +2430,7 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
   if (sub === 'pull') {
     const { positionals } = parseArgs(rest, {}, 'engine pull');
     if (positionals.length) throw usage('usage: suiforge engine pull');
-    const loaded = loadConfig(ctx.cwd);
+    const loaded = loadCtx(ctx);
     ensureLayout(loaded);
     const mod = await loadEngine();
     if (!ctx.json) ctx.err(`Pulling pinned engine ${(mod.enginePinFor() ?? mod.ENGINE_PIN).tag} …`);
@@ -2042,7 +2465,7 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
   if (sub === 'status') {
     const { positionals } = parseArgs(rest, {}, 'engine status');
     if (positionals.length) throw usage('usage: suiforge engine status');
-    const loaded = loadConfig(ctx.cwd);
+    const loaded = loadCtx(ctx);
     const mod = await loadEngine();
     const hostPin = mod.enginePinFor() ?? mod.ENGINE_PIN;
     // Trust gate before the --version probe (GAP 5).
@@ -2055,6 +2478,7 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
       else throw err;
     }
     let version: string | null = null;
+    let versionError: string | null = null;
     if (binary) {
       try {
         // Re-verified from the executed fd: a swap since resolveBinary
@@ -2064,8 +2488,12 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
           env: mod.engineEnv(ctx.env),
         });
         version = stdout.trim().split('\n')[0] || null;
-      } catch {
-        version = null; // binary may not support --version; path+pin still reported
+        if (version === null) versionError = '--version printed nothing';
+      } catch (err) {
+        // Degraded, not ok: a resolved binary that cannot answer
+        // --version is not a healthy engine (exit infra below).
+        version = null;
+        versionError = err instanceof Error ? err.message : String(err);
       }
     }
     const engine = new mod.Engine(engineConfig(loaded, binary));
@@ -2074,7 +2502,7 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
       ctx.out(
         JSON.stringify(
           {
-            ok: binary !== null,
+            ok: binary !== null && versionError === null,
             installed: binary !== null,
             path: binary?.path ?? null,
             source: binary?.source ?? null,
@@ -2082,6 +2510,7 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
             pinned: binary?.pinned ?? false,
             trustError,
             version,
+            versionError,
             pin: hostPin,
             pins: mod.ENGINE_PINS,
             forkRunning: running,
@@ -2095,6 +2524,9 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
       ctx.out(`source:  ${binary.source}`);
       ctx.out(`sha256:  ${binary.sha256}`);
       ctx.out(`version: ${version ?? 'unknown'}`);
+      if (versionError) {
+        ctx.err(sanitizeTerminal(`WARNING: engine --version probe failed: ${versionError}`));
+      }
       ctx.out(
         `pinned:  ${hostPin.tag}` +
           (binary.pinned ? ' (binary matches pin)' : ' (binary is NOT the pinned build)'),
@@ -2107,12 +2539,96 @@ async function cmdEngine(ctx: Ctx, args: string[]): Promise<number> {
       ctx.out('engine:  not installed — run `suiforge engine pull`');
       ctx.out(`pinned:  ${hostPin.tag}`);
     }
-    return binary ? EXIT.OK : EXIT.INFRA;
+    return binary && versionError === null ? EXIT.OK : EXIT.INFRA;
   }
   throw usage('usage: suiforge engine pull|status');
 }
 
 // ---------------------------------------------------------------- main
+
+async function assertForkStopped(ctx: Ctx, loaded: LoadedConfig, cmd: string): Promise<void> {
+  const { engine } = await makeEngine(ctx, loaded);
+  if (await isRunning(engine)) {
+    throw infra(`suiforge ${cmd}: fork is running at ${engine.rpcUrl}; stop it first (\`suiforge stop${loaded.stateDirExplicit ? ' --state-dir ' + loaded.stateDir : ''}\`)`);
+  }
+}
+
+async function cmdReset(ctx: Ctx, args: string[]): Promise<number> {
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value', delete: 'bool' }, 'reset');
+  if (positionals.length) throw usage(`suiforge reset: unexpected argument ${positionals[0]}`);
+  applyLaneFlags(ctx, flags);
+  const loaded = loadCtx(ctx);
+  await assertForkStopped(ctx, loaded, 'reset');
+  const { renameSync, rmSync } = await import('node:fs');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const moved: string[] = [];
+  for (const target of [loaded.dataDir, `${loaded.dataDir}.snapshots`]) {
+    let exists = true;
+    try { lstatSync(target); } catch { exists = false; }
+    if (!exists) continue;
+    if (lstatSync(target).isSymbolicLink()) {
+      throw infra(`suiforge reset: refusing to touch symlinked ${target}; remove the link manually`);
+    }
+    if (flags.delete) {
+      rmSync(target, { recursive: true, force: true });
+      moved.push(`deleted ${target}`);
+    } else {
+      const dest = `${target}.archived-${stamp}`;
+      renameSync(target, dest);
+      moved.push(`archived ${target} -> ${dest}`);
+    }
+  }
+  for (const f of ['state.json']) {
+    try { rmSync(join(loaded.stateDir, f), { force: true }); } catch { /* absent */ }
+  }
+  emit(ctx,
+    moved.length ? ['Fork state reset:', ...moved.map((m) => `  ${m}`), 'Next `suiforge start` re-forks fresh.']
+      : ['Nothing to reset (no data dir).'],
+    { reset: true, actions: moved, stateDir: loaded.stateDir });
+  return EXIT.OK;
+}
+
+async function cmdClean(ctx: Ctx, args: string[]): Promise<number> {
+  const { flags, positionals } = parseArgs(args, { 'state-dir': 'value', port: 'value', 'keep-runs': 'value', 'keep-snapshots': 'value' }, 'clean');
+  if (positionals.length) throw usage(`suiforge clean: unexpected argument ${positionals[0]}`);
+  applyLaneFlags(ctx, flags);
+  const keepRuns = intFlag(flags['keep-runs'], 'keep-runs') ?? 20;
+  const keepSnapshots = intFlag(flags['keep-snapshots'], 'keep-snapshots') ?? 0;
+  if (keepRuns < 0 || keepSnapshots < 0) throw usage('--keep-runs/--keep-snapshots must be >= 0');
+  const loaded = loadCtx(ctx);
+  await assertForkStopped(ctx, loaded, 'clean');
+  const { rmSync } = await import('node:fs');
+  const removed: string[] = [];
+  const pruneDir = (dir: string, keep: number, label: string) => {
+    let entries: string[] = [];
+    try { entries = readdirSync(dir); } catch { return; }
+    const real = entries.filter((e) => {
+      try { return !lstatSync(join(dir, e)).isSymbolicLink(); } catch { return false; }
+    }).sort((a, b) => {
+      try { return lstatSync(join(dir, b)).mtimeMs - lstatSync(join(dir, a)).mtimeMs; } catch { return 0; }
+    });
+    for (const e of real.slice(keep)) {
+      rmSync(join(dir, e), { recursive: true, force: true });
+      removed.push(`${label}/${e}`);
+    }
+  };
+  pruneDir(`${loaded.dataDir}.snapshots`, keepSnapshots, 'snapshots');
+  pruneDir(loaded.runsDir, keepRuns, 'runs');
+  // engine.log rotation: keep one generation, cap at 10MB.
+  try {
+    const log = join(loaded.stateDir, 'engine.log');
+    const st = lstatSync(log);
+    if (st.isFile() && !st.isSymbolicLink() && st.size > 10 * 1024 * 1024) {
+      const { renameSync } = await import('node:fs');
+      renameSync(log, `${log}.1`);
+      removed.push('engine.log (rotated to engine.log.1)');
+    }
+  } catch { /* no log */ }
+  emit(ctx,
+    removed.length ? [`Cleaned ${removed.length} item(s):`, ...removed.map((r) => `  ${r}`)] : ['Nothing to clean.'],
+    { cleaned: removed, stateDir: loaded.stateDir });
+  return EXIT.OK;
+}
 
 async function cmdVerify(ctx: Ctx, args: string[]): Promise<number> {
   const { positionals, flags } = parseArgs(args, {
@@ -2123,8 +2639,29 @@ async function cmdVerify(ctx: Ctx, args: string[]): Promise<number> {
   if (positionals.length !== 1) throw usage('usage: suiforge verify <bundle.json> [--allow-unsigned] [--expected-fingerprint <hex>] [--expected-bundle-id <id>]');
   const file = resolve(ctx.cwd, positionals[0]);
   let text: string;
-  try { text = readFileSync(file, 'utf8'); }
-  catch { throw usage(`suiforge verify: no such file: ${positionals[0]}`); }
+  try {
+    text = readCappedRegularFileSync(file, 64 * 1024 * 1024, {
+      label: 'evidence bundle',
+    });
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'ENOENT') {
+      throw usage(`suiforge verify: no such file: ${positionals[0]}`);
+    }
+    if (
+      code === 'SUIFORGE_NOT_REGULAR_FILE' ||
+      code === 'SUIFORGE_FILE_TOO_LARGE' ||
+      code === 'SUIFORGE_SYMLINK_REFUSED'
+    ) {
+      throw usage(
+        `suiforge verify: invalid bundle file: ${(err as Error).message}`,
+      );
+    }
+    throw infra(
+      `suiforge verify: cannot read bundle ${positionals[0]}: ` +
+        `${(err as Error).message}`,
+    );
+  }
   const result = verifyEvidenceBundleText(text, {
     requireSigned: flags['allow-unsigned'] !== true,
     ...(typeof flags['expected-fingerprint'] === 'string' ? { expectedFingerprint: flags['expected-fingerprint'] } : {}),
@@ -2134,29 +2671,111 @@ async function cmdVerify(ctx: Ctx, args: string[]): Promise<number> {
     ctx.out(JSON.stringify({ ...result }, null, 2));
   } else if (result.ok) {
     ctx.out(`suiforge verify: OK (${result.status}) bundle ${result.bundleId ?? 'unknown'} stamp ${result.stampColor ?? 'unknown'}`);
-    for (const w of result.warnings) ctx.out(`  warning: ${w}`);
+    for (const w of result.warnings) ctx.out(sanitizeTerminal(`  warning: ${w}`));
   } else {
     ctx.err(`suiforge verify: FAILED (${result.status})`);
-    for (const f of result.failures) ctx.err(`  ${f.code} ${f.path}: ${f.message}`);
+    for (const f of result.failures) ctx.err(sanitizeTerminal(`  ${f.code} ${f.path}: ${f.message}`));
   }
   return result.ok ? EXIT.OK : EXIT.TEST_FAIL;
 }
 
+const LANE_VALUE_FLAGS = ['state-dir', 'port'];
+const VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  init: new Set(['checkpoint', 'port', 'network', 'start-timeout-ms', 'execute-timeout-ms']),
+  start: new Set(LANE_VALUE_FLAGS),
+  stop: new Set(LANE_VALUE_FLAGS),
+  status: new Set(LANE_VALUE_FLAGS),
+  warp: new Set(LANE_VALUE_FLAGS),
+  advance: new Set(LANE_VALUE_FLAGS),
+  test: new Set(['test-timeout-ms', ...LANE_VALUE_FLAGS]),
+  run: new Set(LANE_VALUE_FLAGS),
+  report: new Set(['out', 'state-dir']),
+  doctor: new Set(LANE_VALUE_FLAGS),
+  reset: new Set(LANE_VALUE_FLAGS),
+  clean: new Set([...LANE_VALUE_FLAGS, 'keep-runs', 'keep-snapshots']),
+  verify: new Set(['expected-fingerprint', 'expected-bundle-id']),
+  publish: new Set(['as']),
+};
+
+/**
+ * Global --json/--help scan that respects flag values: the token
+ * after a value-taking flag is its value even when it reads --json
+ * or --help (`report --out --json` is a usage error from the command
+ * parser, not JSON mode with --out silently dropped). Stops at `--`.
+ */
+function scanGlobals(argv: string[]): {
+  json: boolean;
+  help: boolean;
+  args: string[];
+} {
+  const args: string[] = [];
+  let json = false;
+  let help = false;
+  let cmd: string | null = null;
+  let pendingValue = false;
+  let afterSep = false;
+  for (const tok of argv) {
+    if (afterSep) {
+      args.push(tok);
+      continue;
+    }
+    if (tok === '--') {
+      afterSep = true;
+      args.push(tok);
+      continue;
+    }
+    if (pendingValue) {
+      pendingValue = false;
+      args.push(tok);
+      continue;
+    }
+    if (tok === '--json') {
+      json = true;
+      continue;
+    }
+    if ((tok === '--help' || tok === '-h') && cmd !== null) {
+      help = true;
+      continue;
+    }
+    if (cmd === null && (tok === '--state-dir' || tok === '--port')) {
+      // Pre-command lane flag: its value is a value even when it
+      // reads --json/--help (stripped as a lane override in main()).
+      pendingValue = true;
+    } else if (cmd === null && !tok.startsWith('-')) cmd = tok;
+    else if (cmd !== null && tok.startsWith('--') && !tok.includes('=')) {
+      if (VALUE_FLAGS[cmd]?.has(tok.slice(2))) pendingValue = true;
+    }
+    args.push(tok);
+  }
+  return { json, help, args };
+}
+
 export async function main(argv: string[], opts: MainOptions = {}): Promise<number> {
-  // Global --json is recognised only before a `--` separator: after
-  // it, `--json` is a positional (e.g. `verify -- --json` names a
-  // bundle file literally called --json) and must reach the command.
-  const sep = argv.indexOf('--');
-  const head = sep === -1 ? argv : argv.slice(0, sep);
-  const tail = sep === -1 ? [] : argv.slice(sep);
+  const scanned = scanGlobals(argv);
   const ctx: Ctx = {
     cwd: opts.cwd ?? process.cwd(),
-    json: head.includes('--json'),
+    json: scanned.json,
     out: opts.stdout ?? ((s) => process.stdout.write(s + '\n')),
     err: opts.stderr ?? ((s) => process.stderr.write(s + '\n')),
     env: opts.env ?? process.env,
   };
-  const args = [...head.filter((a) => a !== '--json'), ...tail];
+  // Global lane flags before the command: suiforge --state-dir lane1 start
+  // (both `--flag value` and `--flag=value`, any order/repeat; only
+  // leading tokens, so a `--` separator or the command stops this).
+  const args = [...scanned.args];
+  for (;;) {
+    const first = args[0];
+    const eq = first === undefined ? null : /^--(state-dir|port)=(.+)$/.exec(first);
+    if (eq) {
+      args.shift();
+      if (eq[1] === 'state-dir') ctx.stateDirOverride = eq[2];
+      else ctx.portOverride = parsePortValue(eq[2] as string, '--port');
+    } else if ((first === '--state-dir' || first === '--port') && args.length >= 2) {
+      const [, value] = args.splice(0, 2);
+      if (first === '--state-dir') ctx.stateDirOverride = value;
+      else ctx.portOverride = parsePortValue(value as string, '--port');
+    } else break;
+  }
   const [cmd, ...rest] = args;
 
   try {
@@ -2176,11 +2795,7 @@ export async function main(argv: string[], opts: MainOptions = {}): Promise<numb
     // --help only before a `--` separator (after it, --help is a
     // positional, e.g. a test dir literally named --help), and JSON
     // mode keeps stdout parseable here too.
-    const helpScan = rest.slice(
-      0,
-      rest.indexOf('--') === -1 ? rest.length : rest.indexOf('--'),
-    );
-    if (helpScan.includes('--help') || helpScan.includes('-h')) {
+    if (scanned.help) {
       if (ctx.json) {
         ctx.out(JSON.stringify({ ok: true, version: VERSION, usage: USAGE }, null, 2));
       } else {
@@ -2212,6 +2827,10 @@ export async function main(argv: string[], opts: MainOptions = {}): Promise<numb
         return await cmdReport(ctx, rest);
       case 'doctor':
         return await cmdDoctor(ctx, rest);
+      case 'reset':
+        return await cmdReset(ctx, rest);
+      case 'clean':
+        return await cmdClean(ctx, rest);
       case 'engine':
         return await cmdEngine(ctx, rest);
       case 'verify':
@@ -2226,7 +2845,7 @@ export async function main(argv: string[], opts: MainOptions = {}): Promise<numb
         JSON.stringify({ ok: false, error: { exitCode, message } }, null, 2),
       );
     } else {
-      ctx.err(message.startsWith('suiforge') || message.includes('\n') ? message : `suiforge: ${message}`);
+      ctx.err(sanitizeTerminal(message.startsWith('suiforge') || message.includes('\n') ? message : `suiforge: ${message}`));
     }
     return exitCode;
   }

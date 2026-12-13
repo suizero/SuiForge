@@ -27,6 +27,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  read as readAsync,
   readlinkSync,
   readdirSync,
   realpathSync,
@@ -36,8 +37,11 @@ import {
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
+import { createServer } from 'node:net';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { killChildEscalating } from '../child-process.js';
+import { assertSeedManifest } from './seed-guard.js';
 import {
   assertTimeoutMs,
   DEFAULT_START_TIMEOUT_MS,
@@ -231,8 +235,17 @@ export interface ForkConfig {
    *  rejected in the constructor — see src/network.ts. */
   network?: Network;
   checkpoint?: number;
-  port?: number;
+  /** Loopback port. Default 9000; 0 or 'auto' allocates a free
+   *  loopback port at start() (parallel lanes: no hand-allocation;
+   *  the chosen port is in status.rpcUrl / engine.rpcUrl after
+   *  start). $SUIFORGE_PORT (integer, 0, or 'auto') applies when
+   *  unset. Explicit rpcAddr takes precedence. */
+  port?: number | 'auto';
   dataDir: string;
+  /** State dir (state.json, engine.log, lifecycle lock). Default:
+   *  dirname(dataDir). Set it (or $SUIFORGE_STATE_DIR) to run
+   *  parallel lanes with isolated state; dataDir may live elsewhere. */
+  stateDir?: string;
   seedAddresses?: string[];
   seedObjects?: string[];
   binaryPath?: string;
@@ -268,6 +281,8 @@ export interface ForkStatus {
   timestampMs: number;
   forkedAtCheckpoint: number;
   rpcUrl: string;
+  /** Network reported by the engine status, when it reports one. */
+  network?: Network;
   pid?: number;
   /**
    * True when start() adopted an already-running fork or resumed
@@ -276,6 +291,8 @@ export interface ForkStatus {
    * resumed fork may legitimately have consumed seeded objects.
    */
   resumed?: boolean;
+  /** advanceCheckpoint: checkpoint before the advance (02 M4 verify). */
+  checkpointBefore?: number;
 }
 
 function isExecutableFile(path: string): boolean {
@@ -391,9 +408,16 @@ function normalizeSha256(value: string): string | null {
 // first file served the second file's hash. ctime cannot be restored
 // with utimes, so a same-size in-place rewrite with a restored mtime
 // still re-hashes on any filesystem with sub-second ctime granularity.
-// The cache is a resolution-time optimisation only: execution never
-// trusts it — execVerifiedBinary/spawnVerifiedBinary re-hash the exact
-// fd they execute, bypassing the cache (Wave 9 TOCTOU).
+// Execution trusts the cache ONLY as an identity claim (0.1.6 P-1):
+// prepareVerifiedExec opens the file, fstats THAT fd, and skips the
+// ~98MB re-hash only when (dev, ino, size, mtimeNs, ctimeNs) exactly
+// match an identity whose bytes were fully hashed and digest-verified
+// earlier in this process. Any swap (new ino), in-place rewrite
+// (ctimeNs/mtimeNs move; ctime cannot be restored with utimes), or
+// resize misses the cache and is fully re-hashed from the executed fd
+// and refused on digest mismatch (Wave 9 TOCTOU preserved). The fd
+// itself is still the exec target on Linux (fd-exec), so a rename
+// over the path after the identity check cannot substitute bytes.
 const hashCache = new Map<string, string>();
 
 interface OpenFileHash {
@@ -455,6 +479,53 @@ export function hashBinaryFile(path: string): string {
   const fd = openSync(path, 'r');
   try {
     return hashOpenFile(fd, path, true).digest;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Async twin of hashBinaryFile: streams the file off the event
+ *  loop's sync path (first-use verification of a ~98MB binary must
+ *  not stall sibling lanes in the same process). Same identity-keyed
+ *  cache, same changed-while-hashing refusal. */
+export async function hashBinaryFileAsync(path: string): Promise<string> {
+  const fd = openSync(path, 'r');
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile()) {
+      throw new Error(`SuiForge: engine binary ${path} is not a regular file`);
+    }
+    const key = `${resolve(path)}|${before.dev}|${before.ino}|${before.size}|${before.mtimeNs}|${before.ctimeNs}`;
+    const cached = hashCache.get(key);
+    if (cached) return cached;
+    const hash = createHash('sha256');
+    let position = 0;
+    const buf = Buffer.alloc(1024 * 1024);
+    for (;;) {
+      const bytesRead = await new Promise<number>((res, rej) => {
+        readAsync(fd, buf, 0, buf.length, position, (err, n) =>
+          err ? rej(err) : res(n),
+        );
+      });
+      if (bytesRead === 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (
+      after.dev !== before.dev || after.ino !== before.ino ||
+      after.size !== before.size || after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs || BigInt(position) !== before.size
+    ) {
+      throw new Error(
+        `SuiForge: engine binary ${path} changed while it was being hashed; ` +
+          'refusing to trust a digest of a moving target',
+      );
+    }
+    const digest = `sha256:${hash.digest('hex')}`;
+    if (hashCache.size > 64) hashCache.clear();
+    hashCache.set(key, digest);
+    return digest;
   } finally {
     closeSync(fd);
   }
@@ -797,6 +868,8 @@ export function engineEnv(
 export interface ExecVerifiedBinaryOptions {
   timeoutMs?: number;
   maxBuffer?: number;
+  /** SIGTERM grace before SIGKILL on timeout/maxBuffer. Default 1000. */
+  killGraceMs?: number;
   env?: Record<string, string | undefined>;
 }
 
@@ -860,7 +933,7 @@ function prepareVerifiedExec(binary: ResolvedBinary): PreparedExec {
     );
   }
   try {
-    const { digest, header } = hashOpenFile(fd, binary.path, false);
+    const { digest, header } = hashOpenFile(fd, binary.path, true);
     const expected = normalizeSha256(binary.sha256);
     if (!expected || digest !== expected) {
       throw new EngineTrustError(
@@ -1038,6 +1111,17 @@ export async function execVerifiedBinary(
   args: string[],
   opts: ExecVerifiedBinaryOptions = {},
 ): Promise<{ stdout: string; stderr: string }> {
+  // 08 L1: invalid timeout is a programmer error, never unbounded
+  // (0/negative/NaN) or instant (Infinity overflow clamp).
+  const timeoutMs = assertTimeoutMs(opts.timeoutMs, 'timeoutMs', {
+    defaultMs: 60_000,
+  });
+  // First-use / changed binary: hash asynchronously so the ~98MB
+  // read does not block the event loop (sibling lanes). The sync
+  // prepare below then hits the identity cache; if the file changed
+  // in between, identity misses and prepare re-hashes + refuses on
+  // mismatch exactly as before.
+  await hashBinaryFileAsync(binary.path).catch(() => undefined);
   const prepared = prepareVerifiedExec(binary);
   const maxBuffer = opts.maxBuffer ?? 16 * 1024 * 1024;
   return new Promise((resolvePromise, reject) => {
@@ -1069,21 +1153,37 @@ export async function execVerifiedBinary(
       err.stderr = Buffer.concat(errChunks).toString('utf8');
       reject(err);
     };
-    if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        const err = new Error(
-          `Command timed out after ${opts.timeoutMs}ms: ${binary.path} ${args.join(' ')}`,
-        ) as Error & Record<string, unknown>;
+    // Timeout/maxBuffer: SIGTERM -> grace -> SIGKILL, await close
+    // before rejecting (08 M3). A SIGTERM-ignoring status/warp child
+    // must not keep running (warp may still apply) after the caller
+    // was told it timed out; unconfirmed exit is disclosed, never
+    // claimed. The wait is always bounded: timeoutMs was validated
+    // with a default above (08 L1), never unbounded.
+    let killing = false;
+    let pendingFailure: (Error & Record<string, unknown>) | null = null;
+    const failKilling = (err: Error & Record<string, unknown>) => {
+      if (settled || killing) return;
+      killing = true;
+      pendingFailure = err;
+      if (timer !== undefined) clearTimeout(timer);
+      void killChildEscalating(child, opts.killGraceMs).then((kill) => {
         err.killed = true;
-        err.signal = 'SIGTERM';
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
+        err.signal = kill.closeSignal ?? kill.signalSent;
+        if (!kill.closed) {
+          err.killUnconfirmed = true;
+          err.message +=
+            ' (SIGTERM+SIGKILL sent but child exit is UNCONFIRMED — ' +
+            'it may still be running; state may still change)';
         }
         fail(err);
-      }, opts.timeoutMs);
-    }
+      });
+    };
+    timer = setTimeout(() => {
+      const err = new Error(
+        `Command timed out after ${timeoutMs}ms: ${binary.path} ${args.join(' ')}`,
+      ) as Error & Record<string, unknown>;
+      failKilling(err);
+    }, timeoutMs);
     child.stdout?.on('data', (chunk: Buffer) => {
       outBytes += chunk.length;
       if (outBytes > maxBuffer) {
@@ -1091,12 +1191,7 @@ export async function execVerifiedBinary(
           `stdout maxBuffer length exceeded (${maxBuffer} bytes)`,
         ) as Error & Record<string, unknown>;
         err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
-        }
-        fail(err);
+        failKilling(err);
         return;
       }
       outChunks.push(chunk);
@@ -1108,19 +1203,20 @@ export async function execVerifiedBinary(
           `stderr maxBuffer length exceeded (${maxBuffer} bytes)`,
         ) as Error & Record<string, unknown>;
         err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
-        }
-        fail(err);
+        failKilling(err);
         return;
       }
       errChunks.push(chunk);
     });
-    child.once('error', (err) => fail(err as Error & Record<string, unknown>));
+    child.once('error', (err) => {
+      // Spawn error: child is gone; a pending timeout/maxBuffer
+      // failure keeps its identity, else surface the spawn error.
+      fail(pendingFailure ?? (err as Error & Record<string, unknown>));
+    });
     child.once('close', (code, signal) => {
-      if (settled) return;
+      // While killing, failKilling settles via its own close await
+      // (with killUnconfirmed disclosure if close never confirms).
+      if (settled || killing) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       const stdout = Buffer.concat(outChunks).toString('utf8');
@@ -1233,19 +1329,48 @@ interface NormalizedConfig extends ForkConfig {
   startTimeoutMs: number;
 }
 
+/** Allocate a currently-free loopback TCP port (probe-bind-close).
+ *  The engine binds it moments later; the residual race is a lost
+ *  bind surfacing as a start failure, never a silent adopt. */
+export function allocateFreePort(host = '127.0.0.1'): Promise<number> {
+  return new Promise((resolvePromise, reject) => {
+    const srv = createServer();
+    srv.once('error', reject);
+    srv.listen(0, host, () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => (port > 0 ? resolvePromise(port) : reject(new Error('SuiForge: could not allocate a free loopback port'))));
+    });
+  });
+}
+
+function envPort(): number | 'auto' | undefined {
+  const raw = process.env.SUIFORGE_PORT;
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === 'auto' || v === '0') return 'auto';
+  if (!/^\d+$/.test(v)) {
+    throw new Error(`SuiForge: invalid SUIFORGE_PORT ${JSON.stringify(raw)} (expected integer 1-65535, 0, or 'auto')`);
+  }
+  const n = Number(v);
+  if (n < 1 || n > 65535) throw new Error(`SuiForge: invalid SUIFORGE_PORT ${JSON.stringify(raw)} (expected integer 1-65535, 0, or 'auto')`);
+  return n;
+}
+
 function normalizeConfig(cfg: ForkConfig): NormalizedConfig {
   if (!cfg || typeof cfg.dataDir !== 'string' || cfg.dataDir.trim() === '') {
     throw new Error('SuiForge: ForkConfig.dataDir is required');
   }
   let host = '127.0.0.1';
-  let port = cfg.port ?? DEFAULT_PORT;
+  const requestedPort = cfg.port ?? envPort() ?? DEFAULT_PORT;
+  let port = requestedPort === 'auto' ? 0 : requestedPort;
   if (cfg.rpcAddr !== undefined) {
     // Refuse non-loopback binds before anything is spawned.
     ({ host, port } = assertLoopbackRpcAddr(cfg.rpcAddr));
   }
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(
-      `SuiForge: invalid port ${JSON.stringify(cfg.port)} (expected integer 1-65535)`,
+      `SuiForge: invalid port ${JSON.stringify(cfg.port)} (expected integer 1-65535, 0, or 'auto')`,
     );
   }
   if (
@@ -1267,6 +1392,12 @@ function normalizeConfig(cfg: ForkConfig): NormalizedConfig {
     port,
     rpcAddr: host === '::1' ? `[::1]:${port}` : `${host}:${port}`,
     dataDir: resolve(cfg.dataDir),
+    stateDir: resolve(
+      cfg.stateDir ??
+        (process.env.SUIFORGE_STATE_DIR?.trim()
+          ? process.env.SUIFORGE_STATE_DIR
+          : dirname(resolve(cfg.dataDir))),
+    ),
     seedAddresses: validateSeedList(cfg.seedAddresses, 'seed address'),
     seedObjects: validateSeedList(cfg.seedObjects, 'seed object id'),
     startTimeoutMs,
@@ -1600,9 +1731,12 @@ function unlinkLifecycleLockIf(
 
 export class Engine {
   readonly config: ForkConfig;
-  readonly rpcUrl: string;
+  /** Loopback RPC URL. With port 'auto'/0 this is a :0 placeholder
+   *  until start() allocates the real port. */
+  declare readonly rpcUrl: string;
+  private rpcUrlValue: string;
   private readonly cfg: NormalizedConfig;
-  private readonly rpcAddr: string;
+  private rpcAddr: string;
   private readonly stateDir: string;
   private readonly statePath: string;
   private child: ChildProcess | null = null;
@@ -1621,13 +1755,21 @@ export class Engine {
     this.cfg = normalizeConfig(cfg);
     this.config = this.cfg;
     this.rpcAddr = this.cfg.rpcAddr as string;
-    const { host, port } = assertLoopbackRpcAddr(this.rpcAddr);
-    this.rpcUrl =
-      host === '::1' ? `http://[::1]:${port}` : `http://${host}:${port}`;
-    assertLoopbackRpc(this.rpcUrl);
-    // State lives beside the data dir: <dataDir>/../state.json
-    // (conventionally .suiforge/data + .suiforge/state.json).
-    this.stateDir = dirname(this.cfg.dataDir);
+    if (this.cfg.port === 0) {
+      this.rpcUrlValue = 'http://127.0.0.1:0';
+    } else {
+      const { host, port } = assertLoopbackRpcAddr(this.rpcAddr);
+      this.rpcUrlValue =
+        host === '::1' ? `http://[::1]:${port}` : `http://${host}:${port}`;
+      assertLoopbackRpc(this.rpcUrlValue);
+    }
+    Object.defineProperty(this, 'rpcUrl', {
+      enumerable: true,
+      get: () => this.rpcUrlValue,
+    });
+    // State lives in stateDir (default beside the data dir:
+    // <dataDir>/../state.json, conventionally .suiforge/).
+    this.stateDir = this.cfg.stateDir as string;
     this.statePath = join(this.stateDir, 'state.json');
   }
 
@@ -1698,6 +1840,9 @@ export class Engine {
       timestampMs: num('timestamp_ms', 'timestampMs'),
       forkedAtCheckpoint: num('forked_at_checkpoint', 'forkedAtCheckpoint'),
       rpcUrl: this.rpcUrl,
+      ...((raw.network === 'mainnet' || raw.network === 'testnet' || raw.network === 'devnet')
+        ? { network: raw.network as Network }
+        : {}),
     };
     if (
       !Number.isSafeInteger(status.epoch) ||
@@ -1737,8 +1882,11 @@ export class Engine {
 
   /** Current fork status, via `sui-fork --json status --rpc-addr host:port`. */
   async status(timeoutMs?: number): Promise<ForkStatus> {
+    if (timeoutMs !== undefined) {
+      assertTimeoutMs(timeoutMs, 'timeoutMs', { defaultMs: 15_000 });
+    }
     const { stdout } = await this.runCli(
-      ['--json', 'status', '--rpc-addr', this.rpcAddr],
+      ['--json', 'status', `--rpc-addr=${this.rpcAddr}`],
       timeoutMs,
     );
     return this.parseStatus(stdout);
@@ -1845,6 +1993,23 @@ export class Engine {
       binaryPinned: this.lastResolved?.pinned,
       seedAddresses: seeds.seedAddresses,
       seedObjects: seeds.seedObjects,
+      // Seed verification + pin-freshness verdict recorded at fresh
+      // boot (CLI start) survive warp/advance/adopt rewrites for the
+      // same fork instance, so attach can carry them into the record
+      // instead of completeness-by-absence.
+      seedVerification:
+        prevBelongs && prev && Array.isArray(prev.seedVerification)
+          ? prev.seedVerification
+          : null,
+      pinConsistentRange:
+        prevBelongs && prev &&
+        (prev.pinConsistentRange === 'in' ||
+          prev.pinConsistentRange === 'out' ||
+          prev.pinConsistentRange === 'unknown')
+          ? prev.pinConsistentRange
+          : null,
+      allowAgedPin:
+        prevBelongs && prev && prev.allowAgedPin === true ? true : null,
       // Original fork start, preserved across rewrites for the same
       // fork instance (not the rewrite time, not a previous fork's).
       startedAt:
@@ -1941,6 +2106,7 @@ export class Engine {
   private async withLifecycleLock<T>(
     createDir: boolean,
     fn: () => Promise<T>,
+    opts?: { deadlineMs?: number },
   ): Promise<T> {
     const contextKey = resolve(this.stateDir);
     if (
@@ -1962,8 +2128,10 @@ export class Engine {
     ensureSafeDir(this.stateDir);
     const lockPath = join(this.stateDir, '.lifecycle.lock');
     const token = randomBytes(16).toString('hex');
-    const deadline =
-      Date.now() + Math.max(30_000, this.cfg.startTimeoutMs + 10_000);
+    // 08 L2: lock wait is bounded by the caller's deadline when given
+    // (start: the whole-start budget); otherwise capped at 60s so a
+    // huge startTimeoutMs cannot make stop/warp wait ~24h.
+    const deadline = opts?.deadlineMs ?? Date.now() + 60_000;
     let owned: { dev: number; ino: number } | null = null;
     for (;;) {
       try {
@@ -2107,11 +2275,15 @@ export class Engine {
    * different checkpoint.
    */
   async start(): Promise<ForkStatus> {
-    // Coalesce concurrent starts (GAP 7): two racing calls must not both
-    // spawn on the same port/dataDir and orphan the first child.
     if (this.startInFlight) return this.startInFlight;
+    // 08 L2: startTimeoutMs bounds the WHOLE start from this call:
+    // queue wait + lifecycle-lock wait + pre-probe work + probe.
+    // Post-failure cleanup (stopInternal) is explicitly outside it.
+    const deadlineMs = Date.now() + this.cfg.startTimeoutMs;
     this.startInFlight = this.enqueue(() =>
-      this.withLifecycleLock(true, () => this.startOnce()),
+      this.withLifecycleLock(true, () => this.startOnce(deadlineMs), {
+        deadlineMs,
+      }),
     ).finally(() => {
       this.startInFlight = null;
     });
@@ -2132,7 +2304,29 @@ export class Engine {
     }
   }
 
-  private async startOnce(): Promise<ForkStatus> {
+  private async startOnce(deadlineMs?: number): Promise<ForkStatus> {
+    // Seed guardrails on the boot path (09 P7): an oversized manifest
+    // refuses here as a named config/seed error, not as an opaque argv
+    // spawn failure or a boot-timeout minutes later. Warnings (large
+    // manifest) are loud on stderr. Constructor stays guard-free so
+    // stop/status on an edited config are never trapped.
+    const guard = assertSeedManifest(
+      { seedAddresses: this.cfg.seedAddresses, seedObjects: this.cfg.seedObjects },
+      { allowEmpty: true },
+    );
+    for (const w of guard.warnings) {
+      process.stderr.write(`WARNING: seed guard: ${w}\n`);
+    }
+    if (this.cfg.port === 0) {
+      // Auto-port (parallel lanes): allocate once, then this
+      // instance (incl. snapshot restarts via config.port) keeps it.
+      const port = await allocateFreePort();
+      this.cfg.port = port;
+      this.cfg.rpcAddr = `127.0.0.1:${port}`;
+      this.rpcAddr = this.cfg.rpcAddr;
+      this.rpcUrlValue = `http://127.0.0.1:${port}`;
+      assertLoopbackRpc(this.rpcUrlValue);
+    }
     this.assertStatePathSafe();
     // A planted symlink *inside* the dataDir (cloned repo / tarball:
     // e.g. data/seed_manifest.json -> ../../Published.toml) must
@@ -2145,16 +2339,31 @@ export class Engine {
       assertSafeDir(this.cfg.dataDir);
       assertSafeTreeSync(this.cfg.dataDir);
     }
-    // startTimeoutMs bounds the whole start, probe included: a hung
-    // status CLI must not overshoot it by its own 15s timeout.
-    const deadline = Date.now() + this.cfg.startTimeoutMs;
+    const deadline = deadlineMs ?? Date.now() + this.cfg.startTimeoutMs;
+    if (Date.now() > deadline) {
+      throw new Error(
+        `SuiForge: sui-fork start exceeded startTimeoutMs=${this.cfg.startTimeoutMs}ms ` +
+          'before probing (queue/lock/pre-checks); nothing was spawned.',
+      );
+    }
     const existing = await this.status(
       Math.max(1, Math.min(15_000, deadline - Date.now())),
     ).catch((err) => {
-      // A trust refusal is not "not running": never fall through to
-      // spawning (or adopting) around an unverified ambient binary.
       if (err instanceof EngineTrustError) throw err;
-      return null;
+      // 08 L7: a timeout or malformed status means something is
+      // answering/wedged on the port — refuse to spawn onto it.
+      // Connection-refused and plain non-zero status exits are the
+      // CLI's "not running" shapes (spawn then surfaces real binary
+      // errors, e.g. bad interpreter / immediate exit, precisely).
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/timed out|timeout|could not parse .*status output/i.test(msg)) {
+        return null;
+      }
+      throw new Error(
+        `SuiForge: adopt-probe status at ${this.rpcUrl} failed (${msg}); ` +
+          'refusing to spawn onto a possibly wedged fork. Stop it ' +
+          '(`suiforge stop`) or choose another port.',
+      );
     });
     if (existing) {
       if (
@@ -2239,10 +2448,16 @@ export class Engine {
     // but record the manifest as unknown (below), never as cfg.
     const prevState = readState(this.stateDir);
     let dataNonEmpty = false;
+    let dataDirUnreadable = false;
     try {
       dataNonEmpty = readdirSync(this.cfg.dataDir).length > 0;
-    } catch {
-      dataNonEmpty = false;
+    } catch (err) {
+      // 08 L7: readdir failure is not "empty" — manifest must be
+      // unknown, never claimed as cfg on possibly pre-existing data.
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        dataDirUnreadable = true;
+        dataNonEmpty = true;
+      }
     }
     let manifestClaim: 'cfg' | 'unknown' = dataNonEmpty ? 'unknown' : 'cfg';
     if (prevState && prevState.dataDir === this.cfg.dataDir) {
@@ -2303,6 +2518,12 @@ export class Engine {
       }
     }
 
+    if (Date.now() > deadline) {
+      throw new Error(
+        `SuiForge: sui-fork start exceeded startTimeoutMs=${this.cfg.startTimeoutMs}ms ` +
+          'before spawn (pre-checks); nothing was spawned.',
+      );
+    }
     const binary = this.binary();
     // GAP 6: dataDir/stateDir must be real directories (not planted
     // links) before the engine is spawned writing under them, and
@@ -2310,25 +2531,31 @@ export class Engine {
     // through indefinitely.
     ensureSafeDir(this.cfg.dataDir);
     ensureSafeDir(this.stateDir);
+    // engine.log rotation (P-8): appends across every start; cap at
+    // 10MB keeping one generation. Only a real regular file rotates.
+    try {
+      const logPath = join(this.stateDir, 'engine.log');
+      const lst = lstatSync(logPath);
+      if (lst.isFile() && !lst.isSymbolicLink() && lst.size > 10 * 1024 * 1024) {
+        renameSync(logPath, `${logPath}.1`);
+      }
+    } catch { /* no log yet */ }
     const logFd = safeOpenAppendSync(join(this.stateDir, 'engine.log'), {
       anchor: this.stateDir,
     });
 
+    // --flag=value for free-string values (05 L6 argv hardening).
     const args = [
       'start',
-      '--network',
-      this.cfg.network,
-      '--data-dir',
-      this.cfg.dataDir,
-      '--rpc-addr',
-      this.rpcAddr,
+      `--network=${this.cfg.network}`,
+      `--data-dir=${this.cfg.dataDir}`,
+      `--rpc-addr=${this.rpcAddr}`,
     ];
     if (this.cfg.checkpoint !== undefined) {
-      args.push('--checkpoint', String(this.cfg.checkpoint));
+      args.push(`--checkpoint=${this.cfg.checkpoint}`);
     }
-    // Seed manifest: immutable boot-time enumeration scope (DECISION N8).
-    for (const address of this.cfg.seedAddresses) args.push('--address', address);
-    for (const object of this.cfg.seedObjects) args.push('--object', object);
+    for (const address of this.cfg.seedAddresses) args.push(`--address=${address}`);
+    for (const object of this.cfg.seedObjects) args.push(`--object=${object}`);
 
     let child: ChildProcess;
     try {
@@ -2368,6 +2595,7 @@ export class Engine {
 
     let lastError: Error | null = null;
     let probeAnswered = false;
+    let probeDelayMs = 100;
     try {
     while (Date.now() < deadline) {
       const spawnError = this.childError as Error | null;
@@ -2438,7 +2666,11 @@ export class Engine {
         if (probeAnswered) throw err;
         if (this.childError || this.childExit) continue; // loop head throws precisely
         lastError = err as Error;
-        const wait = Math.min(250, Math.max(0, deadline - Date.now()));
+        // Exponential backoff 100ms -> 2s cap (P-1): a seeded boot
+        // takes ~10s; flat 250ms polling spawned ~40 status CLIs
+        // competing with the seeding engine.
+        const wait = Math.min(probeDelayMs, Math.max(0, deadline - Date.now()));
+        probeDelayMs = Math.min(2_000, probeDelayMs * 2);
         if (wait > 0) await sleep(wait);
       }
     }
@@ -2615,7 +2847,9 @@ export class Engine {
    * Note DECISION N3: warp moves the Clock timestamp only — it does NOT
    * advance the epoch, rotate validators, or distribute rewards.
    */
-  async warp(seconds: number): Promise<{ digest?: string; status: ForkStatus }> {
+  async warp(
+    seconds: number,
+  ): Promise<{ digest?: string; status: ForkStatus; before: ForkStatus; observedDeltaMs: number }> {
     return this.enqueue(() =>
       this.withLifecycleLock(false, () => this.warpOnce(seconds)),
     );
@@ -2623,7 +2857,7 @@ export class Engine {
 
   private async warpOnce(
     seconds: number,
-  ): Promise<{ digest?: string; status: ForkStatus }> {
+  ): Promise<{ digest?: string; status: ForkStatus; before: ForkStatus; observedDeltaMs: number }> {
     if (!Number.isFinite(seconds) || seconds <= 0) {
       throw new Error(
         `SuiForge: warp seconds must be a positive number, got ${JSON.stringify(seconds)}`,
@@ -2638,21 +2872,31 @@ export class Engine {
           '(duration must fit in a safe integer number of milliseconds)',
       );
     }
+    // 02 M4: read status before/after and verify the Clock moved.
+    const before = await this.status();
     const { stdout } = await this.runCli(
       [
         '--json',
         'advance-clock',
-        '--rpc-addr',
-        this.rpcAddr,
-        '--duration-ms',
-        String(durationMs),
+        `--rpc-addr=${this.rpcAddr}`,
+        `--duration-ms=${durationMs}`,
       ],
       60_000,
     );
     const digest = parseDigest(stdout);
     const status = await this.status();
+    const observedDeltaMs = status.timestampMs - before.timestampMs;
+    if (!(before.timestampMs > 0 && observedDeltaMs >= durationMs - 1)) {
+      throw new Error(
+        `SuiForge: warp unverified — Clock timestampMs moved ${observedDeltaMs}ms, ` +
+          `requested ${durationMs}ms (before=${before.timestampMs}, after=${status.timestampMs}); ` +
+          'refusing to report a warp that did not happen',
+      );
+    }
     if (status.pid !== undefined) this.writeState(status, status.pid);
-    return digest ? { digest, status } : { status };
+    return digest
+      ? { digest, status, before, observedDeltaMs }
+      : { status, before, observedDeltaMs };
   }
 
   /** Seal a new local checkpoint without advancing the Clock. */
@@ -2660,11 +2904,19 @@ export class Engine {
     return this.enqueue(() =>
       this.withLifecycleLock(false, async () => {
         this.assertStatePathSafe();
+        const before = await this.status();
         await this.runCli(
-          ['--json', 'advance-checkpoint', '--rpc-addr', this.rpcAddr],
+          ['--json', 'advance-checkpoint', `--rpc-addr=${this.rpcAddr}`],
           60_000,
         );
         const status = await this.status();
+        if (!(status.checkpoint > before.checkpoint)) {
+          throw new Error(
+            `SuiForge: advanceCheckpoint unverified — checkpoint ${before.checkpoint} -> ${status.checkpoint}; ` +
+              'refusing to report an advance that did not happen',
+          );
+        }
+        status.checkpointBefore = before.checkpoint;
         if (status.pid !== undefined) this.writeState(status, status.pid);
         return status;
       }),
@@ -2883,14 +3135,25 @@ export async function pullEngine(
     maxBytes: number,
   ): Promise<Buffer> => {
     let response: Response;
-    try {
-      response = await fetchImpl(url, {
-        ...init,
-        signal: init.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-    } catch (err) {
+    // One retry on transient network failure (08 L5); digest pins
+    // make a retry safe — nothing is trusted from either attempt.
+    let lastErr: unknown;
+    response = undefined as unknown as Response;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        response = await fetchImpl(url, {
+          ...init,
+          signal: init.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr !== undefined) {
       throw new Error(
-        `SuiForge: engine pull failed fetching ${what}: ${(err as Error).message}`,
+        `SuiForge: engine pull failed fetching ${what} (after 1 retry): ${(lastErr as Error).message}`,
       );
     }
     if (!response.ok) {
@@ -2992,6 +3255,16 @@ export async function pullEngine(
         `SuiForge: manifest list for ${ENGINE_IMAGE}:${tag} has no linux/${registryArch} image`,
       );
     }
+    // The digest is registry-supplied and interpolated into the next
+    // request URL path. The fetched manifest must still match the pin
+    // below, so this is defence in depth: only a canonical sha256
+    // digest may reach the URL, never an arbitrary path segment.
+    if (!/^sha256:[0-9a-f]{64}$/.test(entry.digest)) {
+      throw new Error(
+        `SuiForge: manifest list for ${ENGINE_IMAGE}:${tag} has a malformed ` +
+          `linux/${registryArch} digest; refusing to follow it`,
+      );
+    }
     ({ bytes: manifestBytes, json: manifest } = await fetchManifest(entry.digest));
   }
   const manifestDigest = sha256Digest(manifestBytes);
@@ -3077,10 +3350,22 @@ export async function pullEngine(
     arch,
     pulledAt: (opts.now ? opts.now() : new Date()).toISOString(),
   };
-  safeWriteFileSync(sidecarPath, `${JSON.stringify(sidecar, null, 2)}\n`, {
-    mode: 'atomic',
-    anchor: dest,
-  });
+  try {
+    safeWriteFileSync(sidecarPath, `${JSON.stringify(sidecar, null, 2)}\n`, {
+      mode: 'atomic',
+      anchor: dest,
+    });
+  } catch (err) {
+    // 08 L5: partial install disclosure — binary landed and verified,
+    // sidecar did not. Name both + recovery instead of "pull failed".
+    throw new Error(
+      `SuiForge: engine pull PARTIAL: verified binary installed at ${path} ` +
+        `(sha256 ${binarySha256}) but sidecar write to ${sidecarPath} failed: ` +
+        `${err instanceof Error ? err.message : String(err)}. The binary is ` +
+        'usable (digest-pinned); re-run `suiforge engine pull` to rewrite ' +
+        'the sidecar, or remove both files to roll back.',
+    );
+  }
 
   let version = tag.replace(/^mainnet-v?/, '').replace(/-arm64$/, '');
   if (platform === process.platform && arch === process.arch) {

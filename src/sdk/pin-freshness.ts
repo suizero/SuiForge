@@ -30,7 +30,13 @@
 // The probe is read-only GraphQL; a network failure is "unknown"
 // (warn, never block), only a positive outside-consistent-range
 // answer is "out".
-import { assertNetwork, graphqlUrlForNetwork, type Network } from '../network.js';
+import {
+  assertGraphqlUrl,
+  assertNetwork,
+  graphqlUrlForNetwork,
+  type Network,
+} from '../network.js';
+import { assertTimeoutMs } from '../timeouts.js';
 
 /**
  * Measured address-enumeration consistent-range window (public
@@ -56,6 +62,11 @@ export interface PinFreshness {
   consistentRange: PinConsistentRange;
   /** Address probed, when one was supplied. */
   probeAddress: string | null;
+  /** All addresses probed (capped); probeAddress is the first. */
+  probeAddresses: string[];
+  /** True when a non-default GraphQL endpoint supplied the verdict:
+   *  endpoint-asserted, not the named network's public endpoint. */
+  endpointAsserted: boolean;
   /** Why the verdict is unknown / extra context, when present. */
   detail: string | null;
   checkedAtMs: number;
@@ -116,8 +127,12 @@ export async function checkPinFreshness(
     network?: Network;
     /** Seed address to probe enumeration for (the failing surface). */
     probeAddress?: string;
+    /** Seed addresses to probe (all, up to a cap). Overrides probeAddress. */
+    probeAddresses?: readonly string[];
     /** Override GraphQL endpoint (e.g. an archive provider). */
     graphqlUrl?: string;
+    /** Explicit opt-in for loopback http GraphQL (local archive/test). */
+    allowLoopbackGraphql?: boolean;
     fetchFn?: typeof fetch;
     nowMs?: number;
     timeoutMs?: number;
@@ -129,11 +144,37 @@ export async function checkPinFreshness(
         `got ${JSON.stringify(checkpoint)}`,
     );
   }
+  // 08 L1: invalid timeoutMs is a programmer error and throws, never
+  // masked as "probe unreachable".
+  const timeoutMs = assertTimeoutMs(opts?.timeoutMs, 'timeoutMs', {
+    defaultMs: 5_000,
+  });
   const network = assertNetwork(opts?.network, 'pin-freshness network');
-  const graphqlUrl = opts?.graphqlUrl ?? graphqlUrlForNetwork(network);
-  const probeAddress = opts?.probeAddress
-    ? normalizeProbeAddress(opts.probeAddress)
-    : null;
+  // 05 L3: validate override before any fetch; loopback http only
+  // with explicit opt-in; non-default endpoint is endpoint-asserted.
+  const endpoint =
+    opts?.graphqlUrl !== undefined
+      ? assertGraphqlUrl(opts.graphqlUrl, {
+          network,
+          allowLoopbackHttp: opts.allowLoopbackGraphql === true,
+        })
+      : { url: graphqlUrlForNetwork(network), isDefaultEndpoint: true, endpointAsserted: false };
+  const graphqlUrl = endpoint.url;
+  // Probe every seed address (capped): probing only the first missed
+  // per-address upstream failures. The consistent range is global, so
+  // the cap is generous; beyond it the verdict detail says so.
+  const MAX_PROBE_ADDRESSES = 50;
+  const requested = opts?.probeAddresses?.length
+    ? [...opts.probeAddresses]
+    : opts?.probeAddress
+      ? [opts.probeAddress]
+      : [];
+  const probeAddresses = [...new Set(requested.map(normalizeProbeAddress))].slice(
+    0,
+    MAX_PROBE_ADDRESSES,
+  );
+  const probeTruncated = requested.length > probeAddresses.length;
+  const probeAddress = probeAddresses[0] ?? null;
   const nowMs = opts?.nowMs ?? Date.now();
   const base: PinFreshness = {
     checkpoint,
@@ -143,15 +184,20 @@ export async function checkPinFreshness(
     ageMs: null,
     consistentRange: 'unknown',
     probeAddress,
+    probeAddresses,
+    endpointAsserted: !endpoint.isDefaultEndpoint,
     detail: null,
     checkedAtMs: nowMs,
   };
   const query =
     `{ checkpoint(sequenceNumber: ${checkpoint}) { timestamp }` +
-    (probeAddress
-      ? ` address(address: "${probeAddress}", atCheckpoint: ${checkpoint})` +
-        ' { objects(first: 1) { nodes { address } } }'
-      : '') +
+    probeAddresses
+      .map(
+        (a, i) =>
+          ` a${i}: address(address: "${a}", atCheckpoint: ${checkpoint})` +
+          ' { objects(first: 1) { nodes { address } } }',
+      )
+      .join('') +
     ' }';
   let body: any;
   try {
@@ -160,8 +206,17 @@ export async function checkPinFreshness(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query }),
-      signal: AbortSignal.timeout(opts?.timeoutMs ?? 5_000),
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
     });
+    if (res && typeof res === 'object' && 'ok' in res && res.ok === false) {
+      return {
+        ...base,
+        detail:
+          `pin-freshness probe HTTP ${typeof res.status === 'number' ? res.status : 'error'} ` +
+          `from ${graphqlUrl}; freshness unverified`,
+      };
+    }
     body = await res.json();
   } catch (err) {
     return {
@@ -185,16 +240,32 @@ export async function checkPinFreshness(
   if (messages.some((m) => /outside consistent range/i.test(m))) {
     return { ...base, consistentRange: 'out', detail: messages.join('; ') };
   }
-  if (probeAddress && body?.data?.address !== null &&
-      body?.data?.address !== undefined && messages.length === 0) {
-    return { ...base, consistentRange: 'in' };
+  const probedOk =
+    probeAddresses.length > 0 &&
+    probeAddresses.every((_, i) => {
+      const v = body?.data?.[`a${i}`] ?? (i === 0 ? body?.data?.address : undefined);
+      return v !== null && v !== undefined;
+    });
+  if (probedOk && messages.length === 0) {
+    return {
+      ...base,
+      consistentRange: 'in',
+      ...(probeTruncated
+        ? {
+            detail:
+              `probed ${probeAddresses.length} of ${requested.length} seed ` +
+              'addresses (cap); consistent range is global, per-address ' +
+              'failures beyond the cap are unprobed',
+          }
+        : {}),
+    };
   }
   return {
     ...base,
     detail:
       messages.length > 0
         ? `pin-freshness probe inconclusive: ${messages.join('; ')}`
-        : probeAddress
+        : probeAddresses.length > 0
           ? 'pin-freshness probe returned no address result; freshness unverified'
           : 'no probe address supplied; age only, consistent range unverified',
   };

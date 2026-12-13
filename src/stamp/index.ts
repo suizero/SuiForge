@@ -77,6 +77,7 @@
 //    and the summary, GREEN and YELLOW included. Omitting the journal
 //    entirely remains the documented legacy taint-only call.
 
+import { escapeMarkdownInline } from '../markdown.js';
 import { isNetwork, type Network } from '../network.js';
 
 export type StampColor = 'GREEN' | 'YELLOW' | 'RED';
@@ -258,6 +259,10 @@ export function classifyExecutionTier(entry: {
   signatureScheme?: unknown;
   signer?: unknown;
   sender?: unknown;
+  /** Base64 Ed25519 signature submitted with the tx (public evidence). */
+  signature?: unknown;
+  /** sha256:<hex> of the exact tx bytes that were signed. */
+  txBytesHash?: unknown;
 }): ExecutionTierClassification {
   const claimed = entry?.executionTier;
   const impersonated = entry?.impersonated;
@@ -307,14 +312,27 @@ export function classifyExecutionTier(entry: {
       typeof entry.signer === 'string' && entry.signer !== '' &&
       (typeof entry.sender !== 'string' || entry.sender === '' ||
         entry.signer.toLowerCase() === entry.sender.toLowerCase());
-    if (entry.signed !== true || !schemeOk || !signerOk) {
+    // F3 (0.1.6): tier strings alone are claims, not evidence. The
+    // producer journals the submitted signature + tx-bytes hash so a
+    // verifier can check the signature over exactly those bytes;
+    // without both, the signed claim caps at YELLOW. (A hand-written
+    // journal can still fabricate both strings — that is the sealed-
+    // record/signature boundary, disclosed in docs; what this closes
+    // is GREEN on bare tier/signed/signer assertions.)
+    const proofOk =
+      typeof entry.signature === 'string' &&
+      entry.signature.length >= 80 &&
+      /^[A-Za-z0-9+/]+={0,2}$/.test(entry.signature) &&
+      typeof entry.txBytesHash === 'string' &&
+      /^sha256:[0-9a-f]{64}$/.test(entry.txBytesHash);
+    if (entry.signed !== true || !schemeOk || !signerOk || !proofOk) {
       return {
         tier: 'real-signed-tx',
         greenEligible: false,
         problem:
           'execution tier claims real-signed-tx without recorded ' +
-          'signed Ed25519 evidence (signed/signatureScheme/signer) — ' +
-          'signed-tier evidence is unverified',
+          'signed Ed25519 evidence (signed/signatureScheme/signer/' +
+          'signature/txBytesHash) — signed-tier evidence is unverified',
         problemSeverity: 'YELLOW',
       };
     }
@@ -472,6 +490,19 @@ export interface StampJournalEntry {
   /** Signer address for signed executes; must equal sender. */
   signer?: unknown;
   sender?: unknown;
+  /** Execution outcome: 'success' | 'abort' | 'error' (F2). */
+  status?: unknown;
+  /** True = author-asserted via public logJournal (0.1.6): can only
+   *  downgrade, never count as a proven step or neutral evidence. */
+  authorAsserted?: unknown;
+  /** 'sdk' = produced internally; 'author' = author-asserted. */
+  provenance?: unknown;
+  /** Base64 signature submitted (signed tier proof, F3). */
+  signature?: unknown;
+  /** sha256:<hex> of signed tx bytes (F3). */
+  txBytesHash?: unknown;
+  /** Tx expiration as journalled by the producer (F5 epoch fence). */
+  expiration?: unknown;
 }
 
 /**
@@ -505,6 +536,8 @@ export interface TaintEntry {
   seq?: number;
   /** See StampJournalEntry.phaseSeq. */
   phaseSeq?: number;
+  provenance?: 'sdk' | 'author';
+  authorAsserted?: boolean;
 }
 
 export interface StampOptions {
@@ -603,6 +636,16 @@ export interface StampOptions {
    * when this option is absent/false — evidence wins over the flag.
    */
   customClientUsed?: boolean | null;
+  /**
+   * Explicit legacy opt-in (0.1.6, F4): omitted provenance options
+   * (network / seedManifestVerified / engineBinaryPinned / attached /
+   * customClientUsed) cap the stamp at YELLOW by default — unknown
+   * provenance must never grade GREEN. Set true only for a documented
+   * legacy caller that cannot supply them; the stamp then carries a
+   * disclosure naming the unrecorded fields instead of the cap.
+   * Supplied-but-bad values still cap either way.
+   */
+  allowUnknownProvenance?: boolean;
 }
 
 export const DEFAULT_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
@@ -709,7 +752,32 @@ const SETUP_YELLOW_KINDS = new Set([
 ]);
 
 /** Housekeeping: never downgrades, and never counts as an exploit step. */
-const NEUTRAL_KINDS = new Set(['snapshot', 'revert']);
+const NEUTRAL_KINDS = new Set(['snapshot', 'revert', 'snapshot-delete']);
+
+/**
+ * Every journal kind the stamp recognises (F8 registry): producer
+ * kinds and stamp vocabulary are maintained in two places, and the
+ * seed-check / flash-loan drift showed a new producer kind silently
+ * grading as "unrecognised". A test scans src/ for logJournal kind
+ * literals and asserts each is listed here. Cap kinds
+ * (flash-loan / oracle-manipulation) are recognised AS caps: setup
+ * YELLOW, exploit RED, with cap-accurate reasons.
+ */
+export const RECOGNISED_JOURNAL_KINDS: readonly string[] = Object.freeze([
+  'execute', 'execute-error', 'move-publish', 'move-upgrade',
+  'impersonate', 'deal', 'deal-merge', 'ephemeral', 'signed-ephemeral',
+  'warp', 'advance', 'epoch', 'randomness', 'validator-read',
+  'denylist-read', 'bridge-read', 'dependency-unknown',
+  'snapshot', 'revert', 'snapshot-delete', 'phase', 'create', 'attach', 'close',
+  'resolve-objects', 'dynamic-field-closure', 'move-build',
+  'signed-actor', 'custom-client', 'raw-client',
+  'seed-check', 'unseeded-read', 'dynamic-field-limit', 'tracking-failed',
+  'flash-loan', 'oracle-manipulation', 'note',
+  'execute-prepare', 'restart', 'pin-freshness',
+  'dynamic-field-empty-seeded', 'state-verification',
+  'state-verification-unverified',
+]);
+const CAP_JOURNAL_KINDS = new Set(['flash-loan', 'oracle-manipulation']);
 
 /**
  * Detail markers for taint that rides on an `execute` entry instead of
@@ -936,9 +1004,10 @@ interface NormalizedEntry {
   detailRaw: string;
   phaseSeq: number | null;
   phaseSeqInvalid: boolean;
+  authorAsserted: boolean;
 }
 
-const ENTRY_KEYS = new Set(['kind', 'phase', 'detail', 'at', 'strategy', 'seq', 'phaseSeq']);
+const ENTRY_KEYS = new Set(['kind', 'phase', 'detail', 'at', 'strategy', 'seq', 'phaseSeq', 'provenance', 'authorAsserted']);
 
 function normalizeEntry(raw: unknown): NormalizedEntry {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -954,6 +1023,7 @@ function normalizeEntry(raw: unknown): NormalizedEntry {
       detailRaw: '',
       phaseSeq: null,
       phaseSeqInvalid: false,
+      authorAsserted: false,
     };
   }
   const entry = raw as Record<string, unknown>;
@@ -1020,6 +1090,8 @@ function normalizeEntry(raw: unknown): NormalizedEntry {
     phaseSeqInvalid:
       phaseSeqRaw !== undefined &&
       !(typeof phaseSeqRaw === 'number' && Number.isInteger(phaseSeqRaw) && phaseSeqRaw >= -1),
+    authorAsserted:
+      entry.authorAsserted === true || entry.provenance === 'author',
   };
 }
 
@@ -1201,9 +1273,15 @@ function computeStampInner(
     phaseSeqInvalid: boolean;
     phaseFrom: unknown;
     phaseTo: unknown;
+    /** 'success'|'abort'|'error'|null(unrecorded)|'invalid' (F2). */
+    status: 'success' | 'abort' | 'error' | null | 'invalid';
+    /** Author-asserted entry (public logJournal): downgrade-only. */
+    authorAsserted: boolean;
+    /** Malformed provenance/authorAsserted flag values. */
+    provenanceInvalid: boolean;
   }
   const JOURNAL_NEUTRAL_KINDS = new Set([
-    'snapshot', 'revert', 'phase', 'create', 'attach', 'close',
+    'snapshot', 'revert', 'snapshot-delete', 'phase', 'create', 'attach', 'close', 'note',
     'resolve-objects', 'dynamic-field-closure',
     // Move compilation provenance (git-dependency fetch warning /
     // SUIFORGE_OFFLINE refusal): not an execution and not a cheatcode,
@@ -1247,6 +1325,7 @@ function computeStampInner(
           tier: { tier: 'unrecorded-legacy', greenEligible: false },
           sensitiveLinkage: false,
           unknownDependencyPackages: [],
+          status: null, authorAsserted: false, provenanceInvalid: false,
         });
         return;
       }
@@ -1279,6 +1358,8 @@ function computeStampInner(
         signatureScheme: j.signatureScheme,
         signer: j.signer,
         sender: j.sender,
+        signature: j.signature,
+        txBytesHash: j.txBytesHash,
       });
       const fidelityKinds = new Set<string>();
       if (Array.isArray(targetsRaw)) {
@@ -1291,6 +1372,12 @@ function computeStampInner(
           const fn = (m[3] ?? '').toLowerCase();
           if (pkg === '2' && mod === 'random') fidelityKinds.add('randomness');
           else if (pkg === '2' && mod === 'tx_context' && fn.includes('epoch')) fidelityKinds.add('epoch');
+          // F5: stamp detector must match producer detectFidelitySignals:
+          // 0x3 system modules and 0x2 authenticator/jwk were producer-only,
+          // so a journal-only recompute graded them clean.
+          else if (pkg === '3' && (mod === 'sui_system' || mod === 'validator' ||
+                   mod === 'validator_set' || mod === 'staking_pool')) fidelityKinds.add('validator-read');
+          else if (pkg === '2' && (mod === 'authenticator_state' || mod === 'jwk')) fidelityKinds.add('epoch');
           else if (pkg === '2' && mod === 'validator') fidelityKinds.add('validator-read');
           else if (pkg === '2' && (mod === 'deny_list' || mod === 'coin_regulation' ||
                    (mod === 'coin' && fn.startsWith('deny_list')))) fidelityKinds.add('denylist-read');
@@ -1310,6 +1397,14 @@ function computeStampInner(
           else if (short === '0x403') fidelityKinds.add('denylist-read');
           else if (short === '0x9') fidelityKinds.add('bridge-read');
         }
+      }
+      // F5: tx expiration (epoch-bound validity) journalled by the
+      // producer as `expiration`; any recorded expiration is epoch
+      // dependence, exactly as detectFidelitySignals taints it.
+      const expirationRaw = j.expiration;
+      if (expirationRaw !== undefined && expirationRaw !== null &&
+          expirationRaw !== '' && expirationRaw !== 'none') {
+        fidelityKinds.add('epoch');
       }
       // Transitive evidence (Wave 10): system objects in
       // post-execution object changes and system-package events
@@ -1449,6 +1544,19 @@ function computeStampInner(
           !(typeof phaseSeqRaw === 'number' && Number.isInteger(phaseSeqRaw) && phaseSeqRaw >= -1),
         phaseFrom: phaseFromRaw,
         phaseTo: phaseToRaw,
+        status:
+          j.status === 'success' || j.status === 'abort' || j.status === 'error'
+            ? j.status
+            : j.status === undefined || j.status === null
+              ? null
+              : 'invalid',
+        authorAsserted:
+          j.authorAsserted === true || j.provenance === 'author',
+        provenanceInvalid:
+          (j.authorAsserted !== undefined && typeof j.authorAsserted !== 'boolean') ||
+          (j.provenance !== undefined && j.provenance !== 'sdk' && j.provenance !== 'author') ||
+          (j.authorAsserted === false && j.provenance === 'author') ||
+          (j.authorAsserted === true && j.provenance === 'sdk'),
       });
     });
   }
@@ -1470,6 +1578,8 @@ function computeStampInner(
     for (const e of journalEntries) {
       // Tier evidence lives on execute entries; move-publish/upgrade
       // announcement entries duplicate the underlying execute.
+      // Author-asserted executes are claims, not tier evidence.
+      if (e.authorAsserted) continue;
       if (e.kind !== 'execute' && e.kind !== 'execute-error') continue;
       summary[e.phase][e.tier.tier] += 1;
       if (e.phase === 'exploit') {
@@ -1557,6 +1667,11 @@ function computeStampInner(
     let prevPhase: 'setup' | 'exploit' = initialPhase;
     for (const e of journalEntries) {
       if (e.kind !== 'phase') continue;
+      if (e.authorAsserted || e.provenanceInvalid) {
+        add('red:phase-transition-malformed', 'RED',
+          'author-asserted/malformed-provenance phase-transition journal entry — phase provenance cannot be verified');
+        continue;
+      }
       const m = /^\s*phase(?:=|\s+)(setup|exploit)(?:\s*->\s*(setup|exploit))?\s*$/.exec(e.detailRaw);
       const detailFrom = m && m[2] ? (m[1] as 'setup' | 'exploit') : null;
       const detailTo = m ? ((m[2] ?? m[1]) as 'setup' | 'exploit') : null;
@@ -1607,10 +1722,12 @@ function computeStampInner(
      *  when a journal was supplied). */
     countedExploitStep: boolean;
   }
+  let phaseSeqMinusOneReliedOn = false;
   const assessPhase = (
     label: 'setup' | 'exploit',
     phaseSeq: number | null,
     key: OrderKey,
+    authorAsserted = false,
   ): PhaseAssessment => {
     if (!journalSupplied) {
       // Legacy taint-only call: no timeline exists to corroborate or
@@ -1625,7 +1742,15 @@ function computeStampInner(
       if (provenBefore(t.key, key)) timelinePhase = t.to;
     }
     let proofValid = false;
-    if (phaseSeq === -1 && label === 'setup') proofValid = true;
+    if (phaseSeq === -1 && label === 'setup' && !authorAsserted) {
+      // F10: -1 is the initial-setup bound. It remains valid for a
+      // bound setup op settling after the flip (by design), but when
+      // the timeline already shows exploit it is relied-on proof the
+      // journal alone cannot authenticate — disclose it. Interleaving
+      // between proven exploit steps still grades RED below.
+      proofValid = true;
+      if (timelinePhase === 'exploit') phaseSeqMinusOneReliedOn = true;
+    }
     else if (phaseSeq !== null && phaseSeq >= 0) {
       const t = transitionBySeq.get(phaseSeq);
       if (t && t.to === label && provenBefore(t.key, key)) proofValid = true;
@@ -1646,11 +1771,21 @@ function computeStampInner(
   };
   const taintAssessments = entries.map((entry, i) =>
     assessPhase(entry.phase, entry.phaseSeq,
-      { seq: entry.seq, atMs: entry.atMs, source: 'taint', index: i }));
+      { seq: entry.seq, atMs: entry.atMs, source: 'taint', index: i },
+      entry.authorAsserted));
   const journalAssessments = new Map<number, PhaseAssessment>(
     journalEntries.map((e) => [e.index, assessPhase(e.phase, e.phaseSeq,
-      { seq: e.seq, atMs: e.atMs, source: 'journal', index: e.index })]),
+      { seq: e.seq, atMs: e.atMs, source: 'journal', index: e.index },
+      e.authorAsserted)]),
   );
+  if (phaseSeqMinusOneReliedOn) {
+    disclosures.add(
+      'a setup-labelled entry relies on phaseSeq=-1 (initial-setup bound) ' +
+      'after the journalled timeline entered exploit — bound-phase proof ' +
+      'is internal consistency, not authentication; a hand-written journal ' +
+      'could assert it (sealed/signed records are the authenticity boundary)',
+    );
+  }
   const privilegedIds = new Set<string>();
   const recordPrivileged = (a: PrivilegedAction) => {
     const id = `${a.source}|${a.seq ?? ''}|${a.kind}|${a.digest ?? ''}|${a.detail}`;
@@ -1665,11 +1800,31 @@ function computeStampInner(
   // reason in the journal loop — never silently dropped).
   const journalExecs = journalEntries.filter((e) => {
     if (e.digest === null || !JOURNAL_EXEC_KINDS.has(e.kind)) return false;
+    // F1/F2: author-asserted entries and aborted/errored executions
+    // are not proven exploit steps. execute-error never counts.
+    // Move publish/upgrade announcements count only with recorded
+    // non-impersonated provenance (the underlying execute is the
+    // step; a bare announcement is thinner evidence).
+    if (e.authorAsserted || e.kind === 'execute-error') return false;
+    if (e.status === 'abort' || e.status === 'error' || e.status === 'invalid') return false;
+    if ((e.kind === 'move-publish' || e.kind === 'move-upgrade') &&
+        e.impersonated !== false) return false;
     const a = journalAssessments.get(e.index);
     return a?.countedExploitStep ||
       (e.phase === 'setup' && a?.contradicted && a.timelinePhase === 'exploit');
   });
   if (journalExecs.length > 0) exploitTransitionCorroborated = true;
+  // Digests whose journal entry is explicitly unproven (author-asserted,
+  // aborted/errored, execute-error): a taint execute naming the same
+  // digest must not resurrect it as a proven step.
+  const unprovenJournalDigests = new Set<string>();
+  for (const e of journalEntries) {
+    if (e.digest && JOURNAL_EXEC_KINDS.has(e.kind) &&
+        (e.authorAsserted || e.kind === 'execute-error' ||
+         e.status === 'abort' || e.status === 'error' || e.status === 'invalid')) {
+      unprovenJournalDigests.add(e.digest);
+    }
+  }
 
   // exploit steps, and vice versa. A marker m is proven before a key k
   // iff (m.seq < k.seq) or (m.atMs < k.atMs) or (same source, earlier
@@ -1694,7 +1849,7 @@ function computeStampInner(
         : [],
     ),
     ...journalEntries
-      .filter((e) => e.phase === 'exploit' && e.digest !== null && JOURNAL_EXEC_KINDS.has(e.kind))
+      .filter((e) => !e.authorAsserted && e.phase === 'exploit' && e.digest !== null && JOURNAL_EXEC_KINDS.has(e.kind))
       .map((e) => ({
         seq: e.seq, atMs: e.atMs, source: 'journal' as const, index: e.index,
       })),
@@ -1811,7 +1966,11 @@ function computeStampInner(
       add('red:phase-seq-unproven', 'RED',
         'taint entry phaseSeq does not point at a journalled phase transition establishing its labelled phase — bound-phase provenance cannot be verified');
     }
-    if (entry.isExploitStep && assessment.countedExploitStep) {
+    const taintDigestForStep = /\bdigest=([^\s)]+)/.exec(entry.detailRaw)?.[1];
+    const taintStepUnproven =
+      (taintDigestForStep !== undefined && unprovenJournalDigests.has(taintDigestForStep)) ||
+      /\bstatus=(abort|error)\b/.test(entry.detailRaw);
+    if (entry.isExploitStep && assessment.countedExploitStep && !taintStepUnproven) {
       exploitTransitionCorroborated = true;
       // Count each proven transaction once: duplicate taint entries
       // carrying the same digest are one step, and that digest is
@@ -1963,17 +2122,104 @@ function computeStampInner(
   // represented in taint (same privileged kind + phase, or same
   // digest) is not double-counted or double-reasoned; a journal-only
   // privileged step grades exactly like its taint counterpart.
-  const taintKindPhase = new Set(entries.map((e) => `${e.kind}:${e.phase}`));
-  const taintMarkerKindPhase = new Set<string>();
+  // F7: representation is a multiset, not a set — one taint deal does
+  // not represent N journal deals. Each journal privileged entry
+  // consumes at most one taint representation (kind or marker, deduped
+  // per taint entry); extras grade and count on their own.
+  const taintRepresentation = new Map<string, number>();
   for (const e of entries) {
-    for (const markerKind of e.markers.keys()) {
-      taintMarkerKindPhase.add(`${markerKind}:${e.phase}`);
+    const kinds = new Set<string>([e.kind, ...e.markers.keys()]);
+    for (const k of kinds) {
+      const key = `${k}:${e.phase}`;
+      taintRepresentation.set(key, (taintRepresentation.get(key) ?? 0) + 1);
     }
   }
-  const representedInTaint = (kind: string, phase: string): boolean =>
-    taintKindPhase.has(`${kind}:${phase}`) ||
-    taintMarkerKindPhase.has(`${kind}:${phase}`);
+  // digest -> kinds that taint entry actually represents (own kind +
+  // detail markers). A taint execute naming digest=D1 does NOT
+  // represent a journal validator-read marker on D1.
+  const taintDigestKinds = new Map<string, Set<string>>();
+  for (const e of entries) {
+    const dm = /\bdigest=([^\s)]+)/.exec(e.detailRaw);
+    if (dm && dm[1] !== 'unknown') {
+      const d = dm[1] as string;
+      if (!taintDigestKinds.has(d)) taintDigestKinds.set(d, new Set());
+      taintDigestKinds.get(d)!.add(e.kind);
+      for (const mk of e.markers.keys()) taintDigestKinds.get(d)!.add(mk);
+    }
+  }
+  const representedInTaint = (
+    kind: string,
+    phase: string,
+    digest?: string | null,
+  ): boolean => {
+    // Same transaction announced in both logs (deal + ephemeral +
+    // impersonated execute share one digest): represented by digest,
+    // without consuming the kind count for a distinct later entry.
+    const digestKinds = digest ? taintDigestKinds.get(digest) : undefined;
+    if (digestKinds?.has(kind)) return true;
+    // Same privileged transaction announced under sibling kinds
+    // (taint deal + journal impersonated execute + journal deal, one
+    // digest) is one cheatcode, not three. Fidelity markers
+    // (validator-read etc.) are NOT privileged announcements and
+    // never dedupe this way.
+    if (digestKinds && EXPLOIT_RED_KINDS.has(kind) &&
+        [...digestKinds].some((k) => EXPLOIT_RED_KINDS.has(k))) return true;
+    const key = `${kind}:${phase}`;
+    const n = taintRepresentation.get(key) ?? 0;
+    if (n <= 0) return false;
+    taintRepresentation.set(key, n - 1);
+    return true;
+  };
+  // Detail markers on evidence/disclosure entries (seed-check,
+  // custom-client, cap kinds) grade like markers anywhere else —
+  // those kinds must not be a marker-laundering vehicle.
+  const gradeEntryMarkers = (e: JournalEntryNorm) => {
+    for (const [markerKind, marker] of e.markers) {
+      if (e.phase === 'exploit' && EXPLOIT_YELLOW_KINDS.has(markerKind)) {
+        add(`yellow:exploit:${markerKind}`, 'YELLOW',
+          `exploit-phase ${markerKind} (detail marker "${marker}") — ${EXPLOIT_YELLOW_WHY[markerKind]}${e.detailSuffix}`);
+      } else if (e.phase === 'exploit') {
+        add(`red:${markerKind}`, 'RED',
+          `exploit-phase ${markerKind} (detail marker "${marker}") — ${RED_WHY[markerKind]}${e.detailSuffix}`);
+      } else {
+        setupCheatcodes += 1;
+        add(`yellow:setup:${markerKind}`, 'YELLOW',
+          `setup-phase ${markerKind} (detail marker "${marker}") — ${SETUP_WHY[markerKind]}${e.detailSuffix}`);
+      }
+    }
+  };
   for (const e of journalEntries) {
+    if (e.provenanceInvalid) {
+      add('yellow:journal-provenance-invalid', 'YELLOW',
+        'journal entry provenance/authorAsserted flags are malformed or contradictory — entry provenance is unverified; stamp capped at YELLOW');
+    }
+    if (e.authorAsserted) {
+      // F1: author entries can only downgrade. Cap once (deduped key);
+      // privileged/marker grading below still applies on top.
+      add('yellow:author-asserted-journal', 'YELLOW',
+        'journal contains author-asserted entries (public logJournal) — ' +
+        'they are claims, not SDK-produced evidence, do not count as ' +
+        'proven exploit steps, and cap the stamp at YELLOW; rerun ' +
+        'without manual journal entries for GREEN');
+    }
+    if (e.status === 'invalid') {
+      add('yellow:journal-status-invalid', 'YELLOW',
+        'journal execute entry status is malformed — execution outcome is unverified; stamp capped at YELLOW');
+    }
+    if (CAP_JOURNAL_KINDS.has(e.kind)) {
+      // F8: recognised cap kinds with cap-accurate reasons (grades
+      // unchanged: setup YELLOW, exploit RED).
+      if (e.phase === 'exploit') {
+        add(`red:cap:${e.kind}`, 'RED',
+          `exploit-phase ${e.kind} cap record — this provenance caps the stamp at RED in the exploit phase (arranged/manufactured conditions are not proven permissionless)${e.detailSuffix}`);
+      } else {
+        setupCheatcodes += 1;
+        add(`yellow:setup:cap:${e.kind}`, 'YELLOW',
+          `setup-phase ${e.kind} cap record — this provenance caps the stamp at YELLOW (starting conditions were arranged/manufactured)${e.detailSuffix}`);
+      }
+      gradeEntryMarkers(e);
+      continue;
+    }
     if (e.malformed) {
       add('red:malformed-journal-entry', 'RED',
         'malformed execution-journal entry — cannot verify the exploit was permissionless');
@@ -1995,8 +2241,18 @@ function computeStampInner(
       // The disclosure entry itself is fully graded by the YELLOW cap;
       // a flagged EXECUTE entry still grades below (impersonation /
       // fidelity markers on it must stay RED).
-      if (e.kind === 'custom-client' || e.kind === 'raw-client') continue;
+      if (e.kind === 'custom-client' || e.kind === 'raw-client') {
+        gradeEntryMarkers(e);
+        continue;
+      }
     }
+    // 01 F2: unverified starting state caps YELLOW; verified is neutral.
+    if (e.kind === 'state-verification-unverified') {
+      add('yellow:state-unverified', 'YELLOW',
+        'starting state was not independently spot-verified against upstream at the pin — exactness is engine-asserted; stamp capped at YELLOW');
+      continue;
+    }
+    if (e.kind === 'state-verification') continue;
     if (e.customClient === 'invalid') {
       add('yellow:custom-client', 'YELLOW',
         'custom RPC client flag on a journal entry is malformed — cannot verify the evidence was engine-verified; stamp capped at YELLOW, rerun with the stock client for GREEN');
@@ -2015,14 +2271,26 @@ function computeStampInner(
     if (
       e.kind === 'seed-check' ||
       e.kind === 'unseeded-read' ||
-      e.kind === 'dynamic-field-limit'
+      e.kind === 'dynamic-field-limit' ||
+      e.kind === 'tracking-failed' ||
+      e.kind === 'dynamic-field-empty-seeded' ||
+      e.kind === 'pin-freshness'
     ) {
       const seedCheckOk =
         e.kind === 'seed-check' &&
-        /^seed-check: \d+ seeded address\(es\) enumerated non-empty$/.test(
+        !e.authorAsserted &&
+        /^seed-check: [1-9]\d* seeded address\(es\) enumerated non-empty$/.test(
           e.detailRaw.trim(),
         );
-      if (!seedCheckOk) {
+      // pin-freshness is neutral only on a positively in-range verdict;
+      // unknown (probe unreachable/inconclusive) or out-but-allowed
+      // (allowAgedPin) caps YELLOW: address seeding may have seeded
+      // EMPTY and nothing in the journal proves otherwise.
+      const pinFreshnessOk =
+        e.kind === 'pin-freshness' &&
+        !e.authorAsserted &&
+        /consistentRange=in\b/.test(e.detailRaw);
+      if (!seedCheckOk && !pinFreshnessOk) {
         add(
           e.kind === 'seed-check'
             ? 'yellow:seed-check-empty'
@@ -2030,22 +2298,29 @@ function computeStampInner(
           'YELLOW',
           e.kind === 'seed-check'
             ? `seeded address enumerated EMPTY/UNVERIFIABLE at the pin — address seeding may have silently seeded nothing (pin aged out of the upstream consistent range for address enumeration, measured ~1 h on public GraphQL 2026-12-13; or wrong/unseeded address); seed-bounded reads prove nothing, stamp capped at YELLOW — re-pin to a recent checkpoint or seed object IDs and rerun${e.detailSuffix}`
-            : e.kind === 'unseeded-read'
+            : e.kind === 'tracking-failed'
+              ? `provenance tracking failed — state completeness may be under-reported, stamp capped at YELLOW${e.detailSuffix}`
+              : e.kind === 'unseeded-read'
               ? `unseeded read recorded — that read is seed-bounded (0/empty does not prove the account/object holds nothing at the pin, false-zero risk); stamp capped at YELLOW — seed the address/object and rerun${e.detailSuffix}`
-              : `dynamic-field walk hit a limit — enumeration is truncated/partial, so completeness is unproven; stamp capped at YELLOW — narrow the walk or seed the children and rerun${e.detailSuffix}`,
+              : e.kind === 'pin-freshness'
+                ? `pin-freshness verdict is not positively in-range (unknown probe or aged pin allowed) — address seeding may have silently seeded EMPTY; stamp capped at YELLOW — re-pin to a recent checkpoint or seed object IDs and rerun${e.detailSuffix}`
+                : e.kind === 'dynamic-field-empty-seeded'
+                  ? `dynamic-field enumeration returned empty for a seeded parent — enumeration is local-writes-only, so empty does not prove no mainnet children; stamp capped at YELLOW${e.detailSuffix}`
+                  : `dynamic-field walk hit a limit — enumeration is truncated/partial, so completeness is unproven; stamp capped at YELLOW — narrow the walk or seed the children and rerun${e.detailSuffix}`,
         );
       }
       if (e.phaseSeqInvalid) {
         add('red:phase-seq-invalid', 'RED',
           'journal entry carries a malformed phaseSeq — bound-phase provenance cannot be verified');
       }
+      gradeEntryMarkers(e);
       continue;
     }
     // Sensitive linkage / unknown provenance (Wave 10). Only
     // execution entries carry dependency provenance.
     if (JOURNAL_EXEC_KINDS.has(e.kind)) {
       if (e.sensitiveLinkage &&
-          !representedInTaint('dependency-unknown', e.phase)) {
+          !representedInTaint('dependency-unknown', e.phase, e.digest)) {
         add('yellow:dependency-unknown', 'YELLOW',
           `${e.phase}-phase dependency-unknown — ${EXPLOIT_YELLOW_WHY['dependency-unknown']}${e.detailSuffix}`);
       }
@@ -2115,7 +2390,7 @@ function computeStampInner(
           // Dedupe against the taint impersonated-execute entry for
           // the same digest: one reason, already counted as a step.
           if (!(e.digest && countedTaintDigests.has(e.digest) &&
-                representedInTaint('impersonate', 'exploit'))) {
+                representedInTaint('impersonate', 'exploit', e.digest))) {
             add('red:journal-impersonated', 'RED',
               `exploit-phase impersonated execute${e.digest ? ` (digest ${displayString(e.digest)})` : ''} — ${RED_WHY.impersonate}`);
           }
@@ -2123,16 +2398,16 @@ function computeStampInner(
           add('red:journal-interleaved-impersonated', 'RED',
             `setup-labelled impersonated execute after exploit steps began — phase flip cannot launder a mid-exploit cheatcode; ${RED_WHY.impersonate}`);
         } else if (
-          !representedInTaint('impersonate', 'setup') &&
+          !representedInTaint('impersonate', 'setup', e.digest) &&
           // A setup deal's execute is impersonated by construction and
           // its taint reason already says consent was manufactured.
-          !representedInTaint('deal', 'setup')
+          !representedInTaint('deal', 'setup', e.digest)
         ) {
           setupCheatcodes += 1;
           add('yellow:setup:impersonate', 'YELLOW',
             `setup-phase impersonate — ${SETUP_WHY.impersonate}${e.detailSuffix}`);
         }
-      } else if (e.impersonated === 'unrecorded' && e.kind !== 'move-publish' && e.kind !== 'move-upgrade') {
+      } else if (e.impersonated === 'unrecorded') {
         add('yellow:journal-impersonated-unrecorded', 'YELLOW',
           'execution-journal execute entry does not record whether the sender was impersonated — cannot verify it was permissionless; re-run with current suiforge');
       }
@@ -2172,7 +2447,10 @@ function computeStampInner(
       for (const [markerKind, marker] of e.markers) {
         if (markerKind === 'impersonate' && e.impersonated === true) continue;
         recordJournalPrivileged(markerKind);
-        if (representedInTaint(markerKind, e.phase) && !contradictedSetup) continue;
+        // F7: an interleaved setup marker grades RED even when a
+        // same-kind setup taint exists (privileged-kind path already did).
+        if (!interleaved && !contradictedSetup &&
+            representedInTaint(markerKind, e.phase, e.digest)) continue;
         const via = ` (detail marker "${marker}")`;
         if ((assessment.effectivePhase === 'exploit' || interleaved) && EXPLOIT_YELLOW_KINDS.has(markerKind)) {
           // Interleaved setup-labelled YELLOW-kind read (0x5/0x403)
@@ -2190,7 +2468,7 @@ function computeStampInner(
       }
     } else if (privilegedKind) {
       recordJournalPrivileged(privilegedKind);
-      if (representedInTaint(privilegedKind, e.phase) && !interleaved && !contradictedSetup) {
+      if (representedInTaint(privilegedKind, e.phase, e.digest) && !interleaved && !contradictedSetup) {
         // Already graded from taint; do not double-count.
       } else if (contradictedSetup && EXPLOIT_YELLOW_KINDS.has(privilegedKind)) {
         add(`yellow:exploit:${privilegedKind}`, 'YELLOW',
@@ -2215,6 +2493,11 @@ function computeStampInner(
         add(`yellow:setup:${privilegedKind}`, 'YELLOW',
           `setup-phase ${privilegedKind} — ${SETUP_WHY[privilegedKind]}${e.detailSuffix}`);
       }
+    } else if (JOURNAL_NEUTRAL_KINDS.has(e.kind)) {
+      // Neutral kind, but a privileged detail marker riding on it
+      // still grades (no marker-laundering via housekeeping kinds).
+      // Phase entries are excluded: their detail is the transition.
+      if (e.kind !== 'phase' && e.kind !== 'move-build') gradeEntryMarkers(e);
     } else if (!JOURNAL_NEUTRAL_KINDS.has(e.kind)) {
       const shown = displayString(e.kind) || '(missing)';
       if (assessment.effectivePhase === 'exploit' || interleaved) {
@@ -2240,6 +2523,33 @@ function computeStampInner(
     exploitDigests.add(digest);
   }
   exploitStepsTotal = exploitSteps;
+  // F2: aborted/errored exploit executions are disclosed, never
+  // counted as proven steps. Abort-as-impact (griefing) must be
+  // argued from the abort itself, not read as a successful exploit.
+  {
+    const aborted = journalEntries.filter((e) =>
+      !e.authorAsserted && e.phase === 'exploit' &&
+      JOURNAL_EXEC_KINDS.has(e.kind) &&
+      (e.status === 'abort' || e.status === 'error' || e.kind === 'execute-error'));
+    if (aborted.length > 0) {
+      const text =
+        `${aborted.length} exploit-phase execution(s) aborted/errored ` +
+        'and do not count as proven exploit steps' +
+        (exploitSteps > 0
+          ? ` (${exploitSteps} successful proven step(s) remain)`
+          : ' — no successful exploit step is proven; an abort-as-impact claim must be argued from the abort itself');
+      if (exploitSteps === 0) add('yellow:all-exploit-steps-aborted', 'YELLOW', text);
+      else disclosures.add(text);
+    }
+    const unrecordedStatus = journalExecs.filter((e) => e.status === null);
+    if (unrecordedStatus.length > 0) {
+      disclosures.add(
+        `${unrecordedStatus.length} counted exploit step(s) record no ` +
+        'execution status (legacy journal) — success vs abort is ' +
+        'unrecorded for those steps; rerun with current suiforge',
+      );
+    }
+  }
   if (exploitSteps === 0) {
     // Journal-aware counting is proven (Wave 7); the legacy taint-only
     // call cannot see ephemeral executes (journal-only), so its
@@ -2299,16 +2609,33 @@ function computeStampInner(
   const checkpointAgeRaw = optsObj.checkpointAgeMs;
   const pinnedAtRaw = optsObj.pinnedAt;
 
+  // F9: a caller may tighten the freshness budget, never widen it
+  // past the 24h GREEN ceiling — staleAfterMs: Infinity/huge must
+  // not GREEN a stale pin. Clamping is disclosed.
   const staleAfterMs =
     typeof staleAfterRaw === 'number' &&
     Number.isFinite(staleAfterRaw) &&
     staleAfterRaw >= 0
-      ? staleAfterRaw
+      ? Math.min(staleAfterRaw, DEFAULT_STALE_AFTER_MS)
       : DEFAULT_STALE_AFTER_MS;
+  if (typeof staleAfterRaw === 'number' && staleAfterRaw > DEFAULT_STALE_AFTER_MS) {
+    disclosures.add(
+      `staleAfterMs ${formatAge(staleAfterRaw)} exceeds the 24h GREEN ` +
+      'freshness ceiling and was clamped to 24h for stamp grading',
+    );
+  }
   let now = Date.now();
   if (nowRaw !== undefined) {
     if (typeof nowRaw === 'number' && Number.isFinite(nowRaw) && nowRaw > 0) {
       now = nowRaw;
+      // F9: a future judging clock makes any pin look fresh.
+      if (nowRaw - Date.now() > FUTURE_PIN_SKEW_MS) {
+        add(
+          'yellow:pin-now-future',
+          'YELLOW',
+          'stamp "now" is in the future — pin freshness cannot be verified against a future clock; re-pin + rerun',
+        );
+      }
     } else {
       add(
         'yellow:pin-now',
@@ -2382,6 +2709,15 @@ function computeStampInner(
     );
   }
 
+  if (pinAgeMs !== null && Number.isFinite(pinAgeMs) &&
+      pinAgeMs > 3_600_000 && pinAgeMs <= staleAfterMs) {
+    disclosures.add(
+      `pin age ${formatAge(pinAgeMs)} exceeds the ~1h upstream ` +
+      'consistent range measured for address enumeration — stamp-fresh ' +
+      '(<=24h) but address seeds may have silently enumerated empty; ' +
+      'seed-check/unseeded-read evidence governs completeness',
+    );
+  }
   const pinnedCpRaw = optsObj.pinnedCheckpoint;
   const requestedCpRaw = optsObj.requestedCheckpoint;
   const validCp = (v: unknown): v is number =>
@@ -2421,11 +2757,10 @@ function computeStampInner(
       'custom RPC client used — execution/read evidence is client-asserted, not engine-verified (a custom client can fabricate digests/balances without touching the fork engine); stamp capped at YELLOW, rerun with the stock client for GREEN');
   } else if (
     optsObj.customClientUsed !== undefined &&
-    optsObj.customClientUsed !== false &&
-    optsObj.customClientUsed !== null
+    optsObj.customClientUsed !== false
   ) {
     add('yellow:custom-client', 'YELLOW',
-      'custom RPC client flag is malformed — cannot verify the evidence was engine-verified; stamp capped at YELLOW, rerun with the stock client for GREEN');
+      'custom RPC client flag is unknown/malformed — cannot verify the evidence was engine-verified; stamp capped at YELLOW, rerun with the stock client for GREEN');
   }
   if (optsObj.engineBinaryPinned === false) {
     add('yellow:engine-unpinned', 'YELLOW',
@@ -2440,12 +2775,48 @@ function computeStampInner(
     add('yellow:engine-unpinned', 'YELLOW',
       'engine binary pin status is unknown/malformed — treated as untrusted-by-pin; stamp capped at YELLOW, rerun with the pinned engine for GREEN');
   }
-  if (optsObj.attached === true) {
+  // Journal attach evidence caps YELLOW even when opts.attached was
+  // omitted (SDK-only grading): an 'attach' entry with no preceding
+  // owned 'create' in the same journal means pre-attach state and
+  // cheatcodes are unproven. The cap is not opt-in.
+  const firstAttachIdx = journalEntries.findIndex((e) => e.kind === 'attach');
+  const journalAttached =
+    firstAttachIdx >= 0 &&
+    !journalEntries.slice(0, firstAttachIdx).some((e) => e.kind === 'create');
+  if (optsObj.attached === true || journalAttached) {
     add('yellow:attached', 'YELLOW',
       'attached to a fork this process did not boot — pre-attach state and any pre-attach cheatcodes are not in this run\'s journal, so the starting state is unproven; rerun on an owned fork for a GREEN-eligible stamp');
-  } else if (optsObj.attached !== undefined && optsObj.attached !== false && optsObj.attached !== null) {
+  } else if (optsObj.attached !== undefined && optsObj.attached !== false) {
     add('yellow:attached-malformed', 'YELLOW',
-      'attached flag in the record is malformed — cannot verify the fork was owned; rerun');
+      'attached flag in the record is unknown/malformed — cannot verify the fork was owned; rerun');
+  }
+  // F4: omitted provenance is unknown provenance — cap, never GREEN.
+  // Explicit legacy opt-in converts the cap to a disclosure.
+  {
+    const missing: string[] = [];
+    if (networkRaw === undefined) missing.push('network');
+    if (optsObj.seedManifestVerified === undefined) missing.push('seedManifestVerified');
+    if (optsObj.engineBinaryPinned === undefined) missing.push('engineBinaryPinned');
+    if (optsObj.attached === undefined) missing.push('attached');
+    if (optsObj.customClientUsed === undefined) missing.push('customClientUsed');
+    if (missing.length > 0) {
+      const text =
+        `provenance not recorded (${missing.join(', ')}) — unknown ` +
+        'provenance cannot grade GREEN; supply the recorded values ' +
+        'from the run record / fork status';
+      if (optsObj.allowUnknownProvenance === true) {
+        disclosures.add(`${text} (legacy allowUnknownProvenance opt-in)`);
+      } else {
+        add('yellow:provenance-unrecorded', 'YELLOW', text);
+      }
+    }
+    if (journalRawEarly === undefined) {
+      disclosures.add(
+        'execution journal not supplied (legacy taint-only stamp) — ' +
+        'journal-only executions and tier/status provenance cannot be ' +
+        'cross-checked; pass opts.journal for journal-aware grading',
+      );
+    }
   }
   if (journalRawEarly === null) {
     add('yellow:journal-absent', 'YELLOW',
@@ -2667,8 +3038,22 @@ export function computePerTestStamps(
     const carriedPhase = isIndexRange(jRange, journalArr.length)
       ? timelinePhaseBeforeIndex(journalArr, jRange[0])
       : 'setup';
+    const journalAttachCap = (() => {
+      const idx = journalArr.findIndex(
+        (e) => e !== null && typeof e === 'object' &&
+          (e as Record<string, unknown>).kind === 'attach',
+      );
+      return idx >= 0 &&
+        !journalArr.slice(0, idx).some(
+          (e) => e !== null && typeof e === 'object' &&
+            (e as Record<string, unknown>).kind === 'create',
+        );
+    })();
     const stamp = computeStampInner(sliceTaint, {
       ...opts,
+      ...(journalAttachCap || prov.attached === true
+        ? { attached: true }
+        : {}),
       journal: sliceJournal,
       provenance: undefined,
       requireContinuousState: true,
@@ -2687,7 +3072,9 @@ export function computePerTestStamps(
     }
     if (inherited.size > 0 && (stamp.counts?.exploitSteps ?? 0) > 0 && stamp.color === 'GREEN') {
       stamp.color = 'YELLOW';
-      stamp.summary = STAMP_SUMMARIES[stamp.color];
+      stamp.summary =
+        summaryForColor(stamp.color, (opts as Record<string, unknown> | undefined)?.network) +
+        phaseProvenanceSuffix(stamp.counts);
       const from = [...inherited.entries()]
         .map(([name, kinds]) => `${displayString(name)} (${kinds.map(displayString).join(', ')})`)
         .join('; ');
@@ -2709,8 +3096,9 @@ export function computePerTestStamps(
     if (issues.length > 0) {
       problems.push(`${testName}: ${issues.join('; ')}`);
       if (stamp.color === 'GREEN') stamp.color = 'YELLOW';
-      stamp.summary = STAMP_SUMMARIES[stamp.color] + phaseProvenanceSuffix(stamp.counts);
-      stamp.summary = summaryForColor(stamp.color, (opts as Record<string, unknown> | undefined)?.network);
+      stamp.summary =
+        summaryForColor(stamp.color, (opts as Record<string, unknown> | undefined)?.network) +
+        phaseProvenanceSuffix(stamp.counts);
       stamp.reasons = [
         ...stamp.reasons,
         `per-test provenance for ${displayString(testName)} cannot be verified (${issues.join('; ')}) — slice stamp is not GREEN-eligible`,
@@ -2753,8 +3141,9 @@ export function computeStamp(
     full.scope = 'aggregate';
     full.perTest = [];
     if (full.color === 'GREEN') full.color = 'YELLOW';
-    full.summary = STAMP_SUMMARIES[full.color] + phaseProvenanceSuffix(full.counts);
-    full.summary = summaryForColor(full.color, (opts as Record<string, unknown> | undefined)?.network);
+    full.summary =
+      summaryForColor(full.color, (opts as Record<string, unknown> | undefined)?.network) +
+      phaseProvenanceSuffix(full.counts);
     full.reasons = [
       ...full.reasons,
       'per-test provenance is malformed (not an array) — test boundaries cannot be verified, so the aggregate is not GREEN-eligible',
@@ -2862,9 +3251,20 @@ export function computeStamp(
     }
   }
   const networkRaw = (opts as Record<string, unknown> | undefined)?.network;
+  // F6: aggregate carries disclosures (full + per-test + outside),
+  // deduped — GREEN + unknown-linkage disclosure must survive at
+  // the layer reviewers read first.
+  const aggregateDisclosures = [...new Set([
+    ...(full.disclosures ?? []),
+    ...(outside.disclosures ?? []),
+    ...perTest.flatMap((pt) => pt.stamp.disclosures ?? []),
+  ])];
   return {
     color,
     reasons,
+    ...(aggregateDisclosures.length > 0
+      ? { disclosures: aggregateDisclosures }
+      : {}),
     summary: summaryForColor(color, networkRaw) + phaseProvenanceSuffix(full.counts),
     ...(isNetwork(networkRaw) ? { network: networkRaw } : full.network !== undefined ? { network: full.network } : {}),
     counts: full.counts,
@@ -2937,7 +3337,7 @@ export function formatStamp(stamp: Stamp): string {
         .filter((d): d is string => typeof d === 'string' && d.trim() !== '')
         .map((d) => d.replace(/\s+/g, ' ').trim())
     : [];
-  const head = `${STAMP_EMOJI[color]} ${color} — ${summary}`;
+  const head = `${STAMP_EMOJI[color]} ${color} — ${escapeMarkdownInline(summary)}`;
   const rawCounts =
     stamp !== null && typeof stamp === 'object'
       ? (stamp as unknown as Record<string, unknown>).counts
@@ -2974,7 +3374,7 @@ export function formatStamp(stamp: Stamp): string {
     head,
     ...(disclosure ? [`  - ${disclosure}`] : []),
     ...tierLines,
-    ...reasons.map((r) => `  - ${r}`),
-    ...disclosures.map((d) => `  ~ disclosure: ${d}`),
+    ...reasons.map((r) => `  - ${escapeMarkdownInline(r)}`),
+    ...disclosures.map((d) => `  ~ disclosure: ${escapeMarkdownInline(d)}`),
   ].join('\n');
 }

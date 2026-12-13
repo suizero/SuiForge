@@ -23,6 +23,7 @@ import {
   type ResolvedBinary,
   type ResolveBinaryOptions,
 } from './index.js';
+import { assertTimeoutMs } from '../timeouts.js';
 
 export interface EngineHealthCheck {
   name: string;
@@ -299,7 +300,7 @@ async function forkOwnsPort(
   }
   const run = await runBinary(
     binaryPath,
-    ['--json', 'status', '--rpc-addr', `127.0.0.1:${port}`],
+    ['--json', 'status', `--rpc-addr=127.0.0.1:${port}`],
     timeoutMs,
   );
   if (!run.ok) {
@@ -418,12 +419,11 @@ export async function checkEngineHealth(
   opts: EngineHealthOptions = {},
 ): Promise<EngineHealthCheck[]> {
   const port = opts.port ?? DEFAULT_PORT;
-  const timeoutMs =
-    opts.timeoutMs !== undefined &&
-    Number.isFinite(opts.timeoutMs) &&
-    opts.timeoutMs > 0
-      ? opts.timeoutMs
-      : 10_000;
+  // 08 L1: invalid timeout throws (programmer error), never silently
+  // defaults — the exact silent-revert Wave 12B banned.
+  const timeoutMs = assertTimeoutMs(opts.timeoutMs, 'timeoutMs', {
+    defaultMs: 10_000,
+  });
   const hostPin = enginePinFor() ?? ENGINE_PIN;
   const env = opts.env ?? process.env;
   const named = opts.binaryPath ?? env.SUIFORGE_ENGINE;

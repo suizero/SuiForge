@@ -23,7 +23,7 @@ import {
   verifyEvidenceBundleText,
 } from '../dist/evidence/verify.js';
 import { ENGINE_PINS } from '../dist/engine/pins.js';
-import { signerFingerprint } from '../dist/report/index.js';
+import { computeRecordIntegrity, signerFingerprint } from '../dist/report/index.js';
 
 const at = (s) =>
   new Date(Date.parse('2026-12-12T00:00:00.000Z') + s * 1000).toISOString();
@@ -265,7 +265,7 @@ const tamperCases = [
   ['merkle root', (b) => { b.integrity.journalMerkleRoot = 'd'.repeat(64); }],
   ['journal count', (b) => { b.integrity.journalCount = 99; }],
   ['format string', (b) => { b.format = 'suiforge-evidence-bundle-v2'; }],
-  ['bundle version', (b) => { b.version = 2; }],
+  ['bundle version', (b) => { b.version = 3; }],
   ['strip signature', (b) => { delete b.signature; }],
   ['strip integrity', (b) => { delete b.integrity; }],
 ];
@@ -517,7 +517,8 @@ test('bundleFromRunRecord: re-derives stamp + trust, verifies', () => {
     // Stored stamp lies (RED); bundle must re-derive, not trust it.
     stamp: { color: 'RED', reasons: ['stale'], summary: 'stale' },
   };
-  const b = bundleFromRunRecord(rec, {
+  const seal = (r) => ({ ...r, integrity: computeRecordIntegrity(r) });
+  const b = bundleFromRunRecord(seal(rec), {
     arch: 'x64', platform: 'linux', createdAt: at(3600),
     signingKey: signer.pem, signedAt: at(3600),
   });
@@ -526,7 +527,7 @@ test('bundleFromRunRecord: re-derives stamp + trust, verifies', () => {
   assert.equal(verifyPinned(b).ok, true);
   // A record claiming pinned over a non-pin digest bundles untrusted.
   const lying = bundleFromRunRecord(
-    { ...rec, engineBinarySha256: `sha256:${'2'.repeat(64)}` },
+    seal({ ...rec, engineBinarySha256: `sha256:${'2'.repeat(64)}` }),
     { arch: 'x64', platform: 'linux', createdAt: at(3600),
       signingKey: signer.pem, signedAt: at(3600) },
   );
@@ -536,7 +537,7 @@ test('bundleFromRunRecord: re-derives stamp + trust, verifies', () => {
   // A record missing customClientUsed (unknown provenance) bundles
   // YELLOW, never GREEN, and verifies honestly (G3).
   const { customClientUsed: _omitted, ...unknownProv } = rec;
-  const unknown = bundleFromRunRecord(unknownProv, {
+  const unknown = bundleFromRunRecord(seal(unknownProv), {
     arch: 'x64', platform: 'linux', createdAt: at(3600),
     signingKey: signer.pem, signedAt: at(3600),
   });

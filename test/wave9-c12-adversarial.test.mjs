@@ -26,7 +26,7 @@ import { Fork, createFork } from '../dist/sdk/index.js';
 import { computeStamp } from '../dist/stamp/index.js';
 import { generateReport, validateRunRecord } from '../dist/report/index.js';
 
-const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 100 };
+const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 100, network: 'mainnet', seedManifestVerified: true, engineBinaryPinned: true, attached: false, customClientUsed: false };
 const WHALE = '0x' + '11'.repeat(32);
 const AT = '2026-12-11T00:00:00.000Z';
 
@@ -72,7 +72,9 @@ test('wave9-c12 (a): taint.length=0 + fabricated journal push cannot launder RED
 
   const stamp = stampOf(fork);
   assert.equal(stamp.color, 'RED', 'stamp stays RED after the laundering attempt');
-  assert.deepEqual(stamp.counts.exploitDigests, ['REALDIGEST'], 'fabricated digest never counted');
+  // Author-asserted logJournal execute is not a proven step (High1):
+  // neither REALDIGEST nor the fabricated digest counts.
+  assert.deepEqual(stamp.counts.exploitDigests, [], 'author/fabricated digests never counted');
   assert.ok(fork.taint.some((t) => t.kind === 'impersonate' && t.phase === 'exploit'));
 });
 

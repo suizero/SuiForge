@@ -42,12 +42,19 @@ import {
   type EngineBinaryTrust,
 } from '../engine/pins.js';
 import { isNetwork, type Network } from '../network.js';
+import { assertStrictJsonText } from '../strict-json.js';
+export { assertStrictJsonText };
 import {
   resolveRecordSigningKey,
   signerFingerprint,
+  verifyRecordIntegrity,
+  verifyRecordSignature,
+  type BalanceChange,
   type RecordSignature,
   type RecordSigningOptions,
   type RunRecord,
+  type StateCompleteness,
+  type VerifyRecordSignatureOptions,
 } from '../report/index.js';
 import {
   computeStamp,
@@ -64,7 +71,15 @@ export type EvidenceSigningOptions = RecordSigningOptions;
 export type EvidenceSignature = RecordSignature;
 
 export const EVIDENCE_BUNDLE_FORMAT = 'suiforge-evidence-bundle';
-export const EVIDENCE_BUNDLE_VERSION = 1;
+/**
+ * Bundle format version. v2 (0.1.6, audit lane 04 M5) adds the
+ * substantiating manifest fields v1 omitted: balances,
+ * stateCompleteness, seedVerification, requested seeds, title,
+ * summary, engine binary path, and the source record's
+ * integrity/signature status. The verifier still accepts v1
+ * bundles (exact v1 shape); new bundles are always v2.
+ */
+export const EVIDENCE_BUNDLE_VERSION = 2;
 
 const INTEGRITY_DOMAIN = 'suiforge:evidence-bundle-integrity:v1';
 export const EVIDENCE_SIGNATURE_DOMAIN =
@@ -234,232 +249,6 @@ export function canonicalEvidenceJson(value: unknown): string {
   return canon(normalizeEvidenceValue(value));
 }
 
-/**
- * Strict JSON-text gate, run BEFORE JSON.parse on bundle text.
- * JSON.parse is silently last-wins on duplicate object keys and
- * rounds integer literals beyond Number.MAX_SAFE_INTEGER, so a
- * first-wins or exact-integer reader could see a different bundle
- * than this verifier (parser differential, G7/G9). This scanner
- * walks the text once — strings (with escape decoding, so
- * "net\u0077ork" duplicates "network"), numbers, literals and
- * structure — and throws on:
- *  - duplicate keys within any object (decoded-key comparison);
- *  - number literals whose exact decimal magnitude exceeds
- *    Number.MAX_SAFE_INTEGER (encode exact amounts as strings or
- *    $bigint; a checkpoint/timestamp never comes close);
- *  - anything JSON.parse would reject (grammar, trailing garbage,
- *    BOM, unescaped control characters), so the gate never accepts
- *    text the parser would refuse or vice versa.
- * It builds no values: JSON.parse remains the value semantics.
- */
-export function assertStrictJsonText(text: string, what = 'JSON text'): void {
-  let i = 0;
-  const n = text.length;
-  const err = (message: string): never => {
-    throw new TypeError(`${what}: ${message} at offset ${i}`);
-  };
-  const skipWs = (): void => {
-    while (
-      i < n &&
-      (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')
-    ) {
-      i++;
-    }
-  };
-  const parseString = (decode: boolean): string => {
-    // text[i] === '"'
-    i++;
-    let out = '';
-    for (;;) {
-      if (i >= n) err('unterminated string');
-      const ch = text[i] as string;
-      if (ch === '"') {
-        i++;
-        return out;
-      }
-      if (ch === '\\') {
-        const esc = text[i + 1];
-        const simple: Record<string, string> = {
-          '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f',
-          n: '\n', r: '\r', t: '\t',
-        };
-        if (esc !== undefined && esc in simple) {
-          if (decode) out += simple[esc];
-          i += 2;
-        } else if (esc === 'u') {
-          const hex = text.slice(i + 2, i + 6);
-          if (!/^[0-9a-fA-F]{4}$/.test(hex)) err('invalid \\u escape in string');
-          // Code-unit append, exactly like JSON.parse: surrogate
-          // pairs combine, lone surrogates are preserved, so decoded
-          // key identity matches the parser's.
-          if (decode) out += String.fromCharCode(parseInt(hex, 16));
-          i += 6;
-        } else {
-          err('invalid escape in string');
-        }
-        continue;
-      }
-      if ((ch as string).charCodeAt(0) < 0x20) {
-        err('unescaped control character in string');
-      }
-      if (decode) out += ch;
-      i++;
-    }
-  };
-  const assertSafeNumber = (token: string): void => {
-    const m = /^-?(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(
-      token,
-    );
-    if (m === null) {
-      err(`invalid number literal ${JSON.stringify(token)}`);
-      return;
-    }
-    const frac = m[2] ?? '';
-    const digits = ((m[1] as string) + frac).replace(/^0+/, '');
-    if (digits === '') return; // exact zero, any exponent
-    let exp = 0;
-    if (m[3] !== undefined) {
-      // Cap absurd exponents: magnitude only needs its sign/scale.
-      exp =
-        m[3].replace(/^[+-]/, '').length > 6
-          ? (m[3].startsWith('-') ? -1 : 1) * 1_000_000_000
-          : parseInt(m[3], 10);
-    }
-    // Exact value = digits * 10^scale; its integer-part width is
-    // digits.length + scale. MAX_SAFE_INTEGER = 9007199254740991
-    // (16 digits); anything wider, or 16 digits above it (counting
-    // a non-zero fraction), is not exactly representable.
-    const scale = exp - frac.length;
-    const width = digits.length + scale;
-    let unsafe = width > 16;
-    if (width === 16) {
-      const intPart =
-        scale >= 0
-          ? digits + '0'.repeat(scale)
-          : digits.slice(0, 16);
-      const fracNonZero = scale < 0 && /[1-9]/.test(digits.slice(16));
-      unsafe =
-        intPart > '9007199254740991' ||
-        (intPart === '9007199254740991' && fracNonZero);
-    }
-    if (unsafe) {
-      err(
-        `unsafe number literal ${token}: magnitude exceeds ` +
-          'Number.MAX_SAFE_INTEGER (9007199254740991), so exact-integer ' +
-          'readers would see a different value than this verifier — ' +
-          'encode exact amounts as decimal strings or $bigint',
-      );
-    }
-  };
-  const parseNumber = (): void => {
-    const start = i;
-    if (text[i] === '-') i++;
-    if (text[i] === '0') {
-      i++;
-    } else if (text[i] !== undefined && text[i] >= '1' && text[i] <= '9') {
-      while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-    } else {
-      err('invalid number literal');
-    }
-    if (text[i] === '.') {
-      i++;
-      if (!(text[i] !== undefined && text[i] >= '0' && text[i] <= '9')) {
-        err('invalid number literal: digit required after decimal point');
-      }
-      while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-    }
-    if (text[i] === 'e' || text[i] === 'E') {
-      i++;
-      if (text[i] === '+' || text[i] === '-') i++;
-      if (!(text[i] !== undefined && text[i] >= '0' && text[i] <= '9')) {
-        err('invalid number literal: digit required in exponent');
-      }
-      while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-    }
-    assertSafeNumber(text.slice(start, i));
-  };
-  const parseValue = (path: string): void => {
-    skipWs();
-    if (i >= n) err('unexpected end of JSON text');
-    const ch = text[i] as string;
-    if (ch === '{') {
-      i++;
-      const keys = new Set<string>();
-      skipWs();
-      if (text[i] === '}') {
-        i++;
-        return;
-      }
-      for (;;) {
-        skipWs();
-        if (text[i] !== '"') err(`expected object key string at ${path}`);
-        const key = parseString(true);
-        if (keys.has(key)) {
-          err(
-            `duplicate JSON object key ${JSON.stringify(key)} at ${path} — ` +
-              'duplicate keys are rejected: first-wins and last-wins ' +
-              'readers would see different documents',
-          );
-        }
-        keys.add(key);
-        skipWs();
-        if (text[i] !== ':') err(`expected ':' after object key at ${path}`);
-        i++;
-        parseValue(`${path}.${key}`);
-        skipWs();
-        if (text[i] === ',') {
-          i++;
-          continue;
-        }
-        if (text[i] === '}') {
-          i++;
-          return;
-        }
-        err(`expected ',' or '}' at ${path}`);
-      }
-    }
-    if (ch === '[') {
-      i++;
-      skipWs();
-      if (text[i] === ']') {
-        i++;
-        return;
-      }
-      for (let index = 0; ; index++) {
-        parseValue(`${path}[${index}]`);
-        skipWs();
-        if (text[i] === ',') {
-          i++;
-          continue;
-        }
-        if (text[i] === ']') {
-          i++;
-          return;
-        }
-        err(`expected ',' or ']' at ${path}`);
-      }
-    }
-    if (ch === '"') {
-      parseString(false);
-      return;
-    }
-    if (ch === '-' || (ch >= '0' && ch <= '9')) {
-      parseNumber();
-      return;
-    }
-    for (const literal of ['true', 'false', 'null'] as const) {
-      if (text.startsWith(literal, i)) {
-        i += literal.length;
-        return;
-      }
-    }
-    err(`unexpected character ${JSON.stringify(ch)}`);
-  };
-  parseValue('$');
-  skipWs();
-  if (i !== n) err('trailing characters after the JSON value');
-}
-
 function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
@@ -504,6 +293,8 @@ export interface EvidenceEngineIdentity {
   pinTrust: EngineBinaryTrust;
   /** Binary provenance label (explicit/env/project/home/path), if known. */
   binarySource: string | null;
+  /** Binary path as recorded by the run (v2), or null when unknown. */
+  binaryPath: string | null;
 }
 
 export interface EvidencePin {
@@ -539,6 +330,31 @@ export interface EvidenceProvenance {
   testProvenance: TestProvenance[] | null;
 }
 
+export interface EvidenceSeedVerificationEntry {
+  address: string;
+  empty: boolean;
+  unverifiable: boolean;
+}
+
+/**
+ * The source run record's own integrity/signature status at bundle
+ * time (v2, 04 M5): carried so a bundle reviewer can see whether
+ * the record it came from was chain-verified / signed, instead of
+ * the bundle silently dropping that provenance. Null when the
+ * bundle was not built from a run record.
+ */
+export interface EvidenceSourceRecord {
+  // 'absent' = the source record carried no integrity block at all
+  // (e.g. an in-memory record never written); disclosed, not hidden.
+  integrityStatus: 'verified' | 'legacy' | 'failed' | 'absent';
+  recordDigest: string | null;
+  journalHead: string | null;
+  taintHead: string | null;
+  signatureStatus: 'signed-verified' | 'unsigned' | 'failed';
+  signerFingerprint: string | null;
+  signedAt: string | null;
+}
+
 /** Everything the bundle claims. Covered in full by digest+signature. */
 export interface EvidenceManifest {
   runId: string;
@@ -563,6 +379,19 @@ export interface EvidenceManifest {
   tests: unknown[];
   /** Exact rerun command, or null. */
   command: string | null;
+  /** Tracked before/after balances (v2); null = not recorded. */
+  balances: BalanceChange[] | null;
+  /** STATE_COMPLETENESS snapshot (v2); null = not recorded. */
+  stateCompleteness: StateCompleteness | null;
+  /** Seeded-address enumeration outcome (v2); null = not recorded. */
+  seedVerification: EvidenceSeedVerificationEntry[] | null;
+  /** Requested (config) seed manifest (v2), distinct from actual. */
+  requestedSeeds: EvidenceSeeds;
+  /** Author title/summary as recorded (v2); null = absent. */
+  title: string | null;
+  summary: string | null;
+  /** Source run-record integrity/signature status (v2). */
+  sourceRecord: EvidenceSourceRecord | null;
 }
 
 export interface EvidenceIntegrity {
@@ -584,7 +413,7 @@ export interface EvidenceIntegrity {
 
 export interface EvidenceBundle {
   format: typeof EVIDENCE_BUNDLE_FORMAT;
-  version: typeof EVIDENCE_BUNDLE_VERSION;
+  version: 1 | typeof EVIDENCE_BUNDLE_VERSION;
   /** Content address: `sha256:<manifestDigest>`. Pin this out-of-band. */
   bundleId: string;
   manifest: EvidenceManifest;
@@ -786,6 +615,7 @@ export interface CreateEvidenceBundleInput {
     /** Derived from the pin table when omitted. */
     pinTrust?: EngineBinaryTrust;
     binarySource?: string | null;
+    binaryPath?: string | null;
   };
   journal: unknown[];
   taint?: unknown[];
@@ -816,6 +646,18 @@ export interface CreateEvidenceBundleInput {
   }[];
   tests?: unknown[];
   command?: string | null;
+  /** Tracked before/after balances; omit/null = not recorded. */
+  balances?: BalanceChange[] | null;
+  stateCompleteness?: StateCompleteness | null;
+  seedVerification?: EvidenceSeedVerificationEntry[] | null;
+  requestedSeeds?: {
+    addresses?: string[] | null;
+    objects?: string[] | null;
+    manifestVerified?: boolean | null;
+  };
+  title?: string | null;
+  summary?: string | null;
+  sourceRecord?: EvidenceSourceRecord | null;
 }
 
 function isoOrThrow(value: string | Date, what: string): string {
@@ -895,6 +737,12 @@ function deriveTransactions(
     if (entry === null || typeof entry !== 'object') return;
     const e = entry as Record<string, unknown>;
     if (typeof e.digest !== 'string' || e.digest === '') return;
+    // A digest on a non-execute journal entry is not a transaction
+    // (04 L6): only execute/publish/upgrade entries derive txs.
+    const kind = typeof e.kind === 'string'
+      ? e.kind.trim().toLowerCase().replace(/_/g, '-')
+      : '';
+    if (kind !== 'execute' && kind !== 'move-publish' && kind !== 'move-upgrade') return;
     fromJournal.push({
       digest: e.digest,
       journalIndex: i,
@@ -1040,6 +888,55 @@ export function createEvidenceBundle(
   if (input.command !== undefined && input.command !== null && typeof input.command !== 'string') {
     throw new TypeError('createEvidenceBundle: command must be a string or null');
   }
+  for (const field of ['title', 'summary'] as const) {
+    const v = input[field];
+    if (v !== undefined && v !== null && typeof v !== 'string') {
+      throw new TypeError(`createEvidenceBundle: ${field} must be a string or null`);
+    }
+  }
+  if (input.engine?.binaryPath !== undefined && input.engine.binaryPath !== null
+    && typeof input.engine.binaryPath !== 'string') {
+    throw new TypeError('createEvidenceBundle: engine.binaryPath must be a string or null');
+  }
+  if (input.balances !== undefined && input.balances !== null) {
+    if (!Array.isArray(input.balances) || input.balances.some((b) =>
+      b === null || typeof b !== 'object' ||
+      typeof b.address !== 'string' || b.address === '' ||
+      typeof b.coinType !== 'string' || b.coinType === '' ||
+      typeof b.before !== 'string' || !/^-?\d+$/.test(b.before) ||
+      typeof b.after !== 'string' || !/^-?\d+$/.test(b.after))) {
+      throw new TypeError(
+        'createEvidenceBundle: balances must be null or rows of ' +
+          '{address, coinType, before, after} with integer decimal-string amounts',
+      );
+    }
+  }
+  if (input.seedVerification !== undefined && input.seedVerification !== null) {
+    if (!Array.isArray(input.seedVerification) || input.seedVerification.some((c) =>
+      c === null || typeof c !== 'object' ||
+      typeof c.address !== 'string' ||
+      typeof c.empty !== 'boolean' || typeof c.unverifiable !== 'boolean')) {
+      throw new TypeError(
+        'createEvidenceBundle: seedVerification must be null or rows of ' +
+          '{address, empty, unverifiable}',
+      );
+    }
+  }
+  for (const field of ['addresses', 'objects'] as const) {
+    const v = input.requestedSeeds?.[field];
+    if (v !== undefined && v !== null
+      && (!Array.isArray(v) || v.some((x) => typeof x !== 'string'))) {
+      throw new TypeError(`createEvidenceBundle: requestedSeeds.${field} must be an array of strings or null`);
+    }
+  }
+  if (input.stateCompleteness !== undefined && input.stateCompleteness !== null
+    && (typeof input.stateCompleteness !== 'object' || Array.isArray(input.stateCompleteness))) {
+    throw new TypeError('createEvidenceBundle: stateCompleteness must be an object or null');
+  }
+  if (input.sourceRecord !== undefined && input.sourceRecord !== null
+    && (typeof input.sourceRecord !== 'object' || Array.isArray(input.sourceRecord))) {
+    throw new TypeError('createEvidenceBundle: sourceRecord must be an object or null');
+  }
   if (input.taint !== undefined && !Array.isArray(input.taint)) {
     throw new TypeError('createEvidenceBundle: taint must be an array');
   }
@@ -1141,6 +1038,7 @@ export function createEvidenceBundle(
       platform,
       pinTrust,
       binarySource: input.engine.binarySource ?? null,
+      binaryPath: input.engine.binaryPath ?? null,
     },
     journal,
     taint: normalizeEvidenceValue(input.taint ?? []) as unknown[],
@@ -1162,6 +1060,31 @@ export function createEvidenceBundle(
     transactions: deriveTransactions(journal, input.transactions),
     tests: normalizeEvidenceValue(input.tests ?? []) as unknown[],
     command: input.command ?? null,
+    balances: input.balances === undefined || input.balances === null
+      ? null
+      : (normalizeEvidenceValue(input.balances) as BalanceChange[]),
+    stateCompleteness:
+      input.stateCompleteness === undefined || input.stateCompleteness === null
+        ? null
+        : (normalizeEvidenceValue(input.stateCompleteness) as StateCompleteness),
+    seedVerification:
+      input.seedVerification === undefined || input.seedVerification === null
+        ? null
+        : (normalizeEvidenceValue(input.seedVerification) as EvidenceSeedVerificationEntry[]),
+    requestedSeeds: {
+      addresses: input.requestedSeeds?.addresses === undefined
+        ? null
+        : (normalizeEvidenceValue(input.requestedSeeds.addresses) as string[] | null),
+      objects: input.requestedSeeds?.objects === undefined
+        ? null
+        : (normalizeEvidenceValue(input.requestedSeeds.objects) as string[] | null),
+      manifestVerified: input.requestedSeeds?.manifestVerified ?? null,
+    },
+    title: input.title ?? null,
+    summary: input.summary ?? null,
+    sourceRecord: input.sourceRecord === undefined || input.sourceRecord === null
+      ? null
+      : (normalizeEvidenceValue(input.sourceRecord) as EvidenceSourceRecord),
   };
 
   const derived = deriveEvidenceStamp(manifest);
@@ -1270,7 +1193,7 @@ export function signEvidenceBundle(
   // bundle's own journal, and a 'pinned' engine label must be
   // backed by the pin table + tag, exactly as verify checks.
   if (bundle.format !== EVIDENCE_BUNDLE_FORMAT
-    || bundle.version !== EVIDENCE_BUNDLE_VERSION) {
+    || (bundle.version !== 1 && bundle.version !== EVIDENCE_BUNDLE_VERSION)) {
     throw new Error('signEvidenceBundle: refusing to sign an unknown bundle format/version');
   }
   const isCanonicalIso = (v: unknown): boolean =>
@@ -1346,6 +1269,15 @@ export function parseEvidenceBundle(text: string): EvidenceBundle {
  * `transactions` with txBytes when available; defaults are this
  * process's arch/platform, which the caller must not let silently
  * misdescribe a run from another machine.
+ *
+ * High4 (0.1.6): the record's integrity hash-chain and signature
+ * are verified BEFORE bundling — a tampered record is refused, not
+ * re-sealed (and never signed) into a verifying bundle. A legacy
+ * record with no chain is refused unless `allowLegacyRecord` is
+ * set, in which case attached/custom-client provenance is forced
+ * unknown so the bundle stamp caps at YELLOW. Signature policy
+ * (requireSigned / expectedFingerprint / expectedPublicKey) is
+ * enforced exactly as readRunRecord enforces it.
  */
 export function bundleFromRunRecord(
   rec: RunRecord,
@@ -1356,7 +1288,9 @@ export function bundleFromRunRecord(
     config?: unknown;
     transactions?: CreateEvidenceBundleInput['transactions'];
     useStoredStamp?: boolean;
-  } & EvidenceSigningOptions = {},
+    /** Bundle a pre-hash-chain legacy record (stamp capped YELLOW). */
+    allowLegacyRecord?: boolean;
+  } & EvidenceSigningOptions & VerifyRecordSignatureOptions = {},
 ): EvidenceBundle {
   const {
     arch,
@@ -1365,8 +1299,41 @@ export function bundleFromRunRecord(
     config,
     transactions,
     useStoredStamp,
+    allowLegacyRecord,
+    requireSigned,
+    expectedFingerprint,
+    expectedPublicKey,
     ...signing
   } = opts;
+  const integrity = verifyRecordIntegrity(rec);
+  if (integrity.status === 'failed') {
+    throw new Error(
+      'bundleFromRunRecord: record FAILED integrity verification — ' +
+        `${integrity.reasons.join('; ')}. Refusing to re-seal a ` +
+        'tampered record into an evidence bundle; re-run the PoC.',
+    );
+  }
+  const legacy = integrity.status === 'legacy';
+  if (legacy && !allowLegacyRecord) {
+    throw new Error(
+      'bundleFromRunRecord: record is unverified-legacy (no ' +
+        'integrity hash-chain) — refusing to bundle it as verified ' +
+        'evidence. Pass allowLegacyRecord: true to bundle it with ' +
+        'the stamp capped at YELLOW, or re-run with current suiforge.',
+    );
+  }
+  const signature = verifyRecordSignature(rec, {
+    requireSigned,
+    expectedFingerprint,
+    expectedPublicKey,
+  });
+  if (signature.status === 'failed') {
+    throw new Error(
+      'bundleFromRunRecord: record FAILED signature verification — ' +
+        `${signature.reasons.join('; ')}. Refusing to bundle/sign ` +
+        'a record whose signature does not verify.',
+    );
+  }
   return createEvidenceBundle(
     {
       runId: rec.id,
@@ -1408,6 +1375,7 @@ export function bundleFromRunRecord(
             ? 'pinned'
             : 'untrusted-by-pin',
         binarySource: rec.engineBinarySource ?? null,
+        binaryPath: rec.engineBinaryPath ?? null,
       },
       journal: rec.journal as unknown[],
       taint: rec.taint as unknown[],
@@ -1415,14 +1383,42 @@ export function bundleFromRunRecord(
         ? { stamp: rec.stamp }
         : {}),
       provenance: {
-        attached: rec.attached ?? null,
+        // Legacy records: provenance forced unknown (YELLOW cap).
+        attached: legacy ? null : (rec.attached ?? null),
         isolationEnabled: rec.isolationEnabled ?? null,
-        customClientUsed: rec.customClientUsed ?? null,
+        customClientUsed: legacy ? null : (rec.customClientUsed ?? null),
         testProvenance: rec.testProvenance ?? null,
       },
       ...(transactions !== undefined ? { transactions } : {}),
       tests: rec.tests as unknown[],
       command: rec.command ?? null,
+      // Substantiating fields (04 M5): the bundle must be able to
+      // support the balance / seed-completeness claims the report
+      // makes, and must carry the source record's integrity and
+      // signature status instead of dropping them.
+      balances: rec.balances ?? null,
+      stateCompleteness: rec.stateCompleteness ?? null,
+      seedVerification: rec.seedVerification ?? null,
+      requestedSeeds: {
+        addresses: rec.requestedSeedAddresses ?? null,
+        objects: rec.requestedSeedObjects ?? null,
+        manifestVerified: null,
+      },
+      title: rec.title ?? null,
+      summary: rec.summary ?? null,
+      sourceRecord: (() => {
+        const integrity = verifyRecordIntegrity(rec);
+        const signature = verifyRecordSignature(rec);
+        return {
+          integrityStatus: rec.integrity === undefined ? 'absent' : integrity.status,
+          recordDigest: integrity.recordDigest ?? null,
+          journalHead: integrity.journalHead ?? null,
+          taintHead: integrity.taintHead ?? null,
+          signatureStatus: signature.status,
+          signerFingerprint: signature.fingerprint ?? null,
+          signedAt: signature.signedAt ?? null,
+        };
+      })(),
     },
     signing,
   );

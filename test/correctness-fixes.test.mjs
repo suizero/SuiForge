@@ -52,12 +52,12 @@ test('verifyObjectAtCheckpoint: rejects non-pin checkpoint unless explicit', asy
   const fork = {
     status: async () => ({ forkedAtCheckpoint: 100 }),
     client: { core: { getObjects: async () => ({ objects: [{
-      id: '0x6', version: '7', digest: 'D', type: '0x2::clock::Clock',
+      id: '0x6', version: '7', digest: '11111111111111111111111111111111', type: '0x2::clock::Clock',
       owner: { Shared: { initial_shared_version: '1' } },
     }] }) } },
   };
   const fetchFn = async () => ({ json: async () => ({
-    data: { object: { version: '7', digest: 'D' } },
+    data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: null, type: { repr: '0x2::clock::Clock' } } },
   }) });
   await assert.rejects(
     verifyObjectAtCheckpoint(fork, '0x6', 99, { fetchFn }),
@@ -93,8 +93,10 @@ test('phase bound at submission: flip during pending RPC cannot downgrade', asyn
   }) } };
   fork.phase('exploit');
   const pending = fork.as(sender).execute(bytes);
-  // Flip back to setup while the RPC is still pending.
+  // Flip back to setup while the RPC is still pending (prepare is
+  // async: wait until submission actually starts).
   fork.phase('setup');
+  for (let i = 0; i < 50 && !release; i++) await new Promise((r) => setImmediate(r));
   release();
   await pending;
   const journal = fork.journal.find((e) => e.kind === 'execute');
@@ -113,6 +115,7 @@ test('phase bound at submission: flip during pending RPC cannot downgrade', asyn
   fork.phase('exploit');
   const warping = fork.warp(3600);
   fork.phase('setup');
+  for (let i = 0; i < 50 && !releaseWarp; i++) await new Promise((r) => setImmediate(r));
   releaseWarp();
   await warping;
   assert.equal(fork.taint.find((e) => e.kind === 'warp').phase, 'exploit');

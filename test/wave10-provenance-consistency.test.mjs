@@ -137,7 +137,7 @@ function cliStampAndRecord(label, s, o = {}) {
     seedManifestVerified: seedVerified,
     engineBinaryPinned: enginePinned,
     network,
-    customClientUsed: customUsed ? true : undefined,
+    customClientUsed: customUsed,
     attached,
     provenance: prov,
   });
@@ -206,6 +206,7 @@ test('SFR-10 repro 1: unpinned checkpoint 0 is a sentinel, not an invalid pin', 
     ...stampOptionsForPin(T - 60_000, T), journal: s.journal,
     forkedAtCheckpoint: null, requestedCheckpoint: null,
     seedManifestVerified: true, network: 'mainnet',
+    engineBinaryPinned: true, attached: false, customClientUsed: false,
     provenance: provFor(s.journal, s.taint),
   };
   const withZero = computeStamp(s.taint, { ...opts, pinnedCheckpoint: 0 });

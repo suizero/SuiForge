@@ -12,10 +12,20 @@
 // opt out with `{ isolation: false }` for multi-transaction PoCs whose
 // entries deliberately build on each other's state (a single
 // default-exported function is one test, so its internal steps are never
-// split). A snapshot failure does NOT fail the test, but the result
-// carries a loud warning (state may leak into later tests); a revert
-// failure DOES fail the test — the fork may be polluted for everything
-// after it, and that must never be swallowed.
+// split). Fail-closed (audit lane 08 M5): when isolation was requested
+// and the snapshot fails (or snapshot/revert are unavailable), the
+// test does NOT run and fails — a false green on un-isolated state is
+// exactly what isolation exists to prevent. The one disclosed
+// exception is an attached fork (`attached: true`), where
+// snapshot/revert are known-unavailable by construction: tests run
+// with a loud warning + provenance disclosure and the stamp caps at
+// YELLOW, unless `strictIsolation: true` is passed. A revert failure
+// fails the test AND poisons the suite: every remaining test is
+// reported not-run/failed instead of running on polluted state. Each
+// test body is bounded by `testTimeoutMs` (default 10 minutes,
+// 0 = explicitly disabled); a timeout fails the test, still attempts
+// revert, and poisons the suite because the timed-out body may
+// still be running and mutating state.
 //
 // Metrics: `durationMs` (test body only, snapshot/revert harness time
 // excluded) and `gasUsed` (sum of `gasUsed` over the journal entries the
@@ -29,10 +39,12 @@
 // reported as a failed test with that explanation, never swallowed.
 
 import { deepStrictEqual } from 'node:assert/strict';
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { sanitizeTerminalText } from '../markdown.js';
 import { normalizeCoinType as normalizeCoinTypeStrict } from '../proxy/index.js';
+import { assertTimeoutMs } from '../timeouts.js';
 import type { TestProvenance } from '../stamp/index.js';
 
 export type { TestProvenance };
@@ -84,7 +96,32 @@ export interface RunForkTestsOptions {
    * it — that is the explicit opt-in.
    */
   includeAcceptance?: boolean;
+  /**
+   * Fail-closed isolation (default true): a requested snapshot that
+   * fails — or snapshot/revert being unavailable — fails the test
+   * WITHOUT running it. Attached forks are exempt by default
+   * (snapshot/revert known-unavailable; warned + disclosed, stamp
+   * YELLOW); pass `strictIsolation: true` to fail attached tests
+   * too, or `false` to restore warn-and-run everywhere.
+   */
+  strictIsolation?: boolean;
+  /**
+   * Per-test body timeout in ms. Default 600_000 (10 minutes);
+   * 0 explicitly disables (a hung test then hangs the run — the
+   * pre-0.1.6 behaviour, now opt-in only). On timeout the test
+   * fails, revert is still attempted, and remaining tests are
+   * reported not-run because the body may still be mutating state.
+   */
+  testTimeoutMs?: number;
+  /** Retain per-test isolation snapshots after revert (debugging).
+   *  Default false: each snapshot is deleted after a successful
+   *  revert, so N tests no longer retain N full data-dir copies
+   *  (P-2). A failed revert always retains its snapshot. */
+  keepSnapshots?: boolean;
 }
+
+/** Default per-test timeout: generous for fork PoCs, finite for CI. */
+export const DEFAULT_TEST_TIMEOUT_MS = 600_000;
 
 export type ObjectPredicate =
   | ((obj: any) => boolean | Promise<boolean>)
@@ -598,7 +635,7 @@ async function expectObjectImpl(
     obj = await fetchObject(fork, id);
   } catch (err) {
     // STATE_COMPLETENESS: missing-object read tracked on the fork.
-    try { fork?.noteObjectReadMissing?.(id); } catch { /* tracking only */ }
+    try { fork?.noteObjectReadMissing?.(id); } catch (e) { try { fork?.noteTrackingFailure?.('runner.noteObjectReadMissing', e); } catch { /* latch is best-effort on foreign forks */ } }
     throw err;
   }
   let ok: boolean;
@@ -739,23 +776,83 @@ export async function discoverForkTests(
   const found: string[] = [];
   const rootIsAcceptance = basename(dir.replace(/[/\\]+$/, '')) === 'acceptance';
   const includeAcceptance = opts?.includeAcceptance === true || rootIsAcceptance;
-  async function walk(current: string): Promise<void> {
+  // Symlinks are followed (a symlinked shared test/dir must not be
+  // silently omitted — false green), with realpath cycle detection and
+  // hard caps so a crafted tree cannot recurse or enumerate forever.
+  const MAX_DEPTH = 32;
+  const MAX_TEST_FILES = 10_000;
+  const MAX_ENTRIES = 100_000;
+  let entriesSeen = 0;
+  const visitedDirs = new Set<string>();
+  async function walk(
+    current: string,
+    depth: number,
+    ancestors: ReadonlySet<string>,
+  ): Promise<void> {
+    if (depth > MAX_DEPTH) {
+      throw new Error(
+        `discoverForkTests: directory nesting under ${dir} exceeds ` +
+          `${MAX_DEPTH} levels at ${current}; refusing unbounded recursion`,
+      );
+    }
+    const real = await realpath(current).catch(() => current);
+    if (ancestors.has(real)) {
+      throw new Error(
+        `discoverForkTests: symlink cycle detected at ${current} ` +
+          `(resolves to ${real}, already an ancestor); refusing to recurse`,
+      );
+    }
+    if (visitedDirs.has(real)) return; // same real dir via another link: once
+    visitedDirs.add(real);
+    const nextAncestors = new Set(ancestors).add(real);
     const entries = await readdir(current, { withFileTypes: true });
     entries.sort((a: { name: string }, b: { name: string }) =>
       a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
+      entriesSeen += 1;
+      if (entriesSeen > MAX_ENTRIES) {
+        throw new Error(
+          `discoverForkTests: more than ${MAX_ENTRIES} entries under ${dir}; ` +
+            'refusing unbounded discovery — point suiforge test at a narrower directory',
+        );
+      }
       const path = join(current, entry.name);
-      if (entry.isDirectory()) {
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
+        let target;
+        try {
+          target = await stat(path);
+        } catch (err) {
+          // A dangling symlinked test is a loud error, never a silent skip.
+          if (FORK_FILE.test(entry.name)) {
+            throw new Error(
+              `discoverForkTests: symlinked test ${path} cannot be resolved ` +
+                `(${(err as Error).message}); refusing to silently skip it`,
+            );
+          }
+          continue;
+        }
+        isDir = target.isDirectory();
+        isFile = target.isFile();
+      }
+      if (isDir) {
         if (SKIP_DIRS.has(entry.name)) continue;
         if (entry.name === 'acceptance' && !includeAcceptance) continue;
-        await walk(path);
-      } else if (entry.isFile() && FORK_FILE.test(entry.name)) {
+        await walk(path, depth + 1, nextAncestors);
+      } else if (isFile && FORK_FILE.test(entry.name)) {
         found.push(path);
+        if (found.length > MAX_TEST_FILES) {
+          throw new Error(
+            `discoverForkTests: more than ${MAX_TEST_FILES} fork test files ` +
+              `under ${dir}; refusing unbounded discovery`,
+          );
+        }
       }
     }
   }
-  await walk(dir);
+  await walk(dir, 0, new Set());
   return found.sort();
 }
 
@@ -835,6 +932,33 @@ function gasValueToBigInt(value: unknown): bigint | null {
   return null;
 }
 
+interface LogMark { length: number; last: unknown }
+/** O(1) journal/taint mark (P-8): length + last-entry identity via
+ *  the bounded slice accessors; legacy forks fall back to the array. */
+function logMark(fork: any, kind: 'journal' | 'taint'): LogMark {
+  const len = fork?.[kind + 'Length'];
+  const slice = fork?.[kind + 'Slice'];
+  if (typeof len === 'number' && typeof slice === 'function') {
+    return { length: len, last: len > 0 ? slice.call(fork, len - 1, len)[0] : undefined };
+  }
+  const arr = fork?.[kind];
+  return Array.isArray(arr)
+    ? { length: arr.length, last: arr[arr.length - 1] }
+    : { length: 0, last: undefined };
+}
+function logSlice(fork: any, kind: 'journal' | 'taint', from: number, to?: number): unknown[] {
+  const slice = fork?.[kind + 'Slice'];
+  if (typeof slice === 'function') return slice.call(fork, from, to);
+  const arr = fork?.[kind];
+  return Array.isArray(arr) ? arr.slice(from, to) : [];
+}
+function logIntact(fork: any, kind: 'journal' | 'taint', mark: LogMark): boolean {
+  const now = logMark(fork, kind);
+  if (now.length < mark.length) return false;
+  if (mark.length === 0) return true;
+  return logSlice(fork, kind, mark.length - 1, mark.length)[0] === mark.last;
+}
+
 /**
  * Sum `gasUsed` over journal entries added since `startLength` on the
  * captured journal array. Returns undefined when no entry in the delta
@@ -842,27 +966,18 @@ function gasValueToBigInt(value: unknown): bigint | null {
  */
 function journalGasDelta(
   fork: any,
-  journalRef: unknown,
-  startLength: number,
+  mark: LogMark,
 ): number | bigint | undefined {
-  const journal = fork?.journal;
-  if (!Array.isArray(journal)) return undefined;
-  // fork.journal is a fresh frozen snapshot per read on a real Fork,
-  // so array identity no longer proves "same log, appended to".
-  // Entry identity does: entries are frozen objects shared between
-  // snapshots. Same log iff the baseline's last entry is still at
-  // startLength-1 (or the baseline was empty); a replaced/shrunk
-  // journal falls back to counting the whole current array.
-  const sameLog =
-    journal === journalRef ||
-    (Array.isArray(journalRef) &&
-      journal.length >= startLength &&
-      (startLength === 0 || journal[startLength - 1] === journalRef[startLength - 1]));
-  const delta = sameLog
-    ? journal.slice(Math.min(startLength, journal.length))
-    : journal.slice();
+  if (!Array.isArray(fork?.journal) && typeof fork?.journalSlice !== 'function') return undefined;
+  // Entry identity proves "same log, appended to" (entries are
+  // frozen, shared between snapshots); a replaced/shrunk journal
+  // falls back to counting the whole current journal. Bounded
+  // slice reads only (P-8) — never a whole-journal copy per test.
+  const delta = logIntact(fork, 'journal', mark)
+    ? logSlice(fork, 'journal', mark.length)
+    : logSlice(fork, 'journal', 0);
   let total: bigint | null = null;
-  for (const entry of delta) {
+  for (const entry of delta as any[]) {
     const raw =
       entry?.gasUsed ?? entry?.effects?.gasUsed ?? entry?.result?.effects?.gasUsed;
     const parsed = gasValueToBigInt(raw);
@@ -912,7 +1027,9 @@ export function formatResults(results: ForkTestResult[]): string {
     }
   }
   lines.push(`${passed} passed, ${failed} failed`);
-  return lines.join('\n');
+  // Test names/details are author/attacker-influenced: strip ANSI /
+  // control / bidi spoofing before they reach a terminal or log.
+  return sanitizeTerminalText(lines.join('\n'));
 }
 
 // ---------------------------------------------------------------------------
@@ -924,10 +1041,11 @@ export function formatResults(results: ForkTestResult[]): string {
  *
  * Isolation (Steer §G): when the fork exposes snapshot()/revert() and
  * `isolation` is not false, each test runs between a snapshot and a
- * revert of it — including when the test throws. Snapshot failure falls
- * back to running un-isolated with a loud warning on the result; revert
- * failure fails the test. Pass `{ isolation: false }` when entries
- * deliberately share state.
+ * revert of it — including when the test throws. Snapshot failure
+ * fails the test without running it (fail-closed, 08 M5; attached
+ * forks warn-and-run unless strictIsolation). Revert failure fails
+ * the test and every remaining test is reported not-run. Pass
+ * `{ isolation: false }` when entries deliberately share state.
  *
  * The runner deliberately does not touch `fork.phase(...)`: test authors
  * tag setup vs exploit themselves (`fork.phase('exploit')` before the
@@ -958,17 +1076,29 @@ export async function runForkTests(
   // be disclosed per test, never silently disable isolation the way
   // the CLI previously did with `&& !attached`.
   const isolationWanted = opts.isolation ?? (isolationAvailable || attached);
+  // Strict by default; attached known-unavailable is the disclosed
+  // exception unless the caller explicitly demands strictness.
+  const strictIsolation =
+    opts.strictIsolation ?? !attached;
+  const testTimeoutMs = assertTimeoutMs(opts.testTimeoutMs, 'testTimeoutMs', {
+    defaultMs: DEFAULT_TEST_TIMEOUT_MS,
+    allowZeroDisable: true,
+  });
   // Metrics need instrumentation to measure against; a plain-object fork
   // keeps the exact legacy result shape.
   const instrumented =
-    Array.isArray(fork?.journal) || isolationAvailable ||
+    (typeof fork?.journalLength === 'number' || Array.isArray(fork?.journal)) || isolationAvailable ||
     opts.isolation !== undefined || attached;
   let testOrdinal = 0;
   const nextTestId = () => `test-${++testOrdinal}`;
   // Failed-to-load / malformed modules are results too: give them
   // provenance (empty slice at the current journal/taint position)
   // so per-test stamps cover every recorded test.
-  const notRun = (name: string, detail: string): ForkTestResult => {
+  const notRun = (
+    name: string,
+    detail: string,
+    reason = 'test did not run (load/export failure)',
+  ): ForkTestResult => {
     const result: ForkTestResult = { name, ok: false, detail };
     if (instrumented) {
       result.provenance = captureProvenance(fork, {
@@ -981,12 +1111,10 @@ export async function runForkTests(
           requested: isolationWanted,
           available: isolationAvailable && !attached,
           achieved: false,
-          reason: 'test did not run (load/export failure)',
+          reason,
         },
-        journalRef: fork?.journal,
-        journalStart: Array.isArray(fork?.journal) ? fork.journal.length : 0,
-        taintRef: fork?.taint,
-        taintStart: Array.isArray(fork?.taint) ? fork.taint.length : 0,
+        journalMark: logMark(fork, 'journal'),
+        taintMark: logMark(fork, 'taint'),
       });
     } else {
       nextTestId();
@@ -996,9 +1124,22 @@ export async function runForkTests(
   const sdk = await loadSdkHelpers();
   const t = createTestHelpers(fork, sdk);
   const results: ForkTestResult[] = [];
+  // Set when fork state can no longer be trusted for later tests
+  // (revert failure, or a timed-out body possibly still running):
+  // every remaining test is reported not-run/failed (08 M5).
+  let poisonedBy: string | null = null;
 
   for (const file of files) {
     const base = testNameFor(file);
+    if (poisonedBy !== null) {
+      results.push(notRun(
+        base,
+        `not run: ${poisonedBy} — fork state may be polluted, so ` +
+          'running further tests could false-green on leaked state',
+        'test did not run (suite poisoned by earlier isolation failure)',
+      ));
+      continue;
+    }
     let mod: Record<string, unknown>;
     try {
       mod = await loadModule(file);
@@ -1039,15 +1180,27 @@ export async function runForkTests(
     const multi = entries.length > 1 || Array.isArray(mod.tests);
     for (const entry of entries) {
       const name = multi ? `${base} › ${entry.name}` : entry.name;
-      results.push(
-        await runOne(entry.fn, name, fork, t, {
-          testId: nextTestId(),
-          isolationWanted,
-          isolationAvailable,
-          instrumented,
-          attached,
-        }),
-      );
+      if (poisonedBy !== null) {
+        results.push(notRun(
+          name,
+          `not run: ${poisonedBy} — fork state may be polluted, so ` +
+            'running further tests could false-green on leaked state',
+          'test did not run (suite poisoned by earlier isolation failure)',
+        ));
+        continue;
+      }
+      const { result, poison } = await runOne(entry.fn, name, fork, t, {
+        testId: nextTestId(),
+        isolationWanted,
+        isolationAvailable,
+        instrumented,
+        attached,
+        strictIsolation,
+        testTimeoutMs,
+        keepSnapshots: opts.keepSnapshots === true,
+      });
+      results.push(result);
+      if (poison !== null) poisonedBy = poison;
     }
   }
   return results;
@@ -1084,30 +1237,25 @@ function captureProvenance(
     reverted: boolean;
     attached: boolean;
     isolation: TestProvenance['isolation'];
-    journalRef: unknown;
-    journalStart: number;
-    taintRef: unknown;
-    taintStart: number;
+    journalMark: LogMark;
+    taintMark: LogMark;
   },
 ): TestProvenance {
-  const journalNow = fork?.journal;
-  const taintNow = fork?.taint;
-  const journalIntact = Array.isArray(journalNow) && journalNow === args.journalRef;
-  const taintIntact = Array.isArray(taintNow) && taintNow === args.taintRef;
-  const journalEnd = journalIntact ? journalNow.length : args.journalStart;
-  const taintEnd = taintIntact ? taintNow.length : args.taintStart;
-  const complete =
-    journalNow === args.journalRef && taintNow === args.taintRef;
+  const journalIntact = logIntact(fork, 'journal', args.journalMark);
+  const taintIntact = logIntact(fork, 'taint', args.taintMark);
+  const journalEnd = journalIntact ? logMark(fork, 'journal').length : args.journalMark.length;
+  const taintEnd = taintIntact ? logMark(fork, 'taint').length : args.taintMark.length;
+  const complete = journalIntact && taintIntact;
   return {
     testId: args.testId,
     testName: args.testName,
     snapshotId: args.snapshotId,
-    journalIndexRange: [args.journalStart, Math.max(args.journalStart, journalEnd)],
-    taintIndexRange: [args.taintStart, Math.max(args.taintStart, taintEnd)],
+    journalIndexRange: [args.journalMark.length, Math.max(args.journalMark.length, journalEnd)],
+    taintIndexRange: [args.taintMark.length, Math.max(args.taintMark.length, taintEnd)],
     journalSeqRange: journalIntact
-      ? seqRangeOfSlice(journalNow.slice(args.journalStart, journalEnd)) : null,
+      ? seqRangeOfSlice(logSlice(fork, 'journal', args.journalMark.length, journalEnd)) : null,
     taintSeqRange: taintIntact
-      ? seqRangeOfSlice(taintNow.slice(args.taintStart, taintEnd)) : null,
+      ? seqRangeOfSlice(logSlice(fork, 'taint', args.taintMark.length, taintEnd)) : null,
     reverted: args.reverted,
     attached: args.attached,
     isolation: args.isolation,
@@ -1126,13 +1274,17 @@ async function runOne(
     isolationAvailable: boolean;
     instrumented: boolean;
     attached: boolean;
+    strictIsolation: boolean;
+    testTimeoutMs: number;
+    keepSnapshots?: boolean;
   },
-): Promise<ForkTestResult> {
+): Promise<{ result: ForkTestResult; poison: string | null }> {
   let warning: string | undefined;
   let snapshotId: unknown;
   let haveSnapshot = false;
   let reverted = false;
   let isolationReason: string | undefined;
+  let poison: string | null = null;
   // Attached: snapshot/revert exist on the Fork prototype but throw
   // (no owned engine/dataDir). Available=false until a snapshot
   // actually succeeds on a custom fork that supports it.
@@ -1140,21 +1292,27 @@ async function runOne(
 
   // Provenance slice starts BEFORE the snapshot attempt so the
   // harness snapshot/revert entries belong to this test's slice.
-  const provJournalRef = fork?.journal;
-  const provJournalStart = Array.isArray(provJournalRef) ? provJournalRef.length : 0;
-  const provTaintRef = fork?.taint;
-  const provTaintStart = Array.isArray(provTaintRef) ? provTaintRef.length : 0;
+  const provJournalMark = logMark(fork, 'journal');
+  const provTaintMark = logMark(fork, 'taint');
 
+  let isolationFailure: string | undefined;
   if (opts.isolationWanted && !opts.isolationAvailable) {
     isolationReason = opts.attached
       ? 'snapshot/revert unavailable on attached fork (no owned engine)'
       : 'fork exposes no snapshot()/revert()';
-    warning =
-      `isolation requested but ${isolationReason}; ` +
-      'test ran WITHOUT isolation — state may leak into later tests' +
-      (opts.attached
-        ? ' and pre-attach state is not in this run\'s journal'
-        : '');
+    if (opts.strictIsolation) {
+      isolationFailure =
+        `isolation requested but ${isolationReason}; test NOT run ` +
+        '(strict isolation: running un-isolated could false-green ' +
+        'on leaked state — pass isolation: false to opt out explicitly)';
+    } else {
+      warning =
+        `isolation requested but ${isolationReason}; ` +
+        'test ran WITHOUT isolation — state may leak into later tests' +
+        (opts.attached
+          ? ' and pre-attach state is not in this run\'s journal'
+          : '');
+    }
   } else if (opts.isolationWanted) {
     try {
       snapshotId = await fork.snapshot();
@@ -1164,12 +1322,19 @@ async function runOne(
       isolationReason = opts.attached
         ? `snapshot/revert unavailable on attached fork (no owned engine): ${errorText(err)}`
         : `isolation snapshot failed (${errorText(err)})`;
-      warning = opts.attached
-        ? `isolation requested but ${isolationReason}; test ran WITHOUT ` +
-          'isolation — state may leak into later tests and pre-attach ' +
-          'state is not in this run\'s journal'
-        : `isolation snapshot failed (${errorText(err)}); test ran WITHOUT ` +
-          'isolation — state may leak into later tests';
+      if (opts.strictIsolation) {
+        isolationFailure =
+          `${isolationReason}; test NOT run (strict isolation: ` +
+          'running un-isolated could false-green on leaked state — ' +
+          'pass isolation: false to opt out explicitly)';
+      } else {
+        warning = opts.attached
+          ? `isolation requested but ${isolationReason}; test ran WITHOUT ` +
+            'isolation — state may leak into later tests and pre-attach ' +
+            'state is not in this run\'s journal'
+          : `isolation snapshot failed (${errorText(err)}); test ran WITHOUT ` +
+            'isolation — state may leak into later tests';
+      }
     }
   } else {
     isolationReason = 'isolation not requested (--no-isolation / isolation: false)';
@@ -1177,29 +1342,76 @@ async function runOne(
 
   // Journal baseline AFTER snapshot: snapshot/revert journal entries are
   // harness steps, not the test's gas.
-  const journalRef = fork?.journal;
-  const journalStart = Array.isArray(journalRef) ? journalRef.length : 0;
+  const journalMark = logMark(fork, 'journal');
 
-  let failure: string | undefined;
+  let failure: string | undefined = isolationFailure;
   const started = performance.now();
-  try {
-    await fn(fork, t);
-  } catch (err) {
-    failure = errorText(err);
+  if (isolationFailure === undefined) {
+    // Per-test timeout (08 M5): bounds the wait, fails the test, and
+    // poisons the suite — the body is not cancelled and may still
+    // mutate state, so later tests must not run on top of it. The
+    // late settlement is observed so it can never surface as an
+    // unhandled rejection.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    try {
+      const body = Promise.resolve().then(() => fn(fork, t));
+      if (opts.testTimeoutMs > 0) {
+        await Promise.race([
+          body,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(
+              () => {
+                timedOut = true;
+                reject(
+                  new Error(
+                    `test timed out after ${opts.testTimeoutMs}ms ` +
+                      '(testTimeoutMs) — the test body was not cancelled ' +
+                      'and may still be running/mutating fork state',
+                  ),
+                );
+              },
+              opts.testTimeoutMs,
+            );
+          }),
+        ]);
+      } else {
+        await body;
+      }
+    } catch (err) {
+      failure = errorText(err);
+      if (timedOut) {
+        poison =
+          `test "${name}" timed out after ${opts.testTimeoutMs}ms and ` +
+          'its body may still be running';
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
   const durationMs = Math.max(0, Math.round(performance.now() - started));
-  const gasUsed = journalGasDelta(fork, journalRef, journalStart);
+  const gasUsed = journalGasDelta(fork, journalMark);
 
   if (haveSnapshot) {
     try {
       await fork.revert(snapshotId);
       reverted = true;
+      // P-2 bounded retention: the isolation snapshot has served its
+      // purpose; delete it instead of retaining one full data-dir
+      // copy per test forever. Best-effort (a delete failure is
+      // clutter, not a test failure; `suiforge clean` prunes).
+      if (!opts.keepSnapshots && typeof fork.deleteSnapshot === 'function') {
+        await fork.deleteSnapshot(snapshotId).catch(() => undefined);
+      }
     } catch (err) {
       isolationReason = `isolation revert failed (${errorText(err)})`;
       const revertFailure =
         `isolation revert failed (${errorText(err)}); fork state may be ` +
         'polluted for later tests';
       failure = failure ? `${failure}; ${revertFailure}` : revertFailure;
+      poison =
+        `isolation revert failed after test "${name}" ` +
+        `(${errorText(err)})`;
     }
   }
 
@@ -1229,11 +1441,9 @@ async function runOne(
         achieved: haveSnapshot && reverted,
         ...(haveSnapshot && reverted ? {} : { reason: isolationReason }),
       },
-      journalRef: provJournalRef,
-      journalStart: provJournalStart,
-      taintRef: provTaintRef,
-      taintStart: provTaintStart,
+      journalMark: provJournalMark,
+      taintMark: provTaintMark,
     });
   }
-  return result;
+  return { result, poison };
 }

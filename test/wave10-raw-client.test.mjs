@@ -39,7 +39,7 @@ import { computeStamp } from '../dist/stamp/index.js';
 import { createTestHelpers } from '../dist/runner/index.js';
 import { generateReport } from '../dist/report/index.js';
 
-const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 100 };
+const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 100, network: 'mainnet', seedManifestVerified: true, engineBinaryPinned: true, attached: false, customClientUsed: false };
 const ACTOR = '0x' + 'aa'.repeat(32);
 const OBJ = '0x' + 'bb'.repeat(32);
 const stampOf = (fork) =>
@@ -136,12 +136,14 @@ test('SFR-01 exact repro: raw-client execute attempt cannot produce clean GREEN'
   assert.equal(fork.rawClientUsed, false);
   assert.ok(!fork.journal.some((j) => j.kind === 'raw-client' || j.kind === 'custom-client'));
 
-  // Instrumented path unaffected: a clean journalled exploit execute
-  // still stamps GREEN (the fix must not yellow honest runs).
+  // A manually logJournal()-asserted execute is author-asserted
+  // (High1): it caps YELLOW and never counts as a proven step. Only
+  // SDK-executed transactions stamp GREEN.
   cleanExploitExecute(fork);
   const stamp = stampOf(fork);
-  assert.equal(stamp.color, 'GREEN');
-  assert.deepEqual(stamp.counts.exploitDigests, ['CLEAN-DIGEST']);
+  assert.equal(stamp.color, 'YELLOW');
+  assert.match(stamp.reasons.join(' '), /author-asserted/);
+  assert.deepEqual(stamp.counts.exploitDigests, []);
 });
 
 test('SFR-01: fork.rawClient() is journalled, latched and caps stamp at YELLOW', async () => {

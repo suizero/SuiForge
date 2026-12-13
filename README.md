@@ -13,7 +13,7 @@
 [![npm version](https://img.shields.io/npm/v/suiforge.svg)](https://www.npmjs.com/package/suiforge)
 [![GitHub release](https://img.shields.io/github/v/release/suizero/SuiForge)](https://github.com/suizero/SuiForge/releases)
 [![npm downloads](https://img.shields.io/npm/dm/suiforge.svg)](https://www.npmjs.com/package/suiforge)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/suizero/SuiForge/blob/main/LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](package.json)
 [![ESM](https://img.shields.io/badge/module-ESM-blue.svg)](package.json)
 
@@ -28,7 +28,7 @@ Fork **mainnet or testnet** end-to-end: `network = "mainnet" | "testnet"`
 ceiling). Mainnet is the flagship — only mainnet carries the GREEN
 equivalence stamp; testnet caps at YELLOW and proves nothing about
 mainnet (see
-[Limitations](docs/limitations.md#23-multi-network-bounds-testnetdevnet)).
+[Limitations](https://github.com/suizero/SuiForge/blob/main/docs/limitations.md#23-multi-network-bounds-testnetdevnet)).
 
 ```bash
 npm install -D suiforge
@@ -114,8 +114,8 @@ what SuiForge is for.
 
 | Capability | Detail |
 |---|---|
-| **Checkpoint-pinned fork** | Mainnet state lazy-fetched byte-identically (object ID, version, digest, owner, contents) at a pinned checkpoint — never "latest" |
-| **Multi-network** | `network = "mainnet" \| "testnet" \| "devnet"` forks that chain's state end-to-end (per-network GraphQL verification, explorer links, gas price, Move build env). Only mainnet carries the GREEN equivalence stamp — testnet/devnet cap at YELLOW and prove nothing about mainnet; devnet resets and the pinned engine's protocol ceiling bound them (see [Limitations](docs/limitations.md#23-multi-network-bounds-testnetdevnet)) |
+| **Checkpoint-pinned fork** | Mainnet state lazy-fetched at a pinned checkpoint by the digest-pinned engine (object ID, version, digest, owner, contents) — never "latest"; spot-verified against upstream by default (Clock + seed sample), unverified runs cap at YELLOW |
+| **Multi-network** | `network = "mainnet" \| "testnet" \| "devnet"` forks that chain's state end-to-end (per-network GraphQL verification, explorer links, gas price, Move build env). Only mainnet carries the GREEN equivalence stamp — testnet/devnet cap at YELLOW and prove nothing about mainnet; devnet resets and the pinned engine's protocol ceiling bound them (see [Limitations](https://github.com/suizero/SuiForge/blob/main/docs/limitations.md#23-multi-network-bounds-testnetdevnet)) |
 | **Persistent writes** | Every transaction executes in Mysten's Move VM and is sealed in a local checkpoint; multi-transaction sequences carry state across local checkpoints |
 | **Impersonation** | Act as any address — multisig, zkLogin, and UpgradeCap holders included. Signature verification is skipped; Move input checks, ownership, and capability semantics are not |
 | **Funding cheatcodes** | `deal` (SUI) and `dealCoin` (any coin type): whale-funded transfer first, verified TreasuryCap mint as fallback — never a fake balance |
@@ -226,7 +226,7 @@ Two habits from day one:
 > empty result on an unseeded address means "not seeded", not "holds
 > nothing". Prefer `seed_objects` (object IDs) over `seed_addresses`.
 
-Full guide: [docs/quickstart.md](docs/quickstart.md).
+Full guide: [docs/quickstart.md](https://github.com/suizero/SuiForge/blob/main/docs/quickstart.md).
 
 ## Writing a fork PoC
 
@@ -266,14 +266,14 @@ for you.
 
 | Example | Shows |
 |---|---|
-| [`examples/basic.fork.js`](examples/basic.fork.js) | The smallest useful fork test; passes against any freshly started fork |
-| [`examples/impersonate-warp.fork.js`](examples/impersonate-warp.fork.js) | Impersonation and Clock warp |
-| [`examples/move-counter/`](examples/move-counter/) | Move publish-on-fork: publish, counter, abort assertions, Clock warp, real-SUI deposit — executed green at checkpoint `354795672` |
+| [`examples/basic.fork.js`](https://github.com/suizero/SuiForge/blob/main/examples/basic.fork.js) | The smallest useful fork test; passes against any freshly started fork |
+| [`examples/impersonate-warp.fork.js`](https://github.com/suizero/SuiForge/blob/main/examples/impersonate-warp.fork.js) | Impersonation and Clock warp |
+| [`examples/move-counter/`](https://github.com/suizero/SuiForge/blob/main/examples/move-counter/) | Move publish-on-fork: publish, counter, abort assertions, Clock warp, real-SUI deposit — executed green at checkpoint `354795672` |
 
 **Templates** — publishable onto a fork via `suiforge publish`:
-[`templates/attacker-package/`](templates/attacker-package/),
-[`templates/flash-loan/`](templates/flash-loan/) (hot-potato receiver
-skeleton), [`templates/fake-coin/`](templates/fake-coin/) (mintable
+[`templates/attacker-package/`](https://github.com/suizero/SuiForge/blob/main/templates/attacker-package/),
+[`templates/flash-loan/`](https://github.com/suizero/SuiForge/blob/main/templates/flash-loan/) (hot-potato receiver
+skeleton), [`templates/fake-coin/`](https://github.com/suizero/SuiForge/blob/main/templates/fake-coin/) (mintable
 hostile-token coin).
 
 > [!CAUTION]
@@ -286,7 +286,7 @@ hostile-token coin).
 ## Exploit reproduction
 
 A finding counts when it is demonstrated, not asserted. `suiforge/exploit`
-(0.1.5) mechanises the demonstration against locally forked Sui mainnet
+(0.1.6) mechanises the demonstration against locally forked Sui mainnet
 state at a pinned checkpoint:
 
 - **Liquidation boundaries** — `findLiquidationBoundary` brackets
@@ -312,11 +312,11 @@ state at a pinned checkpoint:
   classification and unauthorized-mutation harness; interleaving explorer
   for order-sensitive outcomes (sequential ordering model, not consensus).
 
-See the [exploit reproduction guide](docs/exploit-reproduction.md).
+See the [exploit reproduction guide](https://github.com/suizero/SuiForge/blob/main/docs/exploit-reproduction.md).
 
 ## Security evidence
 
-`suiforge/evidence` (0.1.5) seals a run into a content-addressed,
+`suiforge/evidence` (0.1.6) seals a run into a content-addressed,
 Ed25519-signed evidence bundle: hash-chained provenance journal, engine
 identity (sui-fork version, binary SHA-256, pin trust), and reproducible
 inputs (checkpoint pin, config, seeds, transaction digests). Verify
@@ -331,7 +331,7 @@ never make GREEN, and any tampered journal, input, engine identity, or
 stamp fails verification. Tamper-evidence is relative to a pinned bundle
 id / signer fingerprint: it proves the bundle was not altered after
 sealing, not that the run happened. See
-[security evidence](docs/security-evidence.md).
+[security evidence](https://github.com/suizero/SuiForge/blob/main/docs/security-evidence.md).
 
 ---
 
@@ -352,7 +352,7 @@ taint journal, tagged by the phase it ran in.
 | `vm.etch` / `vm.mockCall` | — | No faithful Sui equivalent. SuiForge will not fake one |
 | `forge test` | `suiforge test [dir]` | Discovers `*.fork.js` / `*.fork.mjs` |
 
-Full reference: [docs/cheatcodes.md](docs/cheatcodes.md).
+Full reference: [docs/cheatcodes.md](https://github.com/suizero/SuiForge/blob/main/docs/cheatcodes.md).
 
 ## The mainnet-equivalence stamp
 
@@ -368,8 +368,8 @@ always watermarks the report.
 | 🔴 **RED** | Impersonation, deal, warp, advance, epoch, or randomness inside the exploit phase — or anything unclassifiable | The run depended on manufactured consent or fork artifacts. Rework it until the exploit phase is permissionless |
 
 A stamp must never claim more than the journal proves. Rules exactly
-as computed: [docs/cheatcodes.md](docs/cheatcodes.md) and
-[docs/fidelity.md](docs/fidelity.md).
+as computed: [docs/cheatcodes.md](https://github.com/suizero/SuiForge/blob/main/docs/cheatcodes.md) and
+[docs/fidelity.md](https://github.com/suizero/SuiForge/blob/main/docs/fidelity.md).
 
 ## Architecture
 
@@ -378,7 +378,7 @@ SuiForge owns the researcher layer; Mysten's engine owns execution.
 ```mermaid
 flowchart TB
     subgraph researcher["Researcher layer (SuiForge, MIT)"]
-        CLI["CLI<br/>init · start · test · publish · report · doctor"]
+        CLI["CLI<br/>init · start · test · publish · report · verify · doctor"]
         SDK["SDK + cheatcodes<br/>as · deal · warp · snapshot · expect*"]
         TAINT["Taint journal<br/>setup vs. exploit"]
         STAMP["Stamp<br/>GREEN / YELLOW / RED"]
@@ -401,21 +401,28 @@ flowchart TB
 (`mysten/sui-tools:mainnet-v1.85.3`, arm64 `mainnet-v1.85.3-arm64`;
 manifest, layer, and binary sha256 pinned for both architectures and
 verified on pull and before ambient execution). SDK: `@mysten/sui
-1.45.2`. Move compiler pin is probed and recorded on publish.
+3.1.2` (exact pin; its transitive tree resolves fresh for consumers —
+see [SECURITY.md](https://github.com/suizero/SuiForge/blob/main/SECURITY.md)
+for the supply-chain notes, incl. the `gql.tada` TypeScript peer).
+Move compiler pin is probed and recorded on publish.
 
-Design detail: [docs/architecture.md](docs/architecture.md).
+Design detail: [docs/architecture.md](https://github.com/suizero/SuiForge/blob/main/docs/architecture.md).
 
 ## CLI reference
 
 ```text
-suiforge init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet] [--force]
+suiforge init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet]
+              [--start-timeout-ms N] [--execute-timeout-ms N] [--force]
 suiforge start | stop | status
 suiforge warp <seconds>          suiforge advance
-suiforge test [dir] [--no-isolation]
+suiforge test [dir] [--no-isolation] [--test-timeout-ms N]
 suiforge run <file>
 suiforge publish <dir> --as <addr>
 suiforge report [--out <file>]   # --out - prints to stdout
+suiforge verify <bundle.json> [--allow-unsigned]
 suiforge doctor
+suiforge reset [--delete]
+suiforge clean [--keep-runs N] [--keep-snapshots N]
 suiforge engine pull | status
 ```
 
@@ -425,18 +432,38 @@ suiforge engine pull | status
 | `start` / `stop` / `status` | Fork lifecycle; `start` prints the fidelity banner, `stop` is idempotent |
 | `warp <seconds>` | Advance the fork Clock (epoch unchanged) |
 | `advance` | Seal one local checkpoint |
-| `test [dir]` | Discover and run `*.fork.js` / `*.fork.mjs` tests |
+| `test [dir]` | Discover and run `*.fork.js` / `*.fork.mjs` tests; `--test-timeout-ms N` caps each test (default 600000, `0` disables) |
 | `run <file>` | Run a single module exporting `async (fork) => {}` |
 | `publish <dir> --as <addr>` | Publish a Move package onto the fork — never mainnet |
 | `report` | Regenerate the Markdown report from the latest run |
+| `verify <bundle.json>` | Offline-verify a security evidence bundle (exit 1 on any tamper) |
 | `doctor` | Check Node, engine binary and digest, config semantics, port, compiler |
+| `reset [--delete]` | Archive fork data + snapshots aside (or delete with `--delete`) so the next `start` re-forks fresh; fork must be stopped |
+| `clean` | Prune snapshots (`--keep-snapshots N`, default 0) and old runs (`--keep-runs N`, default 20), rotate `engine.log`; fork must be stopped |
 | `engine pull` / `engine status` | Download the pinned engine / show binary and pin status |
 
-Global flags: `--json`, `--help`, `--version`. Configuration is one
-flat `suiforge.toml` (unknown keys are an error); state lives under
-`.suiforge/` (`data/`, `runs/`, `bin/`). Full reference:
-[docs/cli-reference.md](docs/cli-reference.md) and
-[docs/configuration.md](docs/configuration.md).
+Global flags: `--json`, `--help`, `--version`. Parallel lanes:
+`--state-dir <dir>` isolates a lane's state (with no explicit port it
+auto-allocates a free port instead of colliding on the single-lane
+default 9000; the recorded port is reused by `stop` / `status` /
+`test`), and `--port <n|auto>` overrides the config port. Both are
+accepted before or after the command. Configuration is one flat
+`suiforge.toml` (unknown keys are an error); state lives under
+`.suiforge/` (`data/`, `runs/`, `bin/`) unless `--state-dir` says
+otherwise.
+
+| Environment | Effect |
+|---|---|
+| `SUIFORGE_STATE_DIR` | Lane state directory, as `--state-dir` |
+| `SUIFORGE_PORT` | Port override (`<n|auto>`), as `--port` |
+| `SUIFORGE_GRAPHQL_URL` | Archive-provider GraphQL endpoint for pin-freshness preflight (verdict marked endpoint-asserted) |
+| `SUIFORGE_PIN_PREFLIGHT=0` | Skip the pin-freshness probe (loud warning; an aged pin may seed addresses empty) |
+| `SUIFORGE_ALLOW_AGED_PIN=1` | Boot an aged-out pin anyway (loud, recorded, stamp capped) instead of refusing |
+| `SUIFORGE_STRICT_SEEDS=1` | Refuse boot when a seeded address enumerates empty, instead of warn-and-record |
+
+Full reference:
+[docs/cli-reference.md](https://github.com/suizero/SuiForge/blob/main/docs/cli-reference.md) and
+[docs/configuration.md](https://github.com/suizero/SuiForge/blob/main/docs/configuration.md).
 
 ## SDK reference
 
@@ -467,8 +494,10 @@ await fork.close();
 | `suiforge/oracle` | Oracle staleness checks, refresh planning, seed-closure checklist |
 | `suiforge/engine` | Engine acquisition, lifecycle, seed-manifest helpers |
 | `suiforge/report` | Run-record and Markdown report export |
+| `suiforge/exploit` | Exploit reproduction: liquidation boundaries, oracle records, flash loans, invariants, PTB fuzzing, ownership, contention |
+| `suiforge/evidence` | Content-addressed Ed25519-signed evidence bundles + offline verification |
 
-Full reference: [docs/sdk-reference.md](docs/sdk-reference.md).
+Full reference: [docs/sdk-reference.md](https://github.com/suizero/SuiForge/blob/main/docs/sdk-reference.md).
 
 ## Safety rails
 
@@ -494,14 +523,14 @@ and mainnet assets cannot be reached by accident:
 - **Fork labelling.** Banner, stamp, and reports carry the fidelity
   line, so a fork result cannot be mistaken for a mainnet fact.
 
-See [docs/security.md](docs/security.md) and [SECURITY.md](SECURITY.md).
+See [docs/security.md](https://github.com/suizero/SuiForge/blob/main/docs/security.md) and [SECURITY.md](https://github.com/suizero/SuiForge/blob/main/SECURITY.md).
 
 ## Limitations
 
 The honest list — none of it hidden behind the word "exact". Full
-detail: [docs/limitations.md](docs/limitations.md); guarantees,
+detail: [docs/limitations.md](https://github.com/suizero/SuiForge/blob/main/docs/limitations.md); guarantees,
 non-guarantees, and the coverage matrix:
-[docs/fidelity.md](docs/fidelity.md).
+[docs/fidelity.md](https://github.com/suizero/SuiForge/blob/main/docs/fidelity.md).
 
 1. **No consensus** — no races, congestion, or equivocation; ordering
    is serial and author-chosen. Absence of a race on the fork proves
@@ -543,26 +572,26 @@ non-guarantees, and the coverage matrix:
 
 ## Documentation
 
-Start at [docs/index.md](docs/index.md).
+Start at [docs/index.md](https://github.com/suizero/SuiForge/blob/main/docs/index.md).
 
 | Guide | Covers |
 |---|---|
-| [Documentation index](docs/index.md) | Map of the full documentation set |
-| [Quickstart](docs/quickstart.md) | Zero to a stamped fork PoC report |
-| [CLI reference](docs/cli-reference.md) | Every command, flag, and exit code |
-| [SDK reference](docs/sdk-reference.md) | `createFork`, actors, assertions, subpath exports |
-| [Cheatcodes](docs/cheatcodes.md) | Foundry mapping and honest differences |
-| [Configuration](docs/configuration.md) | `suiforge.toml`, seeding, environment variables |
-| [Fidelity](docs/fidelity.md) | Guarantees, non-guarantees, coverage matrix |
-| [Limitations](docs/limitations.md) | The 23 hard limits, and what each means for your PoC |
-| [Performance](docs/performance.md) | Measured scaling at 10k journal entries / seeds, benchmark harnesses, performance bounds |
-| [Security](docs/security.md) | Loopback rails, key hygiene, replay footgun |
-| [Architecture](docs/architecture.md) | Engine boundary, taint, stamp, report pipeline |
-| [Troubleshooting](docs/troubleshooting.md) | Empty reads, stale oracles, engine problems, FAQ |
+| [Documentation index](https://github.com/suizero/SuiForge/blob/main/docs/index.md) | Map of the full documentation set |
+| [Quickstart](https://github.com/suizero/SuiForge/blob/main/docs/quickstart.md) | Zero to a stamped fork PoC report |
+| [CLI reference](https://github.com/suizero/SuiForge/blob/main/docs/cli-reference.md) | Every command, flag, and exit code |
+| [SDK reference](https://github.com/suizero/SuiForge/blob/main/docs/sdk-reference.md) | `createFork`, actors, assertions, subpath exports |
+| [Cheatcodes](https://github.com/suizero/SuiForge/blob/main/docs/cheatcodes.md) | Foundry mapping and honest differences |
+| [Configuration](https://github.com/suizero/SuiForge/blob/main/docs/configuration.md) | `suiforge.toml`, seeding, environment variables |
+| [Fidelity](https://github.com/suizero/SuiForge/blob/main/docs/fidelity.md) | Guarantees, non-guarantees, coverage matrix |
+| [Limitations](https://github.com/suizero/SuiForge/blob/main/docs/limitations.md) | The 23 hard limits, and what each means for your PoC |
+| [Performance](https://github.com/suizero/SuiForge/blob/main/docs/performance.md) | Measured scaling at 10k journal entries / seeds, benchmark harnesses, performance bounds |
+| [Security](https://github.com/suizero/SuiForge/blob/main/docs/security.md) | Loopback rails, key hygiene, replay footgun |
+| [Architecture](https://github.com/suizero/SuiForge/blob/main/docs/architecture.md) | Engine boundary, taint, stamp, report pipeline |
+| [Troubleshooting](https://github.com/suizero/SuiForge/blob/main/docs/troubleshooting.md) | Empty reads, stale oracles, engine problems, FAQ |
 
-Project documents: [CHANGELOG.md](CHANGELOG.md) ·
-[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) ·
-[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [NOTICE.md](NOTICE.md)
+Project documents: [CHANGELOG.md](https://github.com/suizero/SuiForge/blob/main/CHANGELOG.md) ·
+[CONTRIBUTING.md](https://github.com/suizero/SuiForge/blob/main/CONTRIBUTING.md) · [SECURITY.md](https://github.com/suizero/SuiForge/blob/main/SECURITY.md) ·
+[CODE_OF_CONDUCT.md](https://github.com/suizero/SuiForge/blob/main/CODE_OF_CONDUCT.md) · [NOTICE.md](https://github.com/suizero/SuiForge/blob/main/NOTICE.md)
 
 ## Roadmap
 
@@ -585,7 +614,7 @@ If SuiForge ever lets a fork artifact pass as a mainnet fact, that is
 a bug in SuiForge, and it is the most valuable kind of report this
 project can receive.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Please keep the
+Read [CONTRIBUTING.md](https://github.com/suizero/SuiForge/blob/main/CONTRIBUTING.md) first. Please keep the
 project's honesty rules: claims are verified against deployed code
 and live execution before they are documented, and limitations are
 stated where users will actually read them.
@@ -594,15 +623,15 @@ stated where users will actually read them.
 
 Found a vulnerability in SuiForge itself — for example, a way for a
 fork artifact to reach mainnet, or for a planted binary or symlink to
-execute? Report it privately through [SECURITY.md](SECURITY.md),
+execute? Report it privately through [SECURITY.md](https://github.com/suizero/SuiForge/blob/main/SECURITY.md),
 not in a public issue.
 
 ## License and acknowledgements
 
-SuiForge is [MIT-licensed](LICENSE) — © 2026 SuiZero.
+SuiForge is [MIT-licensed](https://github.com/suizero/SuiForge/blob/main/LICENSE) — © 2026 SuiZero.
 
 Built on Mysten Labs' `sui-fork` engine and `@mysten/sui` SDK, both
-Apache-2.0; see [NOTICE.md](NOTICE.md) for attribution. SuiForge is
+Apache-2.0; see [NOTICE.md](https://github.com/suizero/SuiForge/blob/main/NOTICE.md) for attribution. SuiForge is
 an independent SuiZero project, **not affiliated with, endorsed by,
 or sponsored by Mysten Labs**. "Sui" and related marks belong to
 their owners.

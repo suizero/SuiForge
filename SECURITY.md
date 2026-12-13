@@ -80,3 +80,35 @@ and advisory unless you prefer anonymity.
 - Fork results are evidence about a pinned checkpoint, not a guarantee
   about mainnet: exact state, exact execution — not exact network, time,
   randomness, or economics.
+
+## Supply chain notes
+
+- **One runtime dependency, exact-pinned:** `@mysten/sui` 3.1.2. The
+  lockfile does not ship in the tarball (normal for npm libraries), so
+  `@mysten/sui`'s own transitive ranges resolve fresh in consumer
+  installs; the audited tree is the repo/CI tree (`npm ci` +
+  `npm audit --audit-level=moderate` gate). We deliberately do not
+  ship `npm-shrinkwrap.json`: it would hard-lock consumers to our
+  tree, including platform-specific optional packages.
+- **`gql.tada` pulls TypeScript into consumer installs.** Via
+  `@mysten/sui`, `gql.tada` declares a non-optional peer on
+  `typescript`, so npm auto-installs TypeScript (with its platform
+  packages) even for runtime-only installs. No install scripts are
+  involved; it is size/native-binary surface, not install-time code
+  execution. Consumers who care can install with `--omit=peer` and
+  accept the peer warning, or dedupe against their own TypeScript.
+- **Install scripts:** installing the published tarball runs no
+  suiforge code (no preinstall/install/postinstall). Installing from
+  git (`npm install github:suizero/SuiForge`) runs the `prepare`
+  script, which builds `dist/` with the exact-pinned TypeScript
+  devDependency — that is a code-execution surface the tarball does
+  not have, and it requires devDependencies to be installable.
+- **Engine seams:** `suiforge/engine` accepts caller-supplied `pins` /
+  `fetchImpl` overrides for library use. No config file or environment
+  variable reaches them; overriding them is trusting your own code,
+  and stamp records still check digests against the real pin table.
+- **Release provenance:** releases publish from the manual Release
+  workflow with npm provenance via trusted publishing (OIDC). Verify
+  the provenance attestation on the npm page for the version you
+  install. GitHub Actions are pinned to commit SHAs; CI executes
+  nothing outside the lockfile (publint is a pinned devDependency).

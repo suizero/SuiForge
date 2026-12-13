@@ -49,7 +49,7 @@ const shared = (objectId, initialSharedVersion = '7') => ({
 const freshOpts = {
   ...stampOptionsForPin(T - 60_000, T),
   forkedAtCheckpoint: 1000, pinnedCheckpoint: 1000, requestedCheckpoint: 1000,
-  seedManifestVerified: true, network: 'mainnet',
+  seedManifestVerified: true, network: 'mainnet', engineBinaryPinned: true, attached: false, customClientUsed: false,
 };
 const exec = (seq, o = {}) => ({
   kind: o.kind ?? 'execute', phase: o.phase ?? 'exploit', digest: 'D' + seq,
@@ -94,8 +94,8 @@ test('mock aggregator multi-hop: provenance targets + clean fidelity + step coun
   assert.deepEqual(prov.objectInputs.map((o) => o.id), [POOL, BM]);
   assert.deepEqual(detectFidelitySignals(data), [], 'no system/random/epoch dependence');
 
-  // Two routed txs + one slippage abort: all three are recorded
-  // exploit steps, none privileged; stamp stays GREEN-eligible.
+  // Two routed txs + one slippage abort: only the two successes count
+  // as proven exploit steps (03F2); stamp stays GREEN-eligible.
   const journal = [
     phaseEntry,
     exec(1, { targets: prov.targets, objectInputs: prov.objectInputs, detail: 'route hop 1+2' }),
@@ -105,8 +105,8 @@ test('mock aggregator multi-hop: provenance targets + clean fidelity + step coun
   const taint = [taintExec(0), taintExec(2), taintExec(4)];
   const stamp = computeStamp(taint, { ...freshOpts, journal });
   assert.equal(stamp.color, 'GREEN');
-  assert.equal(stamp.counts.exploitSteps, 3);
-  assert.deepEqual(stamp.counts.exploitDigests, ['D1', 'D3', 'D5']);
+  assert.equal(stamp.counts.exploitSteps, 2);
+  assert.deepEqual(stamp.counts.exploitDigests, ['D1', 'D3']);
   const md = generateReport(record(journal, taint));
   assert.match(md, /router::swap/);
   assert.match(md, /slippage abort 1001/);

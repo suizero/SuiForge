@@ -28,7 +28,7 @@ import { hasPrivilegedExploitSteps } from '../dist/report/index.js';
 const NOW = Date.parse('2026-12-11T12:00:00.000Z');
 const computeStamp = (taint, opts = {}) =>
   computeStampRaw(taint, {
-    pinnedAt: NOW, now: NOW, forkedAtCheckpoint: 354846261, ...opts,
+    pinnedAt: NOW, now: NOW, forkedAtCheckpoint: 354846261, allowUnknownProvenance: true, ...opts,
   });
 const at = '2026-12-11T00:00:00.000Z';
 const pad = (hex) => '0x' + hex.padStart(64, '0');
@@ -240,7 +240,7 @@ test('stamp: sensitive linkage YELLOW cap; unknown linkage disclosed, GREEN kept
   // Linkage-checked, no sensitive deps: no disclosure, clean GREEN.
   const checked = computeStamp([], { journal: [phaseEntry, journalExec('exploit', 1)] });
   assert.equal(checked.color, 'GREEN');
-  assert.equal(checked.disclosures, undefined);
+  assert.doesNotMatch((checked.disclosures ?? []).join('\n'), /dependency-provenance unknown/);
 });
 
 test('taint: dependency-unknown recordable, YELLOW-grade, no watermark', () => {

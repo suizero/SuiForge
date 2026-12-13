@@ -28,7 +28,7 @@
  * Reads only: no taint, no stamp effect.
  */
 import { deriveDynamicFieldID } from '@mysten/sui/utils';
-import { clientOfFork } from './internal.js';
+import { boundedClient, clientOfFork } from './internal.js';
 import {
   contentUidOffset,
   fetchObjects,
@@ -103,7 +103,7 @@ const MAX_LIST_PAGES = 100;
 function clientOf(fork: any): any {
   // Real Fork: #private client via the internal registry (SFR-01).
   // Foreign { client } mocks: their own property. Bare client: itself.
-  return clientOfFork(fork) ?? fork;
+  return clientOfFork(fork) ?? boundedClient(fork);
 }
 
 function bcsBytes(value: any): Uint8Array {
@@ -337,19 +337,19 @@ export async function listDynamicFields(
     cursor = nextCursor;
     if (limit !== undefined && fields.length >= limit) {
       if (hasNextPage) {
-        try { (fork as any)?.noteDynamicFieldLimit?.('limit', parent, `listDynamicFields limit=${limit} reached with more fields available (hasNextPage)`); } catch { /* tracking only */ }
+        try { (fork as any)?.noteDynamicFieldLimit?.('limit', parent, `listDynamicFields limit=${limit} reached with more fields available (hasNextPage)`); } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
       }
       break;
     }
     if (page === MAX_LIST_PAGES - 1) {
-      try { (fork as any)?.noteDynamicFieldLimit?.('page-cap', parent, `listDynamicFields stopped after ${MAX_LIST_PAGES} pages with more available`); } catch { /* tracking only */ }
+      try { (fork as any)?.noteDynamicFieldLimit?.('page-cap', parent, `listDynamicFields stopped after ${MAX_LIST_PAGES} pages with more available`); } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
       warnings.push(
         `listDynamicFields stopped after ${MAX_LIST_PAGES} pages with more ` +
           'available; result is truncated (pass cursor to continue)',
       );
     }
   }
-  try { (fork as any)?.noteDynamicFieldRead?.(parent, fields.length); } catch { /* tracking only */ }
+  try { (fork as any)?.noteDynamicFieldRead?.(parent, fields.length); } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
   return {
     fields,
     cursor,
@@ -641,27 +641,48 @@ export async function dynamicFieldClosure(
   }
   const seenFields = new Set<string>();
   const visited = new Set<string>();
-  // Head index, not queue.shift(): shift() memmoves the whole queue per
-  // pop, O(n^2) at the 5,000-object cap (Wave 10). BFS order unchanged.
-  let queueHead = 0;
-  while (queueHead < queue.length) {
-    const { id, depth } = queue[queueHead++] as { id: string; depth: number };
-    if (visited.has(id)) continue;
-    visited.add(id);
-    if (depth >= maxDepth) {
-      // Only truncated if this node might actually hold fields; we
-      // cannot know without listing, so say so honestly.
-      truncated = true;
-      warnings.push(
-        `dynamicFieldClosure reached maxDepth=${maxDepth} at ${id}; ` +
-          'deeper fields were not walked (truncated)',
-      );
-      continue;
+  // Frontier concurrency (P-9): nodes at the same BFS depth are
+  // listed concurrently (bounded 8; each node's own pages stay
+  // sequential), then merged in original BFS order so seed/field
+  // order and cap behaviour are deterministic and unchanged.
+  let frontier = queue;
+  while (frontier.length > 0) {
+    const level: { id: string; depth: number }[] = [];
+    for (const node of frontier) {
+      if (visited.has(node.id)) continue;
+      visited.add(node.id);
+      if (node.depth >= maxDepth) {
+        truncated = true;
+        warnings.push(
+          `dynamicFieldClosure reached maxDepth=${maxDepth} at ${node.id}; ` +
+            'deeper fields were not walked (truncated)',
+        );
+        continue;
+      }
+      level.push(node);
     }
-    let cursor: string | null = null;
-    do {
-      const page = await listDynamicFields(fork, id, { cursor });
-      for (const field of page.fields) {
+    const perNode: DynamicFieldEntry[][] = new Array(level.length);
+    let nextNode = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(8, level.length) }, async () => {
+        while (nextNode < level.length) {
+          const i = nextNode++;
+          const node = level[i] as { id: string; depth: number };
+          const mine: DynamicFieldEntry[] = [];
+          let cursor: string | null = null;
+          do {
+            const page = await listDynamicFields(fork, node.id, { cursor });
+            mine.push(...page.fields);
+            cursor = page.hasNextPage ? page.cursor : null;
+          } while (cursor);
+          perNode[i] = mine;
+        }
+      }),
+    );
+    const nextFrontier: { id: string; depth: number }[] = [];
+    for (let i = 0; i < level.length; i++) {
+      const node = level[i] as { id: string; depth: number };
+      for (const field of perNode[i] ?? []) {
         const fieldKey = `${field.parentId}:${field.fieldId}`;
         if (!seenFields.has(fieldKey)) {
           seenFields.add(fieldKey);
@@ -675,13 +696,11 @@ export async function dynamicFieldClosure(
               continue;
             }
             seed.add(next);
-            queue.push({ id: next, depth: depth + 1 });
+            nextFrontier.push({ id: next, depth: node.depth + 1 });
           }
         }
       }
-      cursor = page.hasNextPage ? page.cursor : null;
-      if (seed.size >= maxObjects && cursor) truncated = true;
-    } while (cursor && seed.size < maxObjects);
+    }
     if (truncated && seed.size >= maxObjects) {
       warnings.push(
         `dynamicFieldClosure reached maxObjects=${maxObjects}; ` +
@@ -689,6 +708,7 @@ export async function dynamicFieldClosure(
       );
       break;
     }
+    frontier = nextFrontier;
   }
   if (truncated) {
     try {
@@ -698,7 +718,7 @@ export async function dynamicFieldClosure(
         warnings.filter((w) => /truncat|maxDepth|maxObjects/.test(w)).join('; ') ||
           'dynamicFieldClosure truncated',
       );
-    } catch { /* tracking only */ }
+    } catch (e) { try { (fork as any)?.noteTrackingFailure?.('dynamic-fields.hook', e); } catch { /* latch best-effort */ } }
   }
   return {
     seedObjects: [...seed],

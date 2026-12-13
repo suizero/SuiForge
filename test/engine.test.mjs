@@ -138,7 +138,7 @@ test('Engine config: default port 9000, custom port, loopback-only rpcAddr, seed
       () => new Engine({ dataDir: join(dir, 'd'), rpcAddr: '192.168.1.5:9000' }),
       MainnetRefusalError,
     );
-    assert.throws(() => new Engine({ dataDir: join(dir, 'd'), port: 0 }), /invalid port/);
+    assert.equal(new Engine({ dataDir: join(dir, 'd'), port: 0 }).rpcUrl, 'http://127.0.0.1:0'); // 0 = auto (0.1.6 P-6)
     assert.throws(
       () => new Engine({ dataDir: join(dir, 'd'), seedAddresses: ['not-hex'] }),
       /invalid seed address/,
@@ -298,12 +298,19 @@ test('GAP 4: adopt + warp preserve pinTimestampMs/startedAt in state.json', asyn
   mkdirSync(dataDir, { recursive: true });
   const pinMs = 1_700_000_000_000;
   const warpedMs = pinMs + 7 * 24 * 3600 * 1000;
-  // Fake engine: status always reports the warped Clock.
+  // Fake engine: status reports warped Clock; advance-clock moves it
+  // by the requested duration (02 M4: warp is verified against Clock).
   const bin = join(dir, 'sui-fork');
+  const clockFile = join(dir, 'clock-ms');
+  writeFileSync(clockFile, String(warpedMs));
   writeFileSync(
     bin,
     '#!/bin/sh\n' +
-      `echo '{"epoch":10,"checkpoint":1005,"timestamp_ms":${warpedMs},"forked_at_checkpoint":1000}'\n`,
+      'case " $* " in *advance-clock*) ' +
+      `d=$(printf '%s' "$*" | sed -n 's/.*--duration-ms=\\([0-9]*\\).*/\\1/p'); ` +
+      `cur=$(cat ${JSON.stringify(clockFile)}); ` +
+      `echo $((cur + d)) > ${JSON.stringify(clockFile)};; esac\n` +
+      `printf '{"epoch":10,"checkpoint":1005,"timestamp_ms":%s,"forked_at_checkpoint":1000}\\n' "$(cat ${JSON.stringify(clockFile)})"\n`,
   );
   chmodSync(bin, 0o755);
   const engine = new Engine({
@@ -368,6 +375,7 @@ test('stop() never drains the event loop silently (silent-0 regression)', async 
       `    echo '{"epoch":1338,"checkpoint":354863812,"timestamp_ms":1797011323493,"forked_at_checkpoint":354863812}'`,
       '    exit 0',
       '  fi',
+      '  echo "connection refused: fork not running" >&2',
       '  exit 1',
       'fi',
       `touch ${marker}`,

@@ -71,6 +71,7 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  readSync,
   readlinkSync,
   realpathSync,
   renameSync,
@@ -107,6 +108,85 @@ export interface SafeWriteOpts extends SafePathOpts {
 
 const NOFOLLOW =
   (fsConstants as Record<string, number | undefined>).O_NOFOLLOW ?? 0;
+const NONBLOCK =
+  (fsConstants as Record<string, number | undefined>).O_NONBLOCK ?? 0;
+
+export class CappedReadError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+    this.name = 'CappedReadError';
+  }
+}
+
+/**
+ * Read an untrusted file without ever blocking on a FIFO/device or
+ * ballooning memory: open O_NONBLOCK, require a regular file via
+ * fstat, and read at most maxBytes+1 so a file growing after the size
+ * check is still refused. A symlink to a regular file is followed
+ * unless `refuseSymlink` is set (managed state files, where a planted
+ * link must not substitute another project's record). Errors carry a
+ * `code` (ENOENT preserved from open) so callers can distinguish
+ * missing from unreadable/oversized/non-regular.
+ */
+export function readCappedRegularFileSync(
+  path: string,
+  maxBytes: number,
+  opts: { refuseSymlink?: boolean; label?: string } = {},
+): string {
+  const label = opts.label ?? path;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    throw new CappedReadError(
+      `SuiForge: invalid read cap ${maxBytes} for ${label}`,
+      'SUIFORGE_INVALID_READ_CAP',
+    );
+  }
+  if (opts.refuseSymlink) {
+    const lst = lstatSync(path); // ENOENT propagates with its code
+    if (lst.isSymbolicLink()) {
+      throw new CappedReadError(
+        `${label} is a symlink (${path}); refusing to read through it`,
+        'SUIFORGE_SYMLINK_REFUSED',
+      );
+    }
+  }
+  const fd = openSync(path, fsConstants.O_RDONLY | NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new CappedReadError(
+        `${label} is not a regular file (${path})`,
+        'SUIFORGE_NOT_REGULAR_FILE',
+      );
+    }
+    if (st.size > maxBytes) {
+      throw new CappedReadError(
+        `${label} is ${st.size} bytes, exceeding the ${maxBytes}-byte cap (${path})`,
+        'SUIFORGE_FILE_TOO_LARGE',
+      );
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const buf = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - total));
+      const read = readSync(fd, buf, 0, buf.length, null);
+      if (read === 0) break;
+      chunks.push(buf.subarray(0, read));
+      total += read;
+      if (total > maxBytes) {
+        throw new CappedReadError(
+          `${label} exceeds the ${maxBytes}-byte cap (${path})`,
+          'SUIFORGE_FILE_TOO_LARGE',
+        );
+      }
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function errno(err: unknown): string | undefined {
   return (err as { code?: string } | null)?.code;
@@ -500,11 +580,15 @@ export function safeAppendFileSync(
   opts: SafePathOpts = {},
 ): void {
   const fd = safeOpenAppendSync(path, opts);
+  let appendErr: unknown;
   try {
     writeAllSync(fd, data);
-  } finally {
-    closeSync(fd);
+    fsyncSync(fd);
+  } catch (err) {
+    appendErr = err;
   }
+  try { closeSync(fd); } catch (e) { if (appendErr === undefined) appendErr = e; }
+  if (appendErr !== undefined) throw appendErr;
 }
 
 /** Async {@link safeAppendFileSync}. */
@@ -540,9 +624,12 @@ export async function safeAppendFile(
     }
     verifyOpenedLeaf(target, fdStat, opts, parentIdentity);
     await handle.appendFile(data);
-  } finally {
-    await handle.close();
+    await handle.sync();
+  } catch (err) {
+    try { await handle.close(); } catch { /* preserve write error */ }
+    throw err;
   }
+  await handle.close();
 }
 
 /**
@@ -578,14 +665,24 @@ export function safeWriteFileSync(
         ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NOFOLLOW
         : fsConstants.O_WRONLY | fsConstants.O_CREAT | NOFOLLOW;
     const fd = openLeafSync(target, flags, 0o666);
+    let writeErr: unknown;
     try {
       verifyOpenedLeaf(target, fstatSync(fd), opts, parentIdentity);
       applyChmodSync(fd, opts.chmod);
       if (mode === 'replace') ftruncateSync(fd, 0);
       writeAllSync(fd, data);
-    } finally {
-      closeSync(fd);
+      // 08 L5: replace/create fsync like atomic (durability parity).
+      fsyncSync(fd);
+    } catch (err) {
+      writeErr = err;
     }
+    try {
+      closeSync(fd);
+    } catch (closeErr) {
+      // Close failure must not mask the real write error.
+      if (writeErr === undefined) writeErr = closeErr;
+    }
+    if (writeErr !== undefined) throw writeErr;
     return;
   }
 
@@ -628,11 +725,16 @@ export function safeWriteFileSync(
     writeAllSync(fd, data);
     fsyncSync(fd);
   } catch (err) {
-    closeSync(fd);
+    try { closeSync(fd); } catch { /* preserve write error */ }
     removeTmp();
     throw err;
   }
-  closeSync(fd);
+  try {
+    closeSync(fd);
+  } catch (err) {
+    removeTmp();
+    throw err;
+  }
   try {
     // Re-verify immediately before rename: parent identity, anchor
     // walk, and that the tmp path still names our inode.

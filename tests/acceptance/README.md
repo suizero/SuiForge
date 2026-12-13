@@ -19,6 +19,19 @@ Manufactured setup caps every stamp at YELLOW; only mainnet can stamp GREEN.
 | [wave11-flash-loan-scallop](wave11-flash-loan-scallop/) | 355050000 | YELLOW | Real Scallop flash loan 10 SUI exact, fee 0 MIST at pin read in-PTB, under-repay by 1 MIST aborts 1283; bundle verify exit 0 / tampered exit 1 |
 | [wave11-liquidation-boundary](wave11-liquidation-boundary/) | 355072900 | RED run / YELLOW evidence | Cross-asset position creation proven; liquidation execution FENCED (1606 healthy / 1502 stale-price; founder-accepted for 0.1.5, documented not faked) |
 
+> **Honest status (2026-12-13, 0.1.6 audit):** the three committed
+> wave11 evidence bundles currently **fail `suiforge verify`** under
+> the stricter 0.1.6 recompute (transactions/stamp mismatch). This is
+> pre-existing — they fail at the pre-audit baseline too — not a
+> 0.1.6 regression, and the "bundle verify exit 0" results above are
+> the historical results at proof time, not current verify status.
+> The bundles are historical artifacts: do **not** re-seal them
+> (re-sealing would launder evidence). Regenerating verifiable
+> bundles requires rerunning the proofs at fresh pins — the original
+> pins have aged out of the upstream consistent range — and
+> committing the newly produced bundles. Until then the scheduled
+> acceptance re-verification job correctly stays red.
+
 ## Wave 12 fence-closure proofs (2026-12-13, By SuiZero)
 
 Executed against locally forked Sui mainnet state. Exact state/execution

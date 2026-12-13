@@ -22,7 +22,7 @@ const BUILT = {
 };
 const publishEffects = (extra = []) => ({
   digest: 'D',
-  effects: { changedObjects: [
+  effects: { status: { success: true }, changedObjects: [
     { objectId: PKG, inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } },
     { objectId: CAP, inputState: 1, outputState: 2, idOperation: 2,
       outputOwner: { kind: 1, address: ACTOR }, objectType: '0x2::package::UpgradeCap' },
@@ -63,7 +63,7 @@ test('wave8: publish failed effects throw; malformed built/gas never execute', a
   const actor = { address: ACTOR, execute: async () => { exec++;
     return { digest: 'D', effects: { status: { success: false, error: 'MoveAbort' },
       changedObjects: publishEffects().effects.changedObjects } }; } };
-  await assert.rejects(publishPackage(null, actor, '/tmp/pkg', { built: BUILT, recordPath: null }),
+  await assert.rejects(publishPackage(null, actor, '/tmp/pkg', { built: BUILT, recordPath: null, allowForeignActor: true }),
     /FAILED on the fork/);
   for (const opts of [
     { built: { ...BUILT, modules: [] } },
@@ -74,7 +74,7 @@ test('wave8: publish failed effects throw; malformed built/gas never execute', a
     { built: BUILT, gasBudget: 1.5 },
   ]) {
     exec = 0;
-    await assert.rejects(publishPackage(null, actor, '/tmp/pkg', { recordPath: null, ...opts }));
+    await assert.rejects(publishPackage(null, actor, '/tmp/pkg', { recordPath: null, allowForeignActor: true, ...opts }));
     assert.equal(exec, 0, 'nothing executed');
   }
   // Duplicate deps deduped + forged digestHex recomputed in record.
@@ -84,6 +84,7 @@ test('wave8: publish failed effects throw; malformed built/gas never execute', a
     const res = await publishPackage(null, ok, '/tmp/pkg', {
       built: { ...BUILT, dependencies: ['0x2', '0x02', '0x1'], digestHex: 'forged' },
       recordPath: join(dir, 'Pub.fork.toml'),
+      allowForeignActor: true,
     });
     assert.deepEqual(res.built.dependencies.map((d) => d.slice(-1)), ['2', '1']);
     const record = readFileSync(join(dir, 'Pub.fork.toml'), 'utf8');
@@ -110,10 +111,10 @@ test('wave8: phase flip exploit->setup during preparation cannot downgrade stamp
     };
     const actor = { address: ACTOR, execute: async () => kind === 'publish'
       ? publishEffects()
-      : { digest: 'D2', effects: { changedObjects: [
+      : { digest: 'D2', effects: { status: { success: true }, changedObjects: [
           { objectId: '0x' + 'ff'.repeat(32), inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } }] } } };
-    if (kind === 'publish') await publishPackage(fork, actor, '/tmp/pkg', { built: BUILT, recordPath: null });
-    else await upgradePackage(fork, actor, '/tmp/pkg', createPackageHandle(PKG, CAP), { built: BUILT, recordPath: null });
+    if (kind === 'publish') await publishPackage(fork, actor, '/tmp/pkg', { built: BUILT, recordPath: null, allowForeignActor: true });
+    else await upgradePackage(fork, actor, '/tmp/pkg', createPackageHandle(PKG, CAP), { built: BUILT, recordPath: null, allowForeignActor: true });
     assert.ok(taint.some((e) => e.phase === 'exploit'), `${kind} taint: ${JSON.stringify(taint)}`);
     assert.ok(journal.every((e) => e.phase === 'exploit'), `${kind} journal: ${JSON.stringify(journal)}`);
   }
@@ -129,7 +130,7 @@ test('wave8: upgrade preflight rejects fake cap type; unreadable cap is null', a
     content: { fields: { package: PKG, version: 1, policy: 0 } } }] }) } } };
   const actor = { address: ACTOR, execute: async () => { throw new Error('must not execute'); } };
   await assert.rejects(
-    upgradePackage(fork, actor, '/tmp/pkg', createPackageHandle(PKG, CAP), { built: BUILT, recordPath: null }),
+    upgradePackage(fork, actor, '/tmp/pkg', createPackageHandle(PKG, CAP), { built: BUILT, recordPath: null, allowForeignActor: true }),
     (e) => e.code === 'not-upgrade-cap');
 });
 
@@ -142,7 +143,7 @@ test('wave8: buildPackage fallback drops only the named flag; strict output', as
   const bin = join(dir, 'sui');
   const json = JSON.stringify({ modules: ['oRzrCw=='], dependencies: ['0x2', '0x2'], digest: Array(32).fill(1) });
   // Reject --build-env only; --client.config must survive the retry.
-  writeFileSync(bin, `#!/bin/sh\necho "$@" >> ${calls}\ncase " $* " in *" --build-env "*) echo "error: unexpected argument '--build-env' found" >&2; exit 2;; esac\nprintf '%s' '${json}'\n`);
+  writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sui 1.85.3"; exit 0; fi\necho "$@" >> ${calls}\ncase " $* " in *"--build-env="*) echo "error: unexpected argument '--build-env' found" >&2; exit 2;; esac\nprintf '%s' '${json}'\n`);
   chmodSync(bin, 0o755);
   const built = await buildPackage(dir, { suiBin: bin });
   assert.equal(built.usedBuildEnv, false);
@@ -152,13 +153,13 @@ test('wave8: buildPackage fallback drops only the named flag; strict output', as
   assert.ok(lines[1].includes('--client.config'), `isolation kept: ${lines[1]}`);
   // Compile error merely mentioning the phrase: no retry at all.
   writeFileSync(calls, '');
-  writeFileSync(bin, `#!/bin/sh\necho "$@" >> ${calls}\necho "error: unexpected argument in source snippet" >&2; exit 1\n`);
+  writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sui 1.85.3"; exit 0; fi\necho "$@" >> ${calls}\necho "error: unexpected argument in source snippet" >&2; exit 1\n`);
   await assert.rejects(buildPackage(dir, { suiBin: bin }), /unexpected argument in source/);
   assert.equal(readFileSync(calls, 'utf8').trim().split('\n').filter((l) => l.includes('build')).length, 1);
   // Malformed module base64 / odd-length digest hex from compiler.
-  writeFileSync(bin, `#!/bin/sh\nprintf '%s' '{"modules":["!!!"],"dependencies":["0x2"],"digest":[${Array(32).fill(1).join(',')}]}'\n`);
+  writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sui 1.85.3"; exit 0; fi\nprintf '%s' '{"modules":["!!!"],"dependencies":["0x2"],"digest":[${Array(32).fill(1).join(',')}]}'\n`);
   await assert.rejects(buildPackage(dir, { suiBin: bin }), /no modules/);
-  writeFileSync(bin, `#!/bin/sh\nprintf '%s' '{"modules":["oRzrCw=="],"dependencies":["0x2"],"digest":"${'ab'.repeat(32)}c"}'\n`);
+  writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "sui 1.85.3"; exit 0; fi\nprintf '%s' '{"modules":["oRzrCw=="],"dependencies":["0x2"],"digest":"${'ab'.repeat(32)}c"}'\n`);
   await assert.rejects(buildPackage(dir, { suiBin: bin }), /malformed digest/);
   await assert.rejects(buildPackage(dir, { suiBin: bin, timeoutMs: 0 }), /timeoutMs/);
 });

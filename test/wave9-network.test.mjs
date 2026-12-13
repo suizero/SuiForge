@@ -37,6 +37,8 @@ const freshOpts = {
   pinnedAt: NOW - 3_600_000,
   now: NOW,
   forkedAtCheckpoint: 416100000,
+  seedManifestVerified: true, engineBinaryPinned: true,
+  attached: false, customClientUsed: false,
 };
 const cleanTaint = [
   { kind: 'execute', phase: 'exploit', detail: 'benign', at: '2026-12-11T00:00:00.000Z', seq: 2 },
@@ -119,15 +121,18 @@ test('stamp: testnet/devnet clean runs cap at YELLOW, summary names network', ()
   }
 });
 
-test('stamp: unknown/null network fails closed to YELLOW; legacy call unchanged', () => {
+test('stamp: unknown/null network fails closed to YELLOW; omitted network caps (03F4)', () => {
   for (const network of [null, 'bogus', 'Mainnet', 42]) {
     const s = computeStamp(cleanTaint, { ...freshOpts, network });
     assert.equal(s.color, 'YELLOW', String(network));
     assert.match(s.summary, /^unknown-network fork — /);
   }
   const legacy = computeStamp(cleanTaint, freshOpts);
-  assert.equal(legacy.color, 'GREEN');
-  assert.doesNotMatch(legacy.summary, /fork —/);
+  assert.equal(legacy.color, 'YELLOW'); // omitted network = unknown provenance
+  assert.match(legacy.reasons.join(' '), /provenance not recorded \(network\)/);
+  const optedIn = computeStamp(cleanTaint, { ...freshOpts, allowUnknownProvenance: true });
+  assert.equal(optedIn.color, 'GREEN');
+  assert.doesNotMatch(optedIn.summary, /fork —/);
   // Forged stored GREEN naming testnet never renders green.
   assert.match(
     formatStamp({ color: 'GREEN', reasons: [], summary: 'x', network: 'testnet' }),
@@ -171,13 +176,13 @@ test('report: testnet record renders YELLOW, explorer+graphql rows, no mainnet c
   assert.match(md, /\*\*Anything about mainnet\*\* — this fork ran on testnet/);
 });
 
-test('report: devnet record fences resets; mainnet record unchanged shape', () => {
+test('report: devnet record fences resets; legacy mainnet record caps YELLOW (04L1)', () => {
   const dn = generateReport(record('devnet'));
   assert.match(dn, /## Fork stamp \(devnet — not mainnet equivalence\)/);
   assert.match(dn, /Reproducibility after a devnet reset/);
   const mn = generateReport(record('mainnet'));
   assert.match(mn, /## Mainnet-equivalence stamp/);
-  assert.match(mn, /🟢 GREEN — mainnet fork — /);
+  assert.match(mn, /🟡 YELLOW — mainnet fork — /); // unverified-legacy + unknown attached/custom
   assert.match(mn, /suiscan\.xyz\/mainnet\/checkpoint\/416100000/);
 });
 
@@ -194,7 +199,7 @@ test('verifyObjectAtCheckpoint queries the fork network GraphQL, refuses cross-n
   const seen = [];
   const fetchFn = async (url) => {
     seen.push(url);
-    return { json: async () => ({ data: { object: { version: '7', digest: 'D' } } }) };
+    return { json: async () => ({ data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: null, type: { repr: '0x2::clock::Clock' } } } }) };
   };
   const mkFork = (network) => ({
     network,
@@ -202,7 +207,7 @@ test('verifyObjectAtCheckpoint queries the fork network GraphQL, refuses cross-n
     client: {
       core: {
         getObjects: async () => ({
-          objects: [{ id: '0x6', version: '7', digest: 'D', type: '0x2::clock::Clock', owner: { Shared: { initial_shared_version: '1' } } }],
+          objects: [{ id: '0x6', version: '7', digest: '11111111111111111111111111111111', type: '0x2::clock::Clock', owner: { Shared: { initial_shared_version: '1' } } }],
         }),
       },
     },

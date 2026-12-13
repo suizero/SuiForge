@@ -4,62 +4,294 @@ All notable changes to SuiForge are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.6] - 2026-12-13
 
-By SuiZero.
+<!-- Publish-date note: 2026-12-13 is the release-prep date; confirm
+     against the actual npm publish date and adjust if it slips. -->
+
+By SuiZero. First published release of the 0.1.5 line plus the Wave
+12/12B fence closures, SDK timeouts, and a full self-audit fix pass
+(6 lanes, 112 finding rows): 0.1.5 was prepared but never published
+to npm, so everything under [0.1.5] first ships here. The audit's
+theme: author-supplied objects/strings were trusted as provenance in
+places; 0.1.6 makes every such path fail closed or cap honestly.
+Exact state, exact execution — not exact network, time, randomness,
+or economics. Only mainnet can stamp GREEN.
+
+### Security / provenance (audit Highs)
+- **Journal entries can no longer forge GREEN.** Entries written via
+  the public `fork.logJournal`/`fork.logTaint` are author-asserted
+  (`provenance: 'author'`, `authorAsserted: true`) and cap YELLOW;
+  SDK-written entries carry `provenance: 'sdk'` set from an internal
+  token (author-supplied provenance fields are not trusted). Author
+  entries never count as proven exploit steps, seed-checks, phase
+  transitions, or signed-tier evidence; privileged kinds/markers on
+  author entries still grade downward. Use `logJournal('note', …)`
+  for free-form notes — it still caps, honestly. Only SDK-executed
+  transactions can stamp GREEN. (Residual, documented: a wholly
+  hand-written journal/record can still fabricate `provenance:
+  'sdk'`; offline authenticity remains bounded by the record
+  hash-chain/signature and out-of-band trust.)
+- **Actor provenance is immutable.** `address`/`impersonated`/
+  `origin`/`signed` are getter-only over `#private` fields (JSON
+  shape preserved), the instance is frozen, and `execute`/
+  publish/upgrade brand-check real SDK actors; cross-fork actors
+  are refused in publish/upgrade and foreign/duck-typed actors
+  grade as asserted-sender, never clean permissionless.
+- **CLI `start` runs the pin preflight.** `suiforge start` now
+  refuses an aged-out pin before boot and surfaces seed-emptiness/
+  unverifiable seeds in state, closing the canonical
+  start→test(attach) path that bypassed SDK `createFork` checks
+  (aged pins silently seeded EMPTY; upstream address enumeration
+  leaves the consistent range after ~1.0–1.1 h at a pin, measured
+  2026-12-13). Remedies are named in the error (re-pin recent or
+  seed object IDs); `SUIFORGE_ALLOW_AGED_PIN=1`,
+  `SUIFORGE_PIN_PREFLIGHT=0`, `SUIFORGE_STRICT_SEEDS=1`, and a
+  validated `SUIFORGE_GRAPHQL_URL` archive override are honoured.
+- **`bundleFromRunRecord` refuses tampered records.** Integrity or
+  signature verification failure throws instead of re-sealing;
+  legacy records are refused unless `allowLegacyRecord: true`
+  (which bundles capped YELLOW).
+- Stamp fail-closed throughout: aborted/errored steps are disclosed,
+  never counted as proven (abort-only exploit caps YELLOW; publish/
+  upgrade count only with recorded `impersonated: false`);
+  `real-signed-tx` requires journalled proof material (`signature`
+  + `txBytesHash` sha256 of the exact tx bytes — presence/shape is
+  checked by the stamp, cryptographic verification is left to a
+  verifier); omitted provenance options (`network`,
+  `seedManifestVerified`, `engineBinaryPinned`, `attached`,
+  `customClientUsed`) cap YELLOW instead of grading clean, with an
+  explicit disclosed legacy opt-in (`allowUnknownProvenance: true`);
+  journal-only 0x3/authenticator targets and tx expiration grade;
+  aggregate stamps carry disclosures; dedupe is count- and
+  digest/kind-aware (one taint entry no longer represents two
+  journal entries, unproven digests never count); recognised
+  journal kinds are a registry (flash-loan/oracle/seed-check caps
+  carry accurate reasons, producer literals pinned by test);
+  `staleAfterMs` can tighten but not widen past the 24 h GREEN
+  ceiling, a judging clock >5 min in the future caps YELLOW, pins
+  older than ~1 h carry a disclosure, and missing pin freshness
+  names the missing inputs; author-asserted `phaseSeq: -1` setup
+  proof is rejected and late-settlement reliance after the exploit
+  transition is disclosed; tracking-hook failures latch
+  (`tracking-failed` kind), cap YELLOW, and mark completeness
+  `incomplete` instead of being swallowed.
+- Legacy records never grade GREEN by default: `generateReport`
+  caps unverified-legacy (pre-v2, no hash-chain) records at YELLOW
+  (`legacyStampPolicy: 'as-recorded'` is the explicit opt-out) and
+  accepts signature policy options (`requireSigned`,
+  `expectedFingerprint`, `expectedPublicKey`), which the CLI report
+  command passes through.
 
 ### Added
+- **Parallel lanes:** `port: 'auto'`/`0` (Engine + SDK + CLI
+  `--port auto`, `$SUIFORGE_PORT`) and `stateDir` (Engine + SDK,
+  CLI `--state-dir`, `$SUIFORGE_STATE_DIR`); an explicit state-dir
+  with no explicit port implies auto-port (recorded `state.json`
+  port is reused for stop/status/test). Single-lane default stays
+  port 9000. New `suiforge reset [--delete]` (archives state) and
+  `suiforge clean [--keep-runs/--keep-snapshots]`; SDK
+  `listSnapshots`/`deleteSnapshot`/`pruneSnapshots({keep})` with
+  symlink/id refusal; journal/taint `…Length`/`…Slice` bounded
+  reads. Attach with port/stateDir is refused.
+- **Evidence bundle v2:** the manifest now carries `balances`,
+  `stateCompleteness`, `seedVerification`, `requestedSeeds`,
+  `title`, `summary`, `engine.binaryPath`, and `sourceRecord`
+  integrity/signature status; the verifier exact-shape validates
+  v2, still accepts v1, and fails bundles whose source record
+  failed verification (`absent` is disclosed for never-written
+  in-memory records).
 - SDK timeouts (Wave 12B): `createFork({startTimeoutMs})` threads to
-  the engine boot/seeding wait (default 180s unchanged, 1..86_400_000,
-  no disable; refused in attach mode instead of silently ignored) —
-  seeding a large address at a fresh pin no longer has a fixed 180s
-  ceiling. `executeTimeoutMs` bounds the execute submission RPC
-  (fork default via `createFork`/`new Fork`, per-call
-  `ExecuteOptions.executeTimeoutMs` override; default 120s, `0`
-  disables): on timeout execute throws `ExecuteTimeoutError`
-  (`executedMaybe: true` — the tx may have executed, never blindly
-  retry; the RPC is not cancelled and a late settlement is
-  journalled/tainted in the bound phase). Config surface:
-  `start_timeout_ms` / `execute_timeout_ms` in suiforge.toml
-  (parser + schema + validation), `suiforge init
-  --start-timeout-ms/--execute-timeout-ms`, threaded through CLI
-  start/test/run/publish. Invalid values throw at every layer, never
-  silently default. Constants exported: `DEFAULT_START_TIMEOUT_MS`,
-  `DEFAULT_EXECUTE_TIMEOUT_MS`, `MAX_TIMEOUT_MS`.
-- Stamp: missing pin freshness now names the missing inputs
-  (`pinnedAt`/`checkpointAgeMs`) and states unverified freshness does
-  not mean the pin is stale, instead of a bare "re-pin + rerun".
+  the engine boot/seeding wait (default 180s unchanged,
+  1..86_400_000, no disable; refused in attach mode);
+  `executeTimeoutMs` bounds the execute submission RPC (fork
+  default, per-call override; default 120s, `0` disables) and
+  throws `ExecuteTimeoutError` (`executedMaybe: true` — never
+  blindly retry). Config: `start_timeout_ms`/`execute_timeout_ms`,
+  `suiforge init --start-timeout-ms/--execute-timeout-ms`, threaded
+  through CLI start/test/run/publish; invalid values throw at
+  every layer. Constants: `DEFAULT_START_TIMEOUT_MS`,
+  `DEFAULT_EXECUTE_TIMEOUT_MS`, `MAX_TIMEOUT_MS`. Runner per-test
+  timeout `testTimeoutMs` (default 600000, `0` disables, CLI
+  `--test-timeout-ms`).
+- Coverage/CI: `test:coverage` script and a report-only CI
+  coverage step; weekly-scheduled + manually dispatched real-fork
+  e2e and acceptance-bundle re-verification jobs; macOS and
+  Windows Node 24 CI legs alongside Ubuntu 22/24; `check:tests`
+  syntax gate; release-consistency tests pinning version, Node
+  floor, dependency, CLI-table, and tarball facts.
+- Wave 12/12B acceptance proofs (By SuiZero, locally forked mainnet
+  state, manufactured setup caps YELLOW / warp RED): Navi oracle
+  prologue + liquidation event-capture replay, Suilend liquidation
+  replay + interest/boundary, DeepBook market/DEEP-fee/self-match,
+  Aftermath LP/multi-asset/stable, Scallop borrow, Cetus LP fees,
+  aggregator multi-hop — see tests/acceptance/README.md.
+  Liquidation replay event identity is type-sequence +
+  balanceChanges; payload amounts quoted are mainnet source-event
+  values.
 
 ### Fixed
-- Pin-ageing fence: address seeding silently seeded EMPTY at pins
-  only hours old. Root cause measured 2026-12-13: upstream address
-  enumeration/balance at a checkpoint leaves the consistent range
-  after ~1.0–1.1 h on public mainnet GraphQL (checkpoint and
-  object-by-id reads survive far longer) — not 2–5 epochs.
-  `createFork` now preflights an explicit pin + `seedAddresses`
-  (`checkPinFreshness`) and refuses an aged-out pin with
-  `PinAgedOutError` naming the remedy (re-pin recent or seed object
-  IDs; `allowAgedPin` / `pinPreflight: false` for archive
-  upstreams); seed-check failures name pin checkpoint + age.
-- Stamp: `seed-check` / `unseeded-read` / `dynamic-field-limit`
-  journal kinds are recognised — a successful seed-check is neutral
-  (no more "unrecognised setup-phase journal kind seed-check" on
-  clean runs), EMPTY/UNVERIFIABLE seed-checks and completeness
-  disclosures cap YELLOW in any phase instead of grading as unknown
-  kinds (exploit RED for a mere read).
-- Acceptance proofs migrated off the private `fork.client` to
-  instrumented reads (`selectCoinObjects(fork, …)`,
-  `fetchObjects(fork, …)`); `selectCoinObjects(fork, …)` now tracks
-  unseeded enumeration like `opts.fork` always did.
+- **CLI / fork lifecycle:** attach refuses a checkpoint mismatch or
+  unprovable checkpoint and journals `network
+  declared-unverified` (YELLOW cap) when the engine status carries
+  no network to check against; seed completeness is labelled
+  presence-only (`enumerationCountVerified: false`, caveats in
+  record + report, seeded empty dynamic-field parents tracked and
+  journalled — upstream count comparison is not implemented);
+  pin-freshness probes all seed addresses (cap 50) and treats
+  HTTP/GraphQL errors as `unknown`, never `in`, with endpoint and
+  timeout validation and `allowAgedPin` traced in `pinInfo`;
+  `verifyObjectAtCheckpoint` fails closed on HTTP/GraphQL errors,
+  malformed version/digest, and owner/type mismatch (endpoint
+  disclosed as asserted, redirects refused, bounded);
+  seed-guard thresholds are wired into engine boot (oversized seed
+  manifests refuse before spawn, warnings loud); child-process
+  timeouts escalate SIGTERM→SIGKILL and await close; `Fork.close`
+  failure is retryable instead of latched, and the CLI surfaces it
+  as an infra exit instead of exit 0; revert messages name the
+  stranded tree instead of falsely claiming the original was
+  preserved; ambiguous execution failures classify as infra +
+  do-not-retry with `executedMaybe` caveats, seed failures get
+  their own exit class; degraded surfaces report `ok: false`/
+  `degraded: true` (engine status version-probe failure is infra;
+  doctor enforces the Node floor; verify distinguishes missing
+  from directory); prototype-key flag/config bypasses are closed
+  and traces keep `__proto__` keys as data; config/state/verify
+  reads are capped regular-file reads (linear config parse,
+  symlink refusal where required); terminal escapes are stripped
+  from CLI/doctor/verify output; test discovery follows symlinks
+  and throws on dangling tests, cycles, and depth/file/entry caps;
+  `--json`/`--help` as flag values are no longer eaten by the
+  global pre-scan.
+- **Execution:** every wait is bounded — a recursive bounded-client
+  proxy caps gRPC reads (`readTimeoutMs`, default 30s), prepare,
+  linkage, and GraphQL fetches, not just submission; execute
+  timeout unblocks the caller but holds the fork lock until
+  settlement, pending submissions are tracked, and close/record
+  finalization waits for them (guarded late handlers); warp/
+  advance verify the Clock delta / checkpoint increase in owned
+  and attach modes and fail if nothing moved; linkage analysis
+  fetches frontiers concurrently (8) under an overall deadline
+  with a fork-scoped cache and no permanent failure caching;
+  fresh owned boots spot-verify Clock + a seed sample (cap 17)
+  against upstream GraphQL at the pin — a proven mismatch refuses
+  boot, unreachable/skipped journals `state-verification-
+  unverified` and caps YELLOW (sampled verification, not proof of
+  all state; the byte-identical claim is scoped accordingly);
+  `graphqlUrl` is validated (https, no credentials, loopback http
+  opt-in only, redirects refused); argv injection hardening
+  (`--flag=value`, env allowlist, argv-only spawn); attach warp
+  requires safe integers and journals `appliedMs`; publish/upgrade
+  use the network reference gas price and warn when an explicit
+  budget caps or compiler flags (`--build-env`, `--client.config`)
+  are dropped; caller-supplied `built` is forced caller-asserted
+  and recorded; system addresses (0x0/5/6/7/8/9/403) cannot be
+  impersonated; `gasPrice` is validated pre-enqueue; preset sender
+  overwrites are journalled and third-party preset gas coins are
+  refused; absent/unrecognized effects status is failure, not
+  success; timeout values are validated (BigInt-safe) across
+  engine/compiler/pin-freshness; `startTimeoutMs` bounds the whole
+  start; partial engine installs name binary/sha/sidecar/recovery
+  and retry once on transient failure; unreadable data dirs and
+  malformed adopt-probes fail closed instead of guessing.
+- **Runner / report:** isolation snapshot failure fails the test
+  without running it (attached known-unavailable remains the
+  disclosed warn-and-run exception, YELLOW; `strictIsolation`
+  overrides both ways); revert failure or per-test timeout poisons
+  the suite instead of polluting later tests; one shared Markdown
+  escaper covers title/summary/cells/watermark/kinds (links,
+  images, emphasis, entities, ANSI/bidi/zero-width controls,
+  autolinks), author summaries render as escaped plain text under
+  an "unverified" label; CLI reports populate tracked balances
+  (journal-derived net-movement table, labelled, when no tracked
+  balances exist); "what this proves" claims are gated on
+  successful exploit-phase digests with custom-client/attached
+  qualifiers; run-record reads enforce strict JSON (duplicate keys
+  and unsafe integers rejected); record validation is deep
+  (journal/taint/tests/balances/seedVerification types) with
+  unknown fields disclosed by name; rendering is size-capped with
+  in-band truncation disclosure; auto-summaries name the actual
+  forked-at vs requested pin; `writeRunRecord` JSON-snapshots
+  before validating (getter-flip safe). Acceptance proofs migrated
+  off the private `fork.client` to instrumented reads.
+- **Performance / parallel:** verified engine exec is
+  identity-cached (path/dev/ino/size/mtimeNs/ctimeNs of the opened
+  fd; full digest verify on first use or any identity change,
+  async first-use hash, boot poll backs off 100ms→2s) — repeat
+  status/warp no longer re-hashes ~98MB; isolation copies are
+  reflink/CoW where available (never hardlink), the runner deletes
+  isolation snapshots after successful revert (`keepSnapshots`
+  opt-in, failed revert retains); coin enumeration is
+  server-side type-filtered with early-stop selection (whale
+  wallets no longer hard-fail past 1,000 owned objects; cap
+  10,000 matching coins); seed checks run 8-way concurrent;
+  journal/taint reads are O(slice), not O(n) copies (journal
+  itself remains uncapped evidence, disclosed); engine log rotates
+  at 10MB; dynamic-field frontier concurrency 8 with deterministic
+  BFS order; object-fetch fallback capped at 64 in flight.
+- **Packaging / supply chain / docs:** npm `0.1.4` shipped without
+  a README (truncated description) — a staging-artifact publish
+  defect, no functional change vs 0.1.3; `0.1.4` and the
+  `0.0.0-stage` placeholder are deprecated-to-be in favour of
+  0.1.6. `dist/` is cleaned before every build, `files` is an
+  explicit per-file allowlist (internal `docs/wave11-*.md` no
+  longer ship), CI positively asserts README/LICENSE/bin/dist in
+  the tarball and `--version` == package version; description is
+  one sentence; README links are absolute (npm-safe) and CLI/SDK
+  tables complete (`verify`, init timeout flags,
+  exploit/evidence); stale `@mysten/sui 1.45.2`/Node≥20 claims
+  fixed everywhere including doctor code; GitHub Actions pinned to
+  commit SHAs, `publint` exact-pinned (no fresh `npx` in CI),
+  devDependencies exact-pinned, publishing via the manual release
+  workflow with npm provenance/trusted publishing; transitive
+  resolution, the `gql.tada`→TypeScript peer, prepare-on-git-
+  install, and caller seams are documented in SECURITY.md;
+  `src/cli/deps.ts` hand-mirrored interfaces deleted in favour of
+  real types; fidelity/limitations matrices refreshed (23 proofs,
+  fences kept); G7 replay claim scoped (pin+seeds+engine+test code
+  ⇒ same transitions/balances; digests/keys/timestamps differ);
+  `suiforge test`/`run` print a one-line unsandboxed-execution
+  notice; engine-pull digests are canonical-sha256 gated before
+  URL use.
 
-- Wave 12 acceptance proofs (By SuiZero, locally forked mainnet state,
-  manufactured setup caps YELLOW / warp RED, only mainnet GREEN):
-  Navi oracle prologue + liquidation event-capture replay, Suilend
-  liquidation replay + interest/boundary, DeepBook market/DEEP-fee/
-  self-match, Aftermath LP/multi-asset/stable — see
-  tests/acceptance/README.md. Liquidation replay event identity is
-  type-sequence + balanceChanges; payload amounts quoted are mainnet
-  source-event values.
+### Breaking
+- Author journal/taint entries cap YELLOW and never count as
+  proven (above); hand-built journals/records without SDK
+  provenance stamp YELLOW, not GREEN. Exploit `apply*Record`
+  helpers write through the public hooks, so applying a record
+  caps YELLOW by design.
+- Actor provenance fields are private/frozen; mutating them no
+  longer works. Foreign/duck-typed actors in publish/upgrade/
+  moveCall require `{ allowForeignActor: true }` (loopback
+  `rpcUrl` still enforced) and grade asserted-sender.
+- Signed execution through a custom client is refused by default
+  (`{ allowSignedViaCustomClient: true }` opts in); custom clients
+  exposing a non-loopback endpoint are refused, and clients with
+  no inspectable endpoint remain disclosed/YELLOW.
+- The ambient PATH `sui` compiler is never executed by
+  probe/doctor/build by default (`allowAmbientSui` /
+  `SUIFORGE_ALLOW_AMBIENT_SUI=1` opts in; dev-fallback removed;
+  relative PATH and `node_modules/.bin` skipped; sha256 pin via
+  `expectedSuiSha256`/`SUIFORGE_SUI_SHA256`; compiler version pin
+  enforced by default, `expectedSuiVersion: null` opts out;
+  sanitized env).
+- Legacy records cap YELLOW by default and legacy records are
+  refused by `bundleFromRunRecord` without explicit opt-in
+  (above); omitted provenance options cap instead of grading
+  clean.
+- Node floor is >=22 (24 recommended) and `@mysten/sui` is pinned
+  exactly at 3.1.2 (from 1.45.2): Node 20 / `@mysten/sui` 1.x
+  environments must upgrade (landed in the unpublished 0.1.5 line,
+  first published here). Transitive `graphql@17` engines
+  (`^22 || ^24 || >=26`) leave Node 23/25 outside the supported
+  transitive range.
+- Evidence bundles are format v2 (verifier still accepts v1);
+  owned-fork isolation snapshot failure now fails the run instead
+  of warn-and-pass; fresh owned boots spot-verify against upstream
+  by default (`spotVerify: false` skips, journalled + YELLOW) and
+  refuse boot on proven mismatch; warp/advance fail if state does
+  not move; execute timeout holds the fork lock until settlement,
+  so later operations queue.
 
 ## [0.1.5] - 2026-12-12
 

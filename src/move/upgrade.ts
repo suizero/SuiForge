@@ -61,9 +61,13 @@ import {
   boundPhaseOf,
   clientOfFork,
   executeAtBoundPhase,
+  boundedClient,
+  isSdkActor,
   runForkOperation,
 } from '../sdk/internal.js';
-import { INTERNAL } from '../sdk/internal.js';
+import { INTERNAL, forkOfSdkActor, isSdkFork } from '../sdk/internal.js';
+import { defaultGasPriceForNetwork, isNetwork } from '../network.js';
+import { assertLoopbackRpc } from '../engine/index.js';
 import {
   guardGitDependencies,
   hasMoveToml,
@@ -113,6 +117,8 @@ export interface BuiltLike {
   /** Git dependencies found by the pre-build Move.toml scan
    *  (buildPackage always sets it; absent for injected fakes). */
   gitDependencies?: GitDependency[];
+  warnings?: string[];
+  provenance?: 'compiler' | 'caller-asserted';
 }
 
 export type UpgradePolicyName = 'compatible' | 'additive' | 'dep-only';
@@ -129,6 +135,8 @@ export const UPGRADE_POLICY = {
 } as const;
 
 export interface UpgradeOptions extends BuildPackageOptions {
+  /** Explicit opt-in for foreign duck-typed actor/fork (02 M2). */
+  allowForeignActor?: boolean;
   /** Pre-built package (skip compilation). */
   built?: BuiltLike;
   /**
@@ -810,7 +818,7 @@ export async function inspectUpgradeCap(
   fork: MoveFork | null | undefined,
   capId: string,
 ): Promise<UpgradeCapInfo | null> {
-  const client: any = clientOfFork(fork) ?? fork;
+  const client: any = clientOfFork(fork) ?? boundedClient(fork);
   const core = client?.core ?? client;
   if (!core || typeof core !== 'object') return null;
   const id = normalizePackageId(capId);
@@ -1096,7 +1104,7 @@ function changedObjectsOf(result: any): any[] {
 export function upgradeEffectsFailure(result: any): string | undefined {
   const status = result?.effects?.status ?? result?.status;
   if (status && typeof status === 'object') {
-    if (status.success === false || status.status === 'failure') {
+    if (status.success === false || status.status === 'failure' || status.status === 'failed') {
       const err = status.error;
       return typeof err === 'string'
         ? err
@@ -1104,9 +1112,14 @@ export function upgradeEffectsFailure(result: any): string | undefined {
           ? JSON.stringify(err, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))
           : 'transaction effects report failure';
     }
+    if (status.success === true || status.status === 'success') {
+      if (typeof result?.error === 'string' && result.error) return result.error;
+      return undefined;
+    }
   }
   if (typeof result?.error === 'string' && result.error) return result.error;
-  return undefined;
+  // 02 L9: absent/unrecognized status is not success.
+  return 'effects carry no recognizable success status (refusing to treat unknown outcome as upgraded)';
 }
 
 /**
@@ -1217,17 +1230,17 @@ function journal(
   digest?: string,
   phase?: 'setup' | 'exploit',
   kind: string = 'move-upgrade',
-): void {
+  extra?: { sender?: string; impersonated?: boolean; status?: 'success' | 'abort' | 'error' },
+): boolean {
   try {
-    fork?.logJournal?.(
-      kind,
-      detail,
-      digest,
-      undefined,
-      phase ? { phase, _internal: INTERNAL } : undefined,
-    );
+    fork?.logJournal?.(kind, detail, digest, undefined, {
+      ...(phase ? { phase } : {}),
+      ...extra,
+      _internal: INTERNAL,
+    });
+    return true;
   } catch {
-    // Journaling must never fail an upgrade that already executed.
+    return false;
   }
 }
 
@@ -1289,6 +1302,24 @@ async function upgradePackageLocked(
   phase: 'setup' | 'exploit' | undefined,
 ): Promise<UpgradeResult> {
   validateHandle(handle);
+  // 02 M2 brand/loopback gate (mirrors publishPackage).
+  if (fork && typeof fork.rpcUrl === 'string' && fork.rpcUrl !== '') {
+    assertLoopbackRpc(fork.rpcUrl);
+  }
+  if (opts.allowForeignActor !== true) {
+    if (!isSdkActor(actor)) {
+      throw new Error(
+        'SuiForge upgradePackage: refusing foreign duck-typed actor — ' +
+          'pass a genuine SDK Actor, or { allowForeignActor: true } to opt in.',
+      );
+    }
+    if (fork !== null && fork !== undefined && !isSdkFork(fork)) {
+      throw new Error(
+        'SuiForge upgradePackage: refusing foreign duck-typed fork — ' +
+          'pass a genuine SDK Fork, null, or { allowForeignActor: true }.',
+      );
+    }
+  }
   const boundPhase = phase;
   if (!actor || typeof actor.execute !== 'function' || !actor.address) {
     throw new Error(
@@ -1379,6 +1410,8 @@ async function upgradePackageLocked(
             : 'mainnet'),
         timeoutMs: opts.timeoutMs,
         expectedSuiVersion: opts.expectedSuiVersion,
+        allowAmbientSui: opts.allowAmbientSui,
+        expectedSuiSha256: opts.expectedSuiSha256,
         offline: opts.offline,
         env: opts.env,
         onWarn: opts.onWarn,
@@ -1389,6 +1422,25 @@ async function upgradePackageLocked(
     handle,
   );
 
+  if (opts.built) built.provenance = 'caller-asserted';
+  for (const w of built.warnings ?? []) warn(w);
+  if (
+    opts.buildEnv !== undefined &&
+    opts.buildEnv !== null &&
+    (fork as { network?: string } | null)?.network &&
+    isNetwork((fork as { network?: string }).network) &&
+    opts.buildEnv !== (fork as { network?: string }).network
+  ) {
+    warn(
+      `SuiForge upgradePackage: buildEnv ${opts.buildEnv} differs from fork network ${(fork as { network?: string }).network}`,
+    );
+  }
+  if (built.provenance === 'caller-asserted') {
+    warn(
+      'SuiForge upgradePackage: opts.built provenance is caller-asserted ' +
+        '(digest/dir/compiler version not independently verified)',
+    );
+  }
   // --- UpgradeCap preflight (before gas): positively-read mismatches
   // throw; an unreadable cap only warns (seed-bounded fork reads). ---
   let cap: UpgradeCapInfo | undefined;
@@ -1507,7 +1559,18 @@ async function upgradePackageLocked(
             digest: c.digest,
           })),
         );
-        tx.setGasPrice(100);
+        tx.setGasPrice(
+          isNetwork((fork as { network?: string } | null)?.network)
+            ? defaultGasPriceForNetwork(
+                (fork as { network: 'mainnet' | 'testnet' | 'devnet' }).network,
+              )
+            : 100,
+        );
+        if (opts.gasBudget !== undefined && available > 0n && available < desired) {
+          warn(
+            `SuiForge upgradePackage: explicit gasBudget ${desired} capped at readable balance ${available}`,
+          );
+        }
         tx.setGasBudget(
           available > 0n && available < desired ? available : desired,
         );
@@ -1517,15 +1580,44 @@ async function upgradePackageLocked(
       // surface its own clear error if the actor cannot pay.
     }
   }
-  journal(
+  const sdkActor = isSdkActor(actor);
+  if (sdkActor && fork && isSdkFork(fork) &&
+      forkOfSdkActor(actor) !== (fork as unknown as object)) {
+    throw new Error(
+      'SuiForge upgradePackage: actor belongs to a different Fork ' +
+        'than the fork argument — refusing mismatched provenance',
+    );
+  }
+  const actorImpersonated = sdkActor ? actor.impersonated !== false : true;
+  if (!sdkActor && typeof fork?.logTaint === 'function') {
+    fork.logTaint(
+      'execute',
+      `impersonated execute as ${actor.address} (upgradePackage with ` +
+        'foreign/non-SDK actor — impersonation state unverifiable, ' +
+        'graded asserted-sender)',
+      { phase: phase ?? 'setup', _internal: INTERNAL },
+    );
+  }
+  // Pre-execute journal failure refuses (08 L6): never execute
+  // unjournalled. SDK-internal entry with sender/impersonation
+  // provenance (High1/High2) plus build provenance (02 L4).
+  const journalled = journal(
     fork,
     `upgrading ${built.dir ? basename(built.dir) : basename(resolve(dir || '.'))} ` +
       `${previousLatestId} (original ${originalId}, cap ${upgradeCapId}, ` +
       `policy ${policy}, ${built.modules.length} module(s), ` +
-      `compiler sui ${built.suiVersion ?? 'unknown'}) as ${actor.address}`,
+      `compiler sui ${built.suiVersion ?? 'unknown'}, provenance ${built.provenance ?? 'caller-asserted'}) as ${actor.address}`,
     undefined,
     phase,
+    'move-upgrade',
+    { sender: actor.address, impersonated: actorImpersonated },
   );
+  if (!journalled && typeof fork?.logJournal === 'function') {
+    throw new Error(
+      'SuiForge upgradePackage: pre-execute journal entry failed; ' +
+        'refusing to execute unjournalled. Nothing was submitted.',
+    );
+  }
 
   // Foreign-actor phase-flip guard: SDK Actors taint under the bound
   // phase via executeAtBoundPhase; a foreign MoveActor may not, so if
@@ -1534,7 +1626,7 @@ async function upgradePackageLocked(
   if (
     boundPhase === 'exploit' &&
     (fork as any)?.currentPhase === 'setup' &&
-    (actor as any).impersonated === undefined
+    !isSdkActor(actor)
   ) {
     if (typeof fork?.logTaint !== 'function') {
       throw new Error(
@@ -1625,6 +1717,8 @@ async function upgradePackageLocked(
       `cap=${upgradeCapId} upgrader=${actor.address}`,
     digest,
     phase,
+    'move-upgrade',
+    { sender: actor.address, impersonated: actorImpersonated, status: 'success' },
   );
 
   let recordPath: string | undefined;
@@ -1652,6 +1746,7 @@ async function upgradePackageLocked(
       // Recomputed: caller-supplied digestHex lands in the record and
       // must not be forgeable independently of the digest bytes.
       build_digest: `0x${Buffer.from(digestBytes(built)).toString('hex')}`,
+      build_provenance: built.provenance ?? 'caller-asserted',
       compiler_version: built.suiVersion ?? 'unknown',
       compiler_build_env:
         built.usedBuildEnv === undefined

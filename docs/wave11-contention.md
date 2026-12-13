@@ -1,5 +1,11 @@
 # Shared-object contention modelling (Wave 11, Track L)
 
+> Internal wave-11 process doc: kept in the repository, not shipped
+> in the npm tarball. Canonical user docs: [exploit-reproduction.md](exploit-reproduction.md) and
+> [security-evidence.md](security-evidence.md). Import surface is
+> `suiforge/exploit` / `suiforge/evidence` (shipped since 0.1.6).
+
+
 By SuiZero.
 
 `src/exploit/contention.ts` answers one question: **does the outcome of

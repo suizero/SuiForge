@@ -286,6 +286,7 @@ test('publishPackage: warns once (stderr sink + journal), publishes', async (t) 
     suiBin: bin,
     env: {},
     recordPath: null,
+    allowForeignActor: true,
     onWarn: (m) => warnings.push(m),
   });
   assert.equal(res.packageId, PKG);
@@ -311,6 +312,7 @@ test('publishPackage: offline refuses pre-compile, journals refusal, no execute'
       suiBin: bin,
       env: { SUIFORGE_OFFLINE: '1' },
       recordPath: null,
+      allowForeignActor: true,
     }),
     /REFUSING.*SUIFORGE_OFFLINE/s,
   );
@@ -325,6 +327,7 @@ test('publishPackage: opts.built skips scan (no compilation, no fetch)', async (
   const res = await publishPackage(fakeFork(), fakeActor(), dir, {
     env: { SUIFORGE_OFFLINE: '1' },
     recordPath: null,
+    allowForeignActor: true,
     onWarn: (m) => warnings.push(m),
     built: {
       modules: ['oRzrCw=='],
@@ -340,7 +343,9 @@ test('publishPackage: opts.built skips scan (no compilation, no fetch)', async (
     },
   });
   assert.equal(res.packageId, PKG);
-  assert.deepEqual(warnings, []);
+  // 02 L4: opts.built provenance is caller-asserted — exactly that warning.
+  assert.equal(res.warnings.length, 1);
+  assert.match(res.warnings[0], /caller-asserted/);
 });
 
 test('upgradePackage: warns + journals + warnings[], offline refuses, handle untouched', async (t) => {
@@ -368,6 +373,7 @@ test('upgradePackage: warns + journals + warnings[], offline refuses, handle unt
     env: {},
     recordPath: null,
     preflight: false,
+    allowForeignActor: true,
     onWarn: () => {},
   });
   assert.equal(res.warnings.length, 1);
@@ -387,6 +393,7 @@ test('upgradePackage: warns + journals + warnings[], offline refuses, handle unt
       env: { SUIFORGE_OFFLINE: '1' },
       recordPath: null,
       preflight: false,
+      allowForeignActor: true,
       onWarn: () => {},
     }),
     /REFUSING.*SUIFORGE_OFFLINE/s,
@@ -404,6 +411,7 @@ test('upgradePackage: injected builder still guarded pre-build', async (t) => {
     upgradePackage(null, fakeActor(), dir, handle, {
       env: { SUIFORGE_OFFLINE: '1' },
       recordPath: null,
+      allowForeignActor: true,
       buildPackage: async () => {
         builderRan = true;
         throw new Error('must not run');
@@ -448,7 +456,7 @@ test('stamp: move-build journal entry is neutral (no downgrade)', async () => {
     {
       pinnedAt: Date.parse('2026-12-11T11:00:00.000Z'),
       now: Date.parse('2026-12-11T12:00:00.000Z'),
-      forkedAtCheckpoint: 354846261,
+      forkedAtCheckpoint: 354846261, network: 'mainnet', seedManifestVerified: true, engineBinaryPinned: true, attached: false, customClientUsed: false,
       journal: [
         { kind: 'phase', phase: 'exploit', detail: 'phase setup->exploit', phaseFrom: 'setup', phaseTo: 'exploit', at: '2026-12-11T00:00:00.000Z', seq: 0 },
         {

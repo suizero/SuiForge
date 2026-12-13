@@ -11,6 +11,7 @@ const computeStamp = (taint, opts = {}) =>
     ? computeStampRaw(taint, opts)
     : computeStampRaw(taint, {
     pinnedAt: Date.parse('2026-12-11T11:00:00.000Z'),
+    allowUnknownProvenance: true, // legacy fixture: provenance axis tested in wave13
     now: Date.parse('2026-12-11T12:00:00.000Z'),
         forkedAtCheckpoint: 354846261,
         ...opts,
@@ -274,7 +275,7 @@ test('formatStamp: emoji + summary + bulleted reasons', () => {
   const green = formatStamp(computeStamp([exploitTx()]));
   assert.match(green, /^🟢 GREEN — permissionless exploit at pinned checkpoint/);
   assert.match(green, /undetectable/);
-  assert.ok(!green.includes('\n'));
+  assert.match(green, /disclosure:.*allowUnknownProvenance/); // legacy fixture disclosure
 
   const yellow = formatStamp(
     computeStamp([entry('deal', 'setup'), exploitTx()]),

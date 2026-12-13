@@ -27,7 +27,7 @@ import {
   writeRunRecord,
 } from '../dist/report/index.js';
 
-const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 1, network: 'mainnet' };
+const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 1, network: 'mainnet', seedManifestVerified: true, engineBinaryPinned: true, attached: false, customClientUsed: false };
 const at = (s) => new Date(Date.parse('2026-01-01T00:00:00Z') + s * 1000).toISOString();
 const T = (kind, phase, detail, seq, extra = {}) =>
   ({ kind, phase, detail, at: at(seq), seq, ...extra });

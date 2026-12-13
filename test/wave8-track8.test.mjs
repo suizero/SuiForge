@@ -16,7 +16,8 @@ const base = (o = {}) => ({
   schemaVersion: 1, id: 'run-1', startedAt: at, network: 'mainnet',
   checkpoint: 1000, forkedAtCheckpoint: 1000, requestedCheckpoint: 1000,
   pinTimestampMs: pin, seedAddresses: [], seedObjects: [],
-  seedManifestVerified: true,
+  seedManifestVerified: true, attached: false, customClientUsed: false,
+  engineBinaryPinned: true, engineBinarySha256: 'sha256:f80b43e8938405899d3faaf4f4d442c2e2581dc16c80381cdc6fc28aa2bf7a3f',
   journal: [
     { kind: 'phase', phase: 'exploit', detail: 'phase setup->exploit', phaseFrom: 'setup', phaseTo: 'exploit', at, seq: 0 },
     { kind: 'execute', phase: 'exploit', digest: 'D1', detail: 'drain', at, seq: 2, impersonated: false }],
@@ -24,42 +25,44 @@ const base = (o = {}) => ({
   tests: [{ name: 't', ok: true }], command: 'suiforge test', ...o,
 });
 const color = (md) => md.match(/🟢 GREEN|🟡 YELLOW|🔴 RED/)?.[0];
+// Legacy-cap axis is covered in wave13; here grade as-recorded.
+const report = (rec) => generateReport(rec, { legacyStampPolicy: 'as-recorded' });
 
 test('clean v1 record is GREEN; unknown/absent manifest is YELLOW, never GREEN', () => {
-  assert.equal(color(generateReport(base())), '🟢 GREEN');
-  assert.equal(color(generateReport(base({
+  assert.equal(color(report(base())), '🟢 GREEN');
+  assert.equal(color(report(base({
     seedAddresses: null, seedObjects: null, seedManifestVerified: false,
   }))), '🟡 YELLOW');
   const absent = base(); delete absent.seedAddresses; delete absent.seedObjects;
   delete absent.seedManifestVerified;
-  const md = generateReport(absent);
+  const md = report(absent);
   assert.equal(color(md), '🟡 YELLOW');
   assert.match(md, /Seed addresses \(actual\) \| _unknown/);
   assert.match(md, /seed manifest is unknown/);
   // v1 deletion of the verified flag alone also fails closed.
   const noFlag = base(); delete noFlag.seedManifestVerified;
-  assert.equal(color(generateReport(noFlag)), '🟡 YELLOW');
+  assert.equal(color(report(noFlag)), '🟡 YELLOW');
 });
 
 test('deleted taint/journal cannot launder a clean stamp', () => {
   const noTaint = base(); delete noTaint.taint;
-  assert.equal(color(generateReport(noTaint)), '🔴 RED');
+  assert.equal(color(report(noTaint)), '🔴 RED');
   const noJournal = base(); delete noJournal.journal;
-  assert.equal(color(generateReport(noJournal)), '🟡 YELLOW');
+  assert.equal(color(report(noJournal)), '🟡 YELLOW');
   const dir = mkdtempSync(join(tmpdir(), 't8-'));
   writeFileSync(join(dir, 'r.json'), JSON.stringify(noTaint));
   assert.throws(() => readRunRecord(join(dir, 'r.json')), /missing "taint"/);
 });
 
 test('pin/requested/forked mismatch and unpinned engine downgrade', () => {
-  assert.equal(color(generateReport(base({ checkpoint: 9999 }))), '🟡 YELLOW');
-  const md = generateReport(base({ requestedCheckpoint: 5, requestedSeedAddresses: ['0xREQ'] }));
+  assert.equal(color(report(base({ checkpoint: 9999 }))), '🟡 YELLOW');
+  const md = report(base({ requestedCheckpoint: 5, requestedSeedAddresses: ['0xREQ'] }));
   assert.equal(color(md), '🟡 YELLOW');
   assert.match(md, /Requested checkpoint \(config\) \| 5/);
   assert.match(md, /0xREQ/);
-  assert.equal(color(generateReport(base({ engineBinaryPinned: false }))), '🟡 YELLOW');
+  assert.equal(color(report(base({ engineBinaryPinned: false }))), '🟡 YELLOW');
   const noForked = base(); delete noForked.forkedAtCheckpoint;
-  assert.equal(color(generateReport(noForked)), '🟡 YELLOW', 'v1 forkedAt deletion is unknown');
+  assert.equal(color(report(noForked)), '🟡 YELLOW', 'v1 forkedAt deletion is unknown');
 });
 
 test('journal-only privilege grades and watermarks like taint privilege', () => {
@@ -110,7 +113,7 @@ test('seq tampering and seq/at contradiction fail closed', () => {
 });
 
 test('forged field types cannot inject markdown or crash regeneration', () => {
-  const md = generateReport(base({
+  const md = report(base({
     checkpoint: '1 |\n## 🟢 GREEN forged',
     seedAddresses: ['0xa\n## 🟢 GREEN forged'],
     pinTimestampMs: 1e20,
@@ -143,10 +146,10 @@ test('regeneration reproduces the CLI stamp exactly (incl. unknown manifest)', (
       pinnedCheckpoint: rec.checkpoint, requestedCheckpoint: rec.requestedCheckpoint,
       seedManifestVerified: rec.seedManifestVerified,
       engineBinaryPinned: rec.engineBinaryPinned,
-      network: rec.network,
+      network: rec.network, attached: rec.attached, customClientUsed: rec.customClientUsed,
     });
-    assert.ok(generateReport(rec).includes(formatStamp(cliStamp)), formatStamp(cliStamp));
-    assert.equal(generateReport(rec), generateReport(rec), 'deterministic');
+    assert.ok(report(rec).includes(formatStamp(cliStamp)), formatStamp(cliStamp));
+    assert.equal(report(rec), report(rec), 'deterministic');
   }
 });
 

@@ -61,7 +61,10 @@ function mockSui(t, scriptBody) {
   const dir = mkdtempSync(join(tmpdir(), 'suiforge-mock-sui-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'sui');
-  writeFileSync(bin, `#!/bin/sh\n${scriptBody}\n`);
+  const versionHandler = scriptBody.includes('--version')
+    ? ''
+    : 'if [ "$1" = "--version" ]; then echo "sui 1.85.3-abc123"; exit 0; fi\n';
+  writeFileSync(bin, `#!/bin/sh\n${versionHandler}${scriptBody}\n`);
   chmodSync(bin, 0o755);
   return bin;
 }
@@ -89,12 +92,12 @@ test('buildPackage parses compiler JSON, passes safe flags, never client publish
   assert.equal(args[0], 'move');
   assert.ok(args.includes('build'));
   // Wave 7: compiler isolated from user's sui config/keystore.
-  const cfgAt = args.indexOf('--client.config');
-  assert.ok(cfgAt > 0, 'passes --client.config');
-  assert.ok(!args[cfgAt + 1].includes('.sui'), 'config is disposable, not ~/.sui');
+  const cfgArg = args.find((a) => a.startsWith('--client.config='));
+  assert.ok(cfgArg, 'passes --client.config=<tmp>');
+  assert.ok(!cfgArg.includes('.sui'), 'config is disposable, not ~/.sui');
   assert.ok(args.includes('--dump-bytecode-as-base64'));
   assert.ok(args.includes('--no-tree-shaking'), 'compiler must not RPC (tree-shaking)');
-  assert.ok(args.includes('--build-env') && args.includes('mainnet'));
+  assert.ok(args.includes('--build-env=mainnet'));
   assert.ok(!args.includes('client') && !args.includes('publish'));
   // Published.toml hash guard: untouched.
   assert.equal(sha256(join(dir, 'Published.toml')), before);
@@ -104,7 +107,7 @@ test('buildPackage falls back without --build-env on old CLI', async (t) => {
   const dir = tempPackage(t);
   const suiBin = mockSui(
     t,
-    `case " $* " in *" --build-env "*) echo "error: unexpected argument '--build-env'" >&2; exit 2;; esac\n` +
+    `case " $* " in *"--build-env="*) echo "error: unexpected argument '--build-env'" >&2; exit 2;; esac\n` +
       `printf '%s' '${BUILD_JSON}'`,
   );
   const built = await buildPackage(dir, { suiBin });
@@ -123,7 +126,7 @@ test('buildPackage hash-guard throws if Published.toml is created/modified', asy
   // Mock compiler that corrupts Published.toml like `sui client publish` would.
   const suiBin = mockSui(
     t,
-    `while [ $# -gt 0 ]; do if [ "$1" = "--path" ]; then echo 'corrupted' >> "$2/Published.toml"; fi; shift; done\n` +
+    `echo 'corrupted' >> ${JSON.stringify(join(dir, 'Published.toml'))}\n` +
       `printf '%s' '${BUILD_JSON}'`,
   );
   await assert.rejects(buildPackage(dir, { suiBin }), /REFUSING.*Published\.toml/s);
@@ -155,6 +158,7 @@ test('parsePublishEffects: gRPC PACKAGE_WRITE + UpgradeCap type in effects', asy
   const result = {
     digest: 'abc',
     effects: {
+        status: { success: true },
       changedObjects: [
         { objectId: `0x${'11'.repeat(32)}`, inputState: 2, outputState: 2, idOperation: 1 },
         { objectId: PKG_ID, inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } },
@@ -178,6 +182,7 @@ test('parsePublishEffects: gRPC PACKAGE_WRITE + UpgradeCap type in effects', asy
 test('parsePublishEffects: cap type resolved via getObjects lookup', async () => {
   const result = {
     effects: {
+        status: { success: true },
       changedObjects: [
         { objectId: PKG_ID, inputState: 1, outputState: 3, idOperation: 2 },
         { objectId: CAP_ID, inputState: 1, outputState: 2, idOperation: 2, outputOwner: { kind: 1, address: ACTOR } },
@@ -221,6 +226,7 @@ test('publishPackage: PTB publish+transfer cap, journal, Pub.fork.toml record', 
       return {
         digest: 'PublishDigest111',
         effects: {
+          status: { success: true },
           changedObjects: [
             { objectId: PKG_ID, inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } },
             {
@@ -237,7 +243,7 @@ test('publishPackage: PTB publish+transfer cap, journal, Pub.fork.toml record', 
     },
   };
   const before = sha256(join(dir, 'Published.toml'));
-  const res = await publishPackage(fork, actor, dir, { suiBin, recordPath });
+  const res = await publishPackage(fork, actor, dir, { suiBin, recordPath, allowForeignActor: true });
   assert.equal(res.packageId, PKG_ID);
   assert.equal(res.upgradeCapId, CAP_ID);
   assert.equal(res.digest, 'PublishDigest111');
@@ -310,6 +316,7 @@ test('publishPackage presets gas payment+budget backed by address balance', asyn
       return {
         digest: 'PublishDigest222',
         effects: {
+          status: { success: true },
           changedObjects: [
             { objectId: PKG_ID, inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } },
             {
@@ -328,6 +335,7 @@ test('publishPackage presets gas payment+budget backed by address balance', asyn
   const res = await publishPackage(fork, actor, dir, {
     suiBin,
     recordPath: null,
+    allowForeignActor: true,
   });
   assert.equal(res.packageId, PKG_ID);
   const gas = seenTx.getData().gasData;
@@ -364,7 +372,7 @@ test('buildMoveCallTx / moveCall compose and execute via actor', async () => {
     module: 'counter',
     function: 'create',
     args: () => [],
-  });
+  }, { allowForeignActor: true });
   assert.equal(res.digest, 'CallDigest');
   assert.ok(executed);
   assert.throws(
@@ -556,7 +564,7 @@ test('GAP 10: probeSuiCompiler — version, broken named, absent, no PATH fallth
   assert.equal(envBroken.version, null);
 });
 
-test('GAP 10: buildPackage records suiVersion; probe failure is not fatal', async (t) => {
+test('GAP 10: buildPackage records suiVersion; unversioned compiler needs explicit opt-out', async (t) => {
   const dir = tempPackage(t);
   const versioned = mockSui(
     t,
@@ -567,10 +575,11 @@ test('GAP 10: buildPackage records suiVersion; probe failure is not fatal', asyn
   assert.equal(built.suiVersion, '1.85.3-abc123');
   assert.match(built.suiVersionRaw, /1\.85\.3/);
 
-  // Mock with no version output (prints build JSON for --version too):
-  // version records null, build still succeeds.
-  const unversioned = mockSui(t, `printf '%s' '${BUILD_JSON}'`);
-  const built2 = await buildPackage(dir, { suiBin: unversioned });
+  // Unversioned compiler: pin enforced by default (06 SC-1); explicit
+  // expectedSuiVersion:null opts out and records null + warning.
+  const unversioned = mockSui(t, `if [ "$1" = "--version" ]; then echo "no version here"; exit 0; fi\nprintf '%s' '${BUILD_JSON}'`);
+  await assert.rejects(buildPackage(dir, { suiBin: unversioned }), /does not match expected/);
+  const built2 = await buildPackage(dir, { suiBin: unversioned, expectedSuiVersion: null });
   assert.equal(built2.suiVersion, null);
   assert.deepEqual(built2.modules, ['oRzrCw==']);
 });
@@ -613,6 +622,7 @@ test('GAP 10: publish record + journal carry compiler version (not path)', async
     execute: async () => ({
       digest: 'PublishDigest222',
       effects: {
+        status: { success: true },
         changedObjects: [
           { objectId: PKG_ID, inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } },
           {
@@ -627,7 +637,7 @@ test('GAP 10: publish record + journal carry compiler version (not path)', async
       },
     }),
   };
-  const res = await publishPackage(fork, actor, dir, { suiBin, recordPath });
+  const res = await publishPackage(fork, actor, dir, { suiBin, recordPath, allowForeignActor: true });
   assert.equal(res.built.suiVersion, '1.85.3-abc123');
   const record = readFileSync(recordPath, 'utf8');
   assert.ok(record.includes('compiler_version = "1.85.3-abc123"'), record);
@@ -655,7 +665,7 @@ test('wave7: publish record-append failure warns, never throws post-execute', as
     address: ACTOR,
     execute: async () => ({
       digest: 'PublishDigestWave7',
-      effects: { changedObjects: [
+      effects: { status: { success: true }, changedObjects: [
         { objectId: PKG_ID, inputState: 1, outputState: 3, idOperation: 2, outputOwner: { kind: 4 } },
         { objectId: CAP_ID, inputState: 1, outputState: 2, idOperation: 2,
           outputOwner: { kind: 1, address: ACTOR }, objectType: '0x2::package::UpgradeCap' },
@@ -665,6 +675,7 @@ test('wave7: publish record-append failure warns, never throws post-execute', as
   const res = await publishPackage(null, actor, dir, {
     suiBin,
     recordPath: join(blocker, 'Pub.fork.toml'),
+    allowForeignActor: true,
   });
   assert.equal(res.packageId, PKG_ID, 'executed publish still returns packageId');
   assert.equal(res.recordPath, undefined);
@@ -697,7 +708,7 @@ test('wave7 safety: no src/ invocation of sui client publish/upgrade', async () 
   }
   // The one compiler invocation site is move build with safe flags.
   const moveSrc = rf(join(PRODUCT_ROOT, 'src/move/index.ts'), 'utf8');
-  assert.match(moveSrc, /'--client\.config'/);
+  assert.match(moveSrc, /--client\.config=/);
   assert.match(moveSrc, /--no-tree-shaking/);
 });
 

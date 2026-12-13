@@ -11,7 +11,8 @@ export). Contributions to that layer are very welcome.
 
 ## Setup
 
-Requirements: Node.js ≥ 20. No Docker required for the engine. A `sui` CLI
+Requirements: Node.js ≥ 22 (24 recommended; the transitive `graphql@17`
+engine range excludes Node 23/25). No Docker required for the engine. A `sui` CLI
 on PATH (or `SUIFORGE_SUI=/path/to/sui`) is needed only for Move
 publish/build paths — compiler only, never `sui client publish`.
 
@@ -36,15 +37,15 @@ Linux VM/CI or point `SUIFORGE_ENGINE` at a native `sui-fork` build;
 
 ## Build, test, e2e
 
-These are the exact commands from `package.json` and the 0.1.0 build
-report. Run them before opening a PR:
+These are the exact commands from `package.json`. Run them before
+opening a PR:
 
 ```bash
 npm run build        # tsc (strict typecheck + emit to dist/)
 npm test             # npm run build && node --test test/*.test.mjs
 ```
 
-`npm test` is the unit suite (e2e tests stay skipped without `SUIFORGE_E2E=1`; CI runs Node 20/22/24).
+`npm test` is the unit suite (e2e tests stay skipped without `SUIFORGE_E2E=1`; CI runs Node 22/24 on Ubuntu plus Node 24 on macOS/Windows, a weekly scheduled real-fork e2e, and acceptance offline bundle checks). `npm run test:coverage` prints Node built-in coverage; `npm run check:tests` syntax-checks the untyped `.mjs` suite.
 A green `tsc` is necessary but not sufficient — exercise the CLI surface
 you changed (`node bin/suiforge --help`, plus the command itself) before
 claiming it works.
@@ -128,3 +129,35 @@ Participation is governed by our [Code of Conduct](CODE_OF_CONDUCT.md)
 By contributing, you agree your contributions are licensed under the MIT
 License ([LICENSE](LICENSE)). Upstream Mysten components remain Apache-2.0
 — see [NOTICE.md](NOTICE.md). SuiForge is not affiliated with Mysten Labs.
+
+## Releasing (maintainers)
+
+Publishing is manual and deliberate; nothing publishes from a push.
+
+1. Bump the version everywhere (`package.json`, lockfile via
+   `npm install --package-lock-only`, `VERSION` in `src/cli/main.ts`,
+   docs) and fold `[Unreleased]` into the new version section in
+   `CHANGELOG.md`. `test/release-consistency.test.mjs` pins these
+   together.
+2. One-time setup on npmjs.com: configure **trusted publishing** for
+   `suizero/SuiForge` with workflow `.github/workflows/release.yml`
+   (and protect the `npm-publish` GitHub environment). No long-lived
+   npm token lives in the repo, and `publishConfig.provenance` is
+   deliberately NOT set in `package.json` — provenance requires CI
+   OIDC and would break local publishes.
+3. Run the **Release** workflow (`workflow_dispatch`) with the exact
+   version. It runs the full suite, packs the tarball, positively
+   asserts README/LICENSE/bin/dist are inside it, clean-room smokes
+   that exact file, and publishes it with `--provenance`.
+4. After the first provenance publish, deprecate the damaged/placeholder
+   versions (owner, npm 2FA):
+
+   ```bash
+   npm deprecate suiforge@0.0.0-stage "Name-reservation placeholder, not a release. Use suiforge@latest."
+   npm deprecate suiforge@0.1.4 "Packaging defect: published without README/LICENSE. No functional changes vs 0.1.3. Upgrade to 0.1.6 (Node >=22)."
+   ```
+
+5. Verify post-publish: `npm view suiforge dist-tags version
+   readmeFilename`, install `suiforge@<version>` in a clean directory,
+   check `npx suiforge --version` and that README/LICENSE are present,
+   and eyeball the npm page (README renders, links resolve).

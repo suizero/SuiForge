@@ -12,7 +12,7 @@ provenance, the **integrity chain** detects post-write edits, the optional
 **signature** attests who signed the record, and the **engine pin** identifies
 the binary that executed. No layer proves the others' claims.
 
-> **Wave 11 (0.1.5):** `suiforge/evidence` ships the content-addressed,
+> **Wave 11 (0.1.6):** `suiforge/evidence` ships the content-addressed,
 > Ed25519-signed evidence bundle and offline `suiforge verify`
 > described near the end. Tamper-evidence is relative to a pinned
 > bundle id / signer fingerprint — it proves the bundle was not altered
@@ -82,7 +82,7 @@ fail-closed: what cannot be classified cannot be verified permissionless.
 and deal: a manufactured price written in setup caps at YELLOW, in the
 exploit phase it is RED. Only a genuinely permissionless refresh at pin-time
 values can stay GREEN-eligible, and the record must show which case applied.
-(Wave 11 (0.1.5) oracle manipulation records carry this by name;
+(Wave 11 (0.1.6) oracle manipulation records carry this by name;
 today it is enforced via the impersonation taint that usually performs the
 write, plus manual `logTaint` — reviewers should check the report states the
 price source explicitly.)
@@ -187,7 +187,7 @@ the whole config, and PoC source bytes are not bound into the record digest.
 Re-pin fresh, re-run, and compare stamp, digests, and exact deltas — amounts
 at a later checkpoint will differ, and the report must say so.
 
-## Wave 11 (0.1.5): evidence bundle + `suiforge verify`
+## Wave 11 (0.1.6): evidence bundle + `suiforge verify`
 
 Intended additions, described generically until they land:
 

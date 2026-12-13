@@ -1,8 +1,9 @@
 # Troubleshooting — measured failure modes
 
 Every entry here is a failure that was actually observed while building
-and dogfooding SuiForge 0.1.0 (Gate 0 measurements and the product e2e),
-not a hypothetical. Format: symptom → what is really happening → fix.
+and dogfooding SuiForge (Gate 0 measurements at 0.1.0 and the product
+e2e since), not a hypothetical. Entries name the version they were
+measured at; behaviour may have moved since. Format: symptom → what is really happening → fix.
 When in doubt, run `suiforge doctor` first — it checks Node, the engine
 binary (presence, format/arch, version), config, and port, and names
 the broken piece instead of letting it fail downstream.
@@ -224,7 +225,8 @@ fork is mainnet).
 **Symptom.** Executing via the stock `@mysten/sui` core
 `executeTransaction` against the fork fails with
 `invalid read_mask path: transaction.transaction` (also observed:
-`transaction.effects`), SDK 1.45.2.
+`transaction.effects`), measured on SDK 1.45.2 (the pinned SDK is
+now 3.1.2; the fix below is unchanged).
 
 **What is happening.** The stock client's default read mask asks for
 paths the fork's gRPC service rejects. Measured in Gate 0: raw gRPC
@@ -381,13 +383,14 @@ node bin/suiforge init --checkpoint 354795672
 node bin/suiforge start
 ```
 
-A packed tarball (`suiforge-0.1.2.tgz`, produced by `npm pack`) also
-installs cleanly into a fresh directory — that path was executed and
-verified — after which the same commands are `npx suiforge …`. When/if
-the package is published, the intended shape is a single npm package
-`suiforge` (bin + library, with `./test`, `./move`, `./stamp`, `./proxy`,
-`./oracle`, `./engine` subpath exports). Until then, treat any registry
-package of that name as not this project.
+SuiForge is published to npm as the single package `suiforge`
+(bin + library; subpath exports `./test`, `./move`, `./stamp`,
+`./proxy`, `./oracle`, `./engine`, `./report`, `./exploit`,
+`./evidence`): `npm install -D suiforge`, then `npx suiforge …`.
+A packed tarball (`npm pack`) likewise installs cleanly into a fresh
+directory. Note: npm `0.1.4` shipped without a README (packaging
+defect, deprecated) and `0.0.0-stage` is a name-reservation
+placeholder — use 0.1.6 or later, Node ≥22.
 
 Requirements: Node.js ≥ 22, network access on first run (engine pull +
 lazy mainnet state fetch), no Docker for the engine. A `sui` CLI is

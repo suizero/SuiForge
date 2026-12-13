@@ -79,7 +79,7 @@ transparent intermediaries in the CLI path.
 
 Process manager and safety boundary for the pinned `sui-fork` binary
 (`mysten/sui-tools:mainnet-v1.85.3`, manifest + layer sha256 pinned;
-`@mysten/sui 1.45.2`).
+`@mysten/sui 3.1.2`).
 
 - **Loopback guard.** `assertLoopbackRpc` / `assertLoopbackRpcAddr`
   allow exactly `127.0.0.1` / `localhost` / `::1` and canonicalise to a
@@ -329,8 +329,8 @@ fake-pass), `docs/`, `scripts/bench.mjs` (live-engine bench) and
 `scripts/bench-offline.mjs` (mock/pure-surface bench; see
 [performance.md](performance.md)). npm exports: `.` (SDK),
 `./test` (runner), `./move`, `./stamp`, `./proxy`, `./oracle`,
-`./engine`, `./report`. SuiForge is published to npm as `suiforge`
-(0.1.5 current); see
+`./engine`, `./report`, `./exploit`, `./evidence`. SuiForge is
+published to npm as `suiforge` (0.1.6 current); see
 [troubleshooting.md](troubleshooting.md#is-suiforge-on-npm-how-do-i-install-it).
 
 ## Boundaries and non-goals

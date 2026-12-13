@@ -1,5 +1,11 @@
 # Invariant framework (Wave 11, Track I)
 
+> Internal wave-11 process doc: kept in the repository, not shipped
+> in the npm tarball. Canonical user docs: [exploit-reproduction.md](exploit-reproduction.md) and
+> [security-evidence.md](security-evidence.md). Import surface is
+> `suiforge/exploit` / `suiforge/evidence` (shipped since 0.1.6).
+
+
 By SuiZero.
 
 Check properties that must hold before/after every step of an exploit
@@ -39,7 +45,7 @@ import {
   createInvariantChecker,
   evaluateInvariants,
   minimizeSequence,
-} from 'suiforge/dist/exploit/invariants.js'; // in-repo: ../dist/exploit/invariants.js
+} from 'suiforge/exploit';
 ```
 
 ## State shape
@@ -208,5 +214,4 @@ yields `complete: false`. `minimizeSequence(steps, reproduces,
   branch on `ctx.phase` for transition-only logic.
 - Minimization is greedy 1-minimal within an attempt budget, and only
   as trustworthy as the replay/reset restoring identical start state.
-- Not yet re-exported from the SDK/CLI entry points (integration
-  track owns that wiring); import the module path above.
+- Re-exported from `suiforge/exploit` since 0.1.6.

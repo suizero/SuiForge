@@ -28,12 +28,12 @@ import {
   expectEvent,
   fetchBalance,
   selectGasCoins,
-} from '../../dist/sdk/index.js';
+} from 'suiforge';
 import {
   clockArg,
   moveCall,
   publishPackage,
-} from '../../dist/move/index.js';
+} from 'suiforge/move';
 
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url));
 // Gate0 seeded actor (checkpoint 354795672). Override with SUIFORGE_ACTOR.

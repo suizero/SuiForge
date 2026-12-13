@@ -1,6 +1,6 @@
 # SuiForge CLI reference
 
-`suiforge` 0.1.5 — mainnet-fork testing for Sui.
+`suiforge` 0.1.6 — mainnet-fork testing for Sui.
 
 > Exact state, exact execution — not exact network, time, randomness, or
 > economics.
@@ -17,7 +17,8 @@ This reference is grounded in `src/cli/main.ts` and `src/cli/publish-cmd.ts`
 suiforge [--json] <command> [options]
 
 Commands:
-  init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet] [--force]
+  init [--checkpoint N] [--port P] [--network mainnet|testnet|devnet]
+       [--start-timeout-ms N] [--execute-timeout-ms N] [--force]
                         write suiforge.toml + .suiforge/ layout
   start                 start the fork (prints the fidelity banner)
   stop                  stop the fork (idempotent)
@@ -31,6 +32,9 @@ Commands:
   run <file>            run a module: export default async (fork) => {}
   report [--out <file>] regenerate Markdown report from latest run
                         (--out - prints to stdout)
+  verify <bundle.json> [--allow-unsigned]
+         [--expected-fingerprint <sha256hex>] [--expected-bundle-id <id>]
+                        offline-verify a security evidence bundle
   doctor                check node, engine binary, config, port
   engine pull           download the pinned sui-fork engine
   engine status         engine binary + pin status
@@ -79,13 +83,13 @@ command parsing. In JSON mode:
 
 - `suiforge --help`, `suiforge -h`, and `suiforge help` print the synopsis above
   to stdout, exit 0. With `--json` they print
-  `{"ok": true, "version": "0.1.5", "usage": "<synopsis>"}`.
+  `{"ok": true, "version": "0.1.6", "usage": "<synopsis>"}`.
 - **There is no per-command help.** `--help`/`-h` anywhere after a command
   (`suiforge init --help`, `suiforge publish --help`) prints the same global
   synopsis and exits 0 without running the command. This document is the
   per-command reference.
-- `suiforge --version`, `-v`, and `version` print `suiforge 0.1.5`
-  (`{"ok": true, "version": "0.1.5"}` with `--json`), exit 0.
+- `suiforge --version`, `-v`, and `version` print `suiforge 0.1.6`
+  (`{"ok": true, "version": "0.1.6"}` with `--json`), exit 0.
 - No command at all prints the synopsis to stderr, exit 2. An unknown command
   prints `suiforge: unknown command "<cmd>"` plus the synopsis to stderr,
   exit 2.
@@ -387,6 +391,21 @@ running fork and does not re-run anything.
   [security.md](security.md) Rail 6).
 
 `--json` (file mode): `{"ok": true, "recordPath", "reportPath"}`.
+
+### `suiforge verify <bundle.json> [--allow-unsigned] [--expected-fingerprint <sha256hex>] [--expected-bundle-id <id>]`
+
+Offline verification of a security evidence bundle
+([security-evidence.md](security-evidence.md)): recomputes the
+content address, hash-chain, and stamp from the bundle's own journal
+and checks the Ed25519 signature. No fork, engine, or network needed.
+Exit 0 when the bundle verifies; exit 1 on any tamper or verification
+failure; exit 2 on usage errors (missing file, bad flags). Unsigned
+bundles are refused unless `--allow-unsigned` is passed.
+`--expected-fingerprint` / `--expected-bundle-id` pin the signer /
+bundle identity out-of-band — tamper-evidence is relative to those
+pins, and verification proves the bundle was not altered after
+sealing, not that the run happened. `--json` emits the structured
+verification result.
 
 ### `suiforge doctor`
 

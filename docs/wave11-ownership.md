@@ -1,8 +1,13 @@
 # Ownership checks toolkit (Wave 11, Track K)
 
-By SuiZero. Module: `src/exploit/ownership.ts` (not yet re-exported from
-the SDK index — import from the built `dist/exploit/ownership.js` until
-integration wires it up). Tests: `test/wave11-ownership.test.mjs`.
+> Internal wave-11 process doc: kept in the repository, not shipped
+> in the npm tarball. Canonical user docs: [exploit-reproduction.md](exploit-reproduction.md) and
+> [security-evidence.md](security-evidence.md). Import surface is
+> `suiforge/exploit` / `suiforge/evidence` (shipped since 0.1.6).
+
+
+By SuiZero. Module: `src/exploit/ownership.ts`, re-exported from
+`suiforge/exploit` since 0.1.6. Tests: `test/wave11-ownership.test.mjs`.
 
 ## Claim discipline
 

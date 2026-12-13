@@ -1,5 +1,11 @@
 # Reproducible exploit scenarios
 
+> Internal wave-11 process doc: kept in the repository, not shipped
+> in the npm tarball. Canonical user docs: [exploit-reproduction.md](exploit-reproduction.md) and
+> [security-evidence.md](security-evidence.md). Import surface is
+> `suiforge/exploit` / `suiforge/evidence` (shipped since 0.1.6).
+
+
 By SuiZero.
 
 A scenario is a declarative, JSON-serializable description of an exploit

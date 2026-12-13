@@ -332,8 +332,7 @@ Key sources (exactly one; unencrypted PKCS#8 PEM or base64 DER):
    exploitability — the stamp and fidelity footer still govern
    that claim.
 
-## Rail 5: seed manifest vs actual state
-## Rail 6: seed manifest vs actual state
+## Rail 7: seed manifest vs actual state
 
 Seeds are a boot-time claim, not proof. On a fresh boot (owned
 `createFork`, CLI `suiforge start`; adopted/resumed forks are exempt

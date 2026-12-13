@@ -34,7 +34,9 @@ jobs:
     name: pack, verify, publish with provenance
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: npm-publish
+    # No GitHub environment: must match the npm trusted-publisher
+    # config exactly; an environment the config does not name makes
+    # the OIDC exchange fail (404/ENEEDAUTH at publish).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,10 +45,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          # No registry-url: setup-node would write an _authToken
-          # placeholder into .npmrc, and the empty NODE_AUTH_TOKEN
-          # makes npm skip the trusted-publishing OIDC exchange
-          # (publish then fails 404). Default registry is npmjs.
+          registry-url: https://registry.npmjs.org
       - name: Input version must match package.json
         run: |
           pkg=$(node -p "require('./package.json').version")

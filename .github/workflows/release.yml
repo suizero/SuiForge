@@ -94,9 +94,6 @@ jobs:
       # ships is byte-identical to what was smoke-tested. Trusted
       # publishing supplies the credential via OIDC; --provenance
       # attaches the attestation. No NODE_AUTH_TOKEN is configured.
-      - name: Debug OIDC claims (no token printed)
-        run: |
-          token=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).value")
-          echo "$token" | cut -d. -f2 | tr '_-' '/+' | awk '{l=length($0)%4; if(l) $0=$0 substr("====",1,4-l); print}' | base64 -d 2>/dev/null | node -p "const c=JSON.parse(require('fs').readFileSync(0,'utf8')); JSON.stringify({repository:c.repository,repository_owner:c.repository_owner,workflow_ref:c.workflow_ref,job_workflow_ref:c.job_workflow_ref,environment:c.environment,ref:c.ref,event_name:c.event_name,aud:c.aud},null,2)"
+
       - name: Publish verified tarball with provenance
-        run: npx --yes npm@latest publish ./suiforge-*.tgz --access public --loglevel verbose
+        run: npx --yes npm@latest publish ./suiforge-*.tgz --access public

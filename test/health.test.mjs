@@ -57,7 +57,7 @@ function occupyPort() {
 function fakeBinary(t, { version, versionExit = 0, statusJson = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'suiforge-health-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, 'sui-fork');
+  const path = join(dir, process.platform === 'win32' ? 'sui-fork.exe' : 'sui-fork');
   const v = version ?? `sui-fork ${pinnedEngineVersion()}-f396059cfb6f`;
   const script = [
     '#!/bin/sh',
@@ -106,7 +106,7 @@ test('healthy fake binary + free port: every check ok, stable names/order', asyn
   assert.match(m['binary-digest'].detail, /source=explicit/);
   assert.match(m['binary-digest'].detail, /sha256:[0-9a-f]{64}/);
   if (process.platform === 'win32') {
-    assert.match(m['version-runs'].detail, /ENOENT/);
+    assert.match(m['version-runs'].detail, /failed/);
   } else {
     assert.match(m['version-matches-pin'].detail, /1\.85\.3/);
     assert.match(m['version-matches-pin'].detail, /mainnet-v1\.85\.3/);

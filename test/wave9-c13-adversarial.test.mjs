@@ -170,7 +170,7 @@ test('rpc: rpc-addr localhost canonicalises numeric; exotic forms refuse', async
 test('toctou: binary swapped after resolveBinary is refused at exec, never run', async (t) => {
   const dir = tempDir(t);
   const sentinel = join(dir, 'pwned');
-  const bin = writeExe(join(dir, 'sui-fork'), '#!/bin/sh\necho verified\n');
+  const bin = writeExe(join(dir, process.platform === 'win32' ? 'sui-fork.exe' : 'sui-fork'), '#!/bin/sh\necho verified\n');
   const resolved = resolveBinary(bin, { env: {} });
   assert.equal(resolved.sha256, sha(Buffer.from('#!/bin/sh\necho verified\n')));
   // Attacker replaces the file between verify and exec.

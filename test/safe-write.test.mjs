@@ -691,7 +691,7 @@ test('engine start: planted engine.log link refused, victim not appended', async
   const victim = join(root, 'victim.log');
   writeFileSync(victim, 'victim\n');
   if (!link(t, victim, join(stateDir, 'engine.log'))) return;
-  const bin = join(root, 'sui-fork');
+  const bin = join(root, process.platform === 'win32' ? 'sui-fork.exe' : 'sui-fork');
   writeFileSync(bin, '#!/bin/sh\necho "connection refused: fork not running" >&2\nexit 1\n');
   chmodSync(bin, 0o755);
   const engine = new Engine({ dataDir, binaryPath: bin, port: 19098 });

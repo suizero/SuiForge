@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -532,7 +533,12 @@ test('spawn error (bad interpreter) rejects, parent survives', async (t) => {
   // (ENOENT) — the event that used to crash the parent unhandled.
   // (Foreign-arch ELF is platform-dependent: glibc execvp falls back
   // to /bin/sh on ENOEXEC, posix_spawn surfaces the error.)
-  const { dir, fake } = fakeEngine(t, '#!/nonexistent/suiforge-interp\necho hi\n');
+  const { dir, fake: fakePath } = fakeEngine(t, '#!/nonexistent/suiforge-interp\necho hi\n');
+  // Windows executability is by extension: name it .exe so resolution
+  // reaches spawn (which then fails on the invalid image) instead of
+  // reporting the named binary broken.
+  const fake = process.platform === 'win32' ? `${fakePath}.exe` : fakePath;
+  if (fake !== fakePath) renameSync(fakePath, fake);
   const engine = new Engine({
     dataDir: join(dir, '.suiforge', 'data'),
     port: await freePort(),

@@ -329,7 +329,7 @@ test('06 SC-1/05 L2: ambient PATH compiler never executed without opt-in', async
   const binDir = mkdtempSync(join(tmpdir(), 'suiforge-ambient-'));
   t.after(() => rmSync(binDir, { recursive: true, force: true }));
   const marker = join(binDir, 'executed');
-  const bin = join(binDir, 'sui');
+  const bin = join(binDir, process.platform === 'win32' ? 'sui.exe' : 'sui');
   writeFileSync(bin, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\necho "sui 1.85.3"\n`);
   chmodSync(bin, 0o755);
   const env = { PATH: binDir };
@@ -343,8 +343,9 @@ test('06 SC-1/05 L2: ambient PATH compiler never executed without opt-in', async
   assert.equal(rel, null);
   const nmDir = join(binDir, 'node_modules', '.bin');
   mkdirSync(nmDir, { recursive: true });
-  writeFileSync(join(nmDir, 'sui'), '#!/bin/sh\necho "sui 1.85.3"\n');
-  chmodSync(join(nmDir, 'sui'), 0o755);
+  const nmBin = join(nmDir, process.platform === 'win32' ? 'sui.exe' : 'sui');
+  writeFileSync(nmBin, '#!/bin/sh\necho "sui 1.85.3"\n');
+  chmodSync(nmBin, 0o755);
   assert.equal(await probeSuiCompiler(undefined, { env: { PATH: nmDir } }), null);
 });
 

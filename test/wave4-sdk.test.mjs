@@ -331,7 +331,11 @@ test('gap3: same tx executed twice resolves once (plugin idempotent)', async () 
   const tx = callTx([SHARED_ID]);
   await fork.as(ACTOR).execute(tx);
   await fork.as(ACTOR).execute(tx);
-  assert.equal(calls.getObjects.length, 1);
+  // Object resolution happens once; the second execute only re-reads
+  // the preset gas coin for the ownership check (02 L7).
+  const resolutionReads = calls.getObjects.filter((ids) =>
+    ids.some((x) => normalizeAddress(x) === SHARED_ID));
+  assert.equal(resolutionReads.length, 1);
   assert.equal(calls.execute.length, 2);
 });
 

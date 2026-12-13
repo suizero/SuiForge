@@ -76,6 +76,7 @@ function mockFork({ engine = null, events = [] } = {}) {
   const calls = { execute: 0, owned: [] };
   let gate = null;
   let execMode = 'ok'; // ok | rpc-error | abort
+  const ownerById = new Map();
   const client = {
     core: {
       async getOwnedObjects({ address }) {
@@ -88,6 +89,7 @@ function mockFork({ engine = null, events = [] } = {}) {
               coinObject(id(0x9003), 5_000_000n, WHALE, TOKEN_TYPE),
             ]
           : [coinObject(id(0x9002), 5_000_000_000n, addr)];
+        for (const o of objects) ownerById.set(o.id, o.owner.AddressOwner);
         return { objects, hasNextPage: false, cursor: null };
       },
       async getAllBalances() {
@@ -100,7 +102,7 @@ function mockFork({ engine = null, events = [] } = {}) {
             version: '1',
             digest: DIGEST,
             type: '0x2::package::UpgradeCap',
-            owner: { AddressOwner: WHALE },
+            owner: { AddressOwner: ownerById.get(objectId) ?? WHALE },
           })),
         };
       },

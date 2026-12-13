@@ -537,6 +537,7 @@ test('c14 upgrade: shared-owner cap preflight refuses; sync to cap/zero refuses'
         digest: Array(32).fill(7), dir: '/tmp/pkg',
       },
       recordPath: null,
+      allowForeignActor: true,
     }),
     /owner kind is shared/,
   );

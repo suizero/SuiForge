@@ -52,6 +52,7 @@ function upgradeEffects(newPkgId) {
   return {
     digest: 'UpgradeDigest111',
     effects: {
+      status: { success: true },
       changedObjects: [
         // mutated UpgradeCap
         { objectId: CAP, inputState: 2, outputState: 2, idOperation: 1 },
@@ -144,6 +145,7 @@ test('upgradePackage with injected buildPackage: handle moves in place, journal 
       return BUILT;
     },
     recordPath,
+    allowForeignActor: true,
   });
   assert.equal(buildArgs.d, '/tmp/counter');
   assert.equal(res.packageId, V2);
@@ -170,6 +172,7 @@ test('upgradePackage with injected buildPackage: handle moves in place, journal 
   const res2 = await upgradePackage(fork, actor2, '/tmp/counter', handle, {
     built: BUILT,
     recordPath: null,
+    allowForeignActor: true,
   });
   assert.equal(res2.packageId, V3);
   assert.equal(handle.latestId, V3);
@@ -186,6 +189,7 @@ test('upgradePackage default path dynamically imports buildPackage from ./index.
   await assert.rejects(
     upgradePackage(null, fakeActor(V2), '/tmp/definitely-no-move-toml-here', handle, {
       recordPath: null,
+      allowForeignActor: true,
     }),
     /no Move\.toml/,
   );
@@ -201,23 +205,23 @@ test('upgradePackage: execute failure / unparseable effects leave handle untouch
     },
   };
   await assert.rejects(
-    upgradePackage(null, aborting, '/tmp/counter', handle, { built: BUILT, recordPath: null }),
+    upgradePackage(null, aborting, '/tmp/counter', handle, { built: BUILT, recordPath: null, allowForeignActor: true }),
     /ETooPermissive/,
   );
   assert.equal(handle.latestId, ORIG);
 
   const noPkg = {
     address: ACTOR,
-    execute: async () => ({ digest: 'D1', effects: { changedObjects: [] } }),
+    execute: async () => ({ digest: 'D1', effects: { status: { success: true }, changedObjects: [] } }),
   };
   await assert.rejects(
-    upgradePackage(null, noPkg, '/tmp/counter', handle, { built: BUILT, recordPath: null }),
+    upgradePackage(null, noPkg, '/tmp/counter', handle, { built: BUILT, recordPath: null, allowForeignActor: true }),
     /no new package object.*re-derive latestId from the cap/s,
   );
   assert.equal(handle.latestId, ORIG);
   await assert.rejects(
     upgradePackage(null, {}, '/tmp/counter', handle, { built: BUILT }),
-    /actor must be an SDK Actor/,
+    /refusing foreign duck-typed actor/,
   );
 });
 
@@ -460,7 +464,7 @@ test('hardening: preflight blocks wrong owner / stale handle / loose policy / no
       return upgradeEffects(V2);
     },
   };
-  const opts = { built: BUILT, recordPath: null, onWarn: () => {} };
+  const opts = { built: BUILT, recordPath: null, onWarn: () => {}, allowForeignActor: true };
   await assert.rejects(
     upgradePackage(forkWithCap(goodCap({ owner: { address: OTHER } })), actor, '/tmp/counter', mk(), opts),
     (e) => e instanceof UpgradeError && e.code === 'cap-not-owned',
@@ -490,7 +494,9 @@ test('hardening: preflight blocks wrong owner / stale handle / loose policy / no
   const res = await upgradePackage(forkWithCap(goodCap()), actor, '/tmp/counter', h, opts);
   assert.equal(res.packageId, V2);
   assert.equal(res.cap.policy, 0);
-  assert.deepEqual(res.warnings, []);
+  // 02 L4: opts.built is caller-asserted, so exactly that warning.
+  assert.equal(res.warnings.length, 1);
+  assert.match(res.warnings[0], /caller-asserted/);
   assert.equal(h.version, 2);
 });
 
@@ -502,16 +508,17 @@ test('hardening: unreadable cap warns (strict throws); preflight:false skips', a
   const h = handleFromPublish({ packageId: ORIG, upgradeCapId: CAP });
   const warnings = [];
   const res = await upgradePackage(fork, fakeActor(V2), '/tmp/counter', h, {
-    built: BUILT, recordPath: null, onWarn: (m) => warnings.push(m),
+    built: BUILT, recordPath: null, onWarn: (m) => warnings.push(m), allowForeignActor: true,
   });
   assert.equal(res.packageId, V2);
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /could not be read/);
+  // caller-asserted built warning + unreadable-cap warning
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings.some((w) => /could not be read/.test(w)));
   assert.deepEqual(res.warnings, warnings);
   await assert.rejects(
     upgradePackage(fork, fakeActor(V2), '/tmp/counter',
       handleFromPublish({ packageId: ORIG, upgradeCapId: CAP }),
-      { built: BUILT, recordPath: null, preflight: 'strict', onWarn: () => {} }),
+      { built: BUILT, recordPath: null, preflight: 'strict', onWarn: () => {}, allowForeignActor: true }),
     (e) => e.code === 'cap-not-found',
   );
 });
@@ -534,18 +541,18 @@ test('hardening: failed effects + execute throw classified, handle untouched', a
     }),
   };
   await assert.rejects(
-    upgradePackage(null, failing, '/tmp/counter', h, { built: BUILT, recordPath: null }),
+    upgradePackage(null, failing, '/tmp/counter', h, { built: BUILT, recordPath: null, allowForeignActor: true }),
     (e) => e instanceof UpgradeError && e.code === 'incompatible',
   );
   assert.equal(h.latestId, ORIG, 'failed tx package-looking object not adopted');
   await assert.rejects(
     upgradePackage(null, { address: ACTOR, execute: async () => { throw new Error('ETooPermissive'); } },
-      '/tmp/counter', h, { built: BUILT, recordPath: null }),
+      '/tmp/counter', h, { built: BUILT, recordPath: null, allowForeignActor: true }),
     (e) => e.code === 'too-permissive' && /ETooPermissive/.test(e.message),
   );
   await assert.rejects(
     upgradePackage(null, fakeActor(V2), '/tmp/counter', h,
-      { built: BUILT, recordPath: null, gasBudget: 0 }),
+      { built: BUILT, recordPath: null, gasBudget: 0, allowForeignActor: true }),
     /gasBudget must be a positive integer/,
   );
 });
@@ -596,6 +603,7 @@ test('hardening: record-write failure after success is a warning, not a throw', 
     built: BUILT,
     recordPath: join(blocker, 'Pub.fork.toml'),
     onWarn: (m) => warnings.push(m),
+    allowForeignActor: true,
   });
   assert.equal(res.packageId, V2);
   assert.equal(h.latestId, V2, 'handle moved despite record failure');
@@ -624,6 +632,7 @@ test('GAP 10: upgrade record/journal carry compiler version; expected version fo
     },
     expectedSuiVersion: '1.85.3',
     recordPath,
+    allowForeignActor: true,
   });
   assert.equal(res.packageId, V2);
   assert.equal(buildOpts.expectedSuiVersion, '1.85.3');

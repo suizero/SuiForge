@@ -815,7 +815,7 @@ export async function buildPackage(
         `${compiler?.version ?? 'unknown'} does not match expected ` +
         `${expectedVersion} (binary: ${suiBin}` +
         `${compiler?.error ? `, probe: ${compiler.error}` : ''}); install ` +
-        'the pinned Sui CLI, pass expectedSuiVersion for another ' +
+        'the pinned Sui CLI (set SUIFORGE_SUI=/path/to/sui), pass expectedSuiVersion for another ' +
         'compiler, or expectedSuiVersion: null to explicitly opt out — ' +
         'bytecode reproducibility is only claimed against the pinned ' +
         `compiler (${SUI_COMPILER_PIN})`,

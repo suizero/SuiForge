@@ -395,6 +395,7 @@ export interface SuiCompilerInfo {
   version: string | null;
   raw: string | null;
   error?: string;
+  notExecuted?: boolean;
 }
 
 export interface MoveModule {

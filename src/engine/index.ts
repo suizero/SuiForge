@@ -2179,11 +2179,13 @@ export class Engine {
       Math.max(1, Math.min(15_000, deadline - Date.now())),
     ).catch((err) => {
       if (err instanceof EngineTrustError) throw err;
-      // 08 L7: only connection-refused-shaped failures mean "not
-      // running". A timeout/malformed status from a wedged fork must
-      // not fall through to spawning onto its port/dataDir.
+      // 08 L7: a timeout or malformed status means something is
+      // answering/wedged on the port — refuse to spawn onto it.
+      // Connection-refused and plain non-zero status exits are the
+      // CLI's "not running" shapes (spawn then surfaces real binary
+      // errors, e.g. bad interpreter / immediate exit, precisely).
       const msg = err instanceof Error ? err.message : String(err);
-      if (/not running|connection refused|ECONNREFUSED|failed to connect|connect: connection/i.test(msg)) {
+      if (!/timed out|timeout|could not parse .*status output/i.test(msg)) {
         return null;
       }
       throw new Error(

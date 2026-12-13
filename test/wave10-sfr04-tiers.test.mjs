@@ -237,7 +237,7 @@ function mockFork(forkOpts = {}) {
       },
     },
   };
-  const fork = new Fork({ rpcUrl: 'http://127.0.0.1:19000', client, whale: WHALE, ...forkOpts });
+  const fork = new Fork({ rpcUrl: 'http://127.0.0.1:19000', client, whale: WHALE, allowSignedViaCustomClient: true, ...forkOpts });
   return { fork, calls };
 }
 const drainTx = () => {

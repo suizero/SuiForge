@@ -3100,10 +3100,7 @@ export class Actor {
       dependencyProvenance = await withTimeout(
         analyzePackageDependencies(
           txData,
-          packageLinkageFetcher(
-            client,
-            `${fork.rpcUrl}|${fork.network}`,
-          ),
+          packageLinkageFetcher(client, fork),
           { timeoutMs: linkageBound },
         ),
         linkageBound,
@@ -3228,7 +3225,9 @@ export class Actor {
         ? presetPriceRaw
         : Number.isSafeInteger(presetPriceRaw)
           ? BigInt(presetPriceRaw)
-          : 0n;
+          : typeof presetPriceRaw === 'string' && /^[0-9]+$/.test(presetPriceRaw)
+            ? BigInt(presetPriceRaw)
+            : 0n;
       if (pp <= 0n) {
         throw new Error(
           `SuiForge: preset gas price must be a positive integer, got ${String(presetPriceRaw)}`,

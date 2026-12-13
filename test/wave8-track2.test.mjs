@@ -44,13 +44,19 @@ function coinObject(objectId, balance, owner = WHALE) {
 
 function mockFork({ coins = {}, execImpl, getObjectsImpl } = {}) {
   const calls = [];
+  const ownerById = new Map();
+  for (const list of Object.values(coins)) {
+    for (const o of list) ownerById.set(o.id, o.owner.AddressOwner);
+  }
   const client = {
     core: {
       async getOwnedObjects({ address }) {
+        const objects = coins[normalizeAddress(address)] ?? [
+          coinObject(id(0x9002), 5_000_000_000n, normalizeAddress(address)),
+        ];
+        for (const o of objects) ownerById.set(o.id, o.owner.AddressOwner);
         return {
-          objects: coins[normalizeAddress(address)] ?? [
-            coinObject(id(0x9002), 5_000_000_000n, normalizeAddress(address)),
-          ],
+          objects,
           hasNextPage: false,
           cursor: null,
         };
@@ -66,7 +72,9 @@ function mockFork({ coins = {}, execImpl, getObjectsImpl } = {}) {
             version: '1',
             digest: DIGEST,
             type: '0x2::random::Random',
-            owner: { $kind: 'Shared', Shared: { initialSharedVersion: '1' } },
+            owner: ownerById.has(objectId)
+              ? { AddressOwner: ownerById.get(objectId) }
+              : { $kind: 'Shared', Shared: { initialSharedVersion: '1' } },
           })),
         };
       },
@@ -135,6 +143,7 @@ test('wave8-t2 B: fidelity inspection parses built bytes, not getData()', async 
   fork.phase('exploit');
   const real = new Transaction();
   real.setSender(attacker.address);
+  real.setGasOwner(WHALE);
   real.setGasPayment([{ objectId: id(0x9001), version: '7', digest: DIGEST }]);
   real.setGasBudget(50_000_000);
   real.setGasPrice(100);
@@ -150,7 +159,7 @@ test('wave8-t2 B: fidelity inspection parses built bytes, not getData()', async 
     getData: () => ({
       sender: attacker.address,
       gasData: {
-        owner: null,
+        owner: WHALE,
         payment: [{ objectId: id(0x9001), version: '7', digest: DIGEST }],
         budget: '50000000',
         price: '100',

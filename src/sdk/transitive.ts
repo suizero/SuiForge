@@ -475,15 +475,24 @@ function withTimeout<T>(p: Promise<T>): Promise<T> {
 
 export function packageLinkageFetcher(
   client: any,
-  cacheKey?: string,
+  cacheKey?: string | object,
 ): PackageLinkageFetcher {
   return (packageId: string) => {
     let cache: Map<string, Promise<string[] | null>> | undefined;
-    if (cacheKey) {
+    if (typeof cacheKey === 'string' && cacheKey) {
       cache = linkageCachesByKey.get(cacheKey);
       if (!cache) {
         cache = new Map();
         linkageCachesByKey.set(cacheKey, cache);
+      }
+    } else if (cacheKey && typeof cacheKey === 'object') {
+      // Fork-scoped cache: survives stock-client recreation across
+      // snapshot/revert, never leaks across Fork instances that
+      // happen to share an rpcUrl (different pin/state).
+      cache = linkageCaches.get(cacheKey);
+      if (!cache) {
+        cache = new Map();
+        linkageCaches.set(cacheKey, cache);
       }
     } else if (
       client !== null &&

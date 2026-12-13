@@ -1736,6 +1736,11 @@ export async function verifyObjectAtCheckpoint(
   forkDigest: string;
   forkType: string | null;
   forkOwner: string | null;
+  /** Owner kind on each side ('address'|'object'|'shared'|
+   *  'consensus'|'immutable'|'unknown'); compared in `matches`, so
+   *  shared-vs-immutable (both owner-null) can no longer match. */
+  forkOwnerKind: string;
+  upstreamOwnerKind: string;
   upstreamType: string | null;
   upstreamOwner: string | null;
   /** Upstream (fork-network) object version/digest at the pin. */
@@ -1835,9 +1840,22 @@ export async function verifyObjectAtCheckpoint(
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
         body: JSON.stringify({
+          // Live-verified 2026-12-13 against graphql.mainnet.sui.io:
+          // Object has no `type` field and `owner` is the Owner union,
+          // so the type repr comes via asMoveObject.contents and the
+          // owner via inline fragments. The previous flat
+          // `owner { address } type { repr }` query fails GraphQL
+          // validation on every real call (fails closed, but object
+          // verification never succeeded upstream).
           query:
-            `query { object(address: "${id}", atCheckpoint: ${checkpoint}) ` +
-            '{ version digest owner { address } type { repr } } }',
+            `query { object(address: "${id}", atCheckpoint: ${checkpoint}) { ` +
+            'version digest ' +
+            'owner { __typename ' +
+            '... on AddressOwner { address { address } } ' +
+            '... on ObjectOwner { address { address } } ' +
+            '... on ConsensusAddressOwner { address { address } } ' +
+            '... on Shared { initialSharedVersion } } ' +
+            'asMoveObject { contents { type { repr } } } } }',
         }),
       });
       if (res && typeof res === 'object' && 'ok' in res && res.ok === false) {
@@ -1898,26 +1916,84 @@ export async function verifyObjectAtCheckpoint(
         'a malformed response as verification',
     );
   }
-  const upstreamTypeRaw =
-    typeof upstream.type?.repr === 'string'
-      ? upstream.type.repr
-      : typeof upstream.type === 'string'
-        ? upstream.type
-        : null;
-  const upstreamOwnerRaw =
-    typeof upstream.owner?.address === 'string'
-      ? upstream.owner.address
-      : typeof upstream.owner === 'string'
-        ? upstream.owner
-        : upstream.owner === null
-          ? null
-          : undefined;
-  if (upstreamTypeRaw === null || upstreamOwnerRaw === undefined) {
+  // Type: asMoveObject.contents.type.repr. asMoveObject === null is
+  // a package (no Move contents) — explicit null type, compared
+  // against the fork side, never silently matched or thrown as
+  // "lacks type". A missing asMoveObject field is malformed.
+  if (!('asMoveObject' in upstream)) {
     throw new Error(
       `SuiForge verify: upstream response from ${graphqlUrl} for ${id} ` +
-        'lacks owner/type; version+digest alone do not verify object ' +
+        'lacks asMoveObject; version+digest alone do not verify object ' +
         'identity — refusing a partial verification',
     );
+  }
+  const upstreamTypeRaw: string | null =
+    upstream.asMoveObject === null
+      ? null
+      : typeof upstream.asMoveObject?.contents?.type?.repr === 'string'
+        ? upstream.asMoveObject.contents.type.repr
+        : (() => {
+            throw new Error(
+              `SuiForge verify: malformed upstream asMoveObject from ` +
+                `${graphqlUrl} for ${id} at checkpoint ${checkpoint}; ` +
+                'refusing to grade a malformed response as verification',
+            );
+          })();
+  // Owner: the Owner union, discriminated by __typename. Unknown or
+  // missing typename fails closed — never guess an owner kind.
+  const ownerTypename: unknown = upstream.owner?.__typename;
+  let upstreamOwnerKind: string;
+  let upstreamOwnerRaw: string | null;
+  let upstreamInitialSharedVersion: string | null = null;
+  switch (ownerTypename) {
+    case 'AddressOwner':
+    case 'ObjectOwner':
+    case 'ConsensusAddressOwner': {
+      upstreamOwnerKind =
+        ownerTypename === 'AddressOwner'
+          ? 'address'
+          : ownerTypename === 'ObjectOwner'
+            ? 'object'
+            : 'consensus';
+      const addr = upstream.owner?.address?.address;
+      if (typeof addr !== 'string' || addr.length === 0) {
+        throw new Error(
+          `SuiForge verify: malformed upstream ${ownerTypename} owner ` +
+            `from ${graphqlUrl} for ${id}; refusing partial verification`,
+        );
+      }
+      upstreamOwnerRaw = addr;
+      break;
+    }
+    case 'Shared': {
+      upstreamOwnerKind = 'shared';
+      upstreamOwnerRaw = null;
+      const isv = upstream.owner?.initialSharedVersion;
+      upstreamInitialSharedVersion =
+        typeof isv === 'number' && Number.isSafeInteger(isv) && isv >= 0
+          ? String(isv)
+          : typeof isv === 'string' && /^\d+$/.test(isv)
+            ? isv
+            : null;
+      if (upstreamInitialSharedVersion === null) {
+        throw new Error(
+          `SuiForge verify: malformed upstream Shared owner from ` +
+            `${graphqlUrl} for ${id} (initialSharedVersion ` +
+            `${JSON.stringify(isv)}); refusing partial verification`,
+        );
+      }
+      break;
+    }
+    case 'Immutable':
+      upstreamOwnerKind = 'immutable';
+      upstreamOwnerRaw = null;
+      break;
+    default:
+      throw new Error(
+        `SuiForge verify: unknown upstream owner __typename ` +
+          `${JSON.stringify(ownerTypename)} from ${graphqlUrl} for ${id}; ` +
+          'refusing to guess an owner kind (fail closed)',
+      );
   }
   const normAddr = (v: string | null): string | null => {
     if (v === null) return null;
@@ -1956,6 +2032,8 @@ export async function verifyObjectAtCheckpoint(
     forkDigest: obj.digest,
     forkType,
     forkOwner,
+    forkOwnerKind: obj.owner.kind,
+    upstreamOwnerKind,
     upstreamType,
     upstreamOwner,
     upstreamVersion,
@@ -1965,9 +2043,20 @@ export async function verifyObjectAtCheckpoint(
     matches:
       forkVersion === upstreamVersion &&
       obj.digest === upstreamDigest &&
-      forkType !== null &&
+      // Type must agree exactly; both-null is the package case
+      // (asMoveObject: null upstream, no Move type on the fork).
       forkType === upstreamType &&
-      forkOwner === upstreamOwner,
+      forkOwner === upstreamOwner &&
+      // Owner kind compared explicitly: shared and immutable both
+      // have owner null and must never match each other. Unknown
+      // fork kind never matches.
+      obj.owner.kind !== 'unknown' &&
+      obj.owner.kind === upstreamOwnerKind &&
+      // Shared objects also agree on initialSharedVersion.
+      (upstreamOwnerKind !== 'shared' ||
+        (obj.owner.kind === 'shared' &&
+          String(obj.owner.initialSharedVersion) ===
+            upstreamInitialSharedVersion)),
   };
 }
 

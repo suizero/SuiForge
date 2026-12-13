@@ -57,7 +57,7 @@ test('verifyObjectAtCheckpoint: rejects non-pin checkpoint unless explicit', asy
     }] }) } },
   };
   const fetchFn = async () => ({ json: async () => ({
-    data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: null, type: { repr: '0x2::clock::Clock' } } },
+    data: { object: { version: '7', digest: '11111111111111111111111111111111', owner: { __typename: 'Shared', initialSharedVersion: 1 }, asMoveObject: { contents: { type: { repr: '0x2::clock::Clock' } } } } },
   }) });
   await assert.rejects(
     verifyObjectAtCheckpoint(fork, '0x6', 99, { fetchFn }),

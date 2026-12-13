@@ -143,7 +143,12 @@ or economics. Only mainnet can stamp GREEN.
   timeout validation and `allowAgedPin` traced in `pinInfo`;
   `verifyObjectAtCheckpoint` fails closed on HTTP/GraphQL errors,
   malformed version/digest, and owner/type mismatch (endpoint
-  disclosed as asserted, redirects refused, bounded);
+  disclosed as asserted, redirects refused, bounded) — and now
+  queries the real GraphQL schema (Owner union inline fragments,
+  type via `asMoveObject.contents.type.repr`; live-verified
+  2026-12-13, the previous flat query failed validation on every
+  real call), compares owner kind explicitly (shared vs immutable
+  no longer match), and handles packages (`asMoveObject: null`);
   seed-guard thresholds are wired into engine boot (oversized seed
   manifests refuse before spawn, warnings loud); child-process
   timeouts escalate SIGTERM→SIGKILL and await close; `Fork.close`

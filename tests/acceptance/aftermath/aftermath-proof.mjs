@@ -105,7 +105,7 @@ console.log('swap1 USDC out micro', (b1.usdc - b0.usdc).toString(),
 let usdcCoinId = null;
 try {
   const { selectCoinObjects } = await import('suiforge');
-  const coins = await selectCoinObjects(fork.client, trader.address, USDC);
+  const coins = await selectCoinObjects(fork, trader.address, USDC);  // instrumented read (fork.client is private)
   console.log('usdc coin objects', JSON.stringify(coins.map(c => ({id:c.objectId,balance:c.balance.toString()}))));
   if (coins.length) usdcCoinId = coins[0].objectId;
 } catch (e) { console.log('selectCoinObjects failed', String(e).slice(0,500)); }

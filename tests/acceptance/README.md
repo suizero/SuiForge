@@ -18,3 +18,25 @@ Manufactured setup caps every stamp at YELLOW; only mainnet can stamp GREEN.
 | [wave11-exploit-evidence](wave11-exploit-evidence/) | 355050000 | YELLOW | Liquidation boundary bracket 2.999/3.000 SUI exact; PTB fuzz 24 iters 0 counterexamples; invariants 10 checks 0 findings; ownership 7 shared objects; contention ordering-sensitive; scenario replay byte-identical; evidence bundle verify exit 0 / tampered exit 1 |
 | [wave11-flash-loan-scallop](wave11-flash-loan-scallop/) | 355050000 | YELLOW | Real Scallop flash loan 10 SUI exact, fee 0 MIST at pin read in-PTB, under-repay by 1 MIST aborts 1283; bundle verify exit 0 / tampered exit 1 |
 | [wave11-liquidation-boundary](wave11-liquidation-boundary/) | 355072900 | RED run / YELLOW evidence | Cross-asset position creation proven; liquidation execution FENCED (1606 healthy / 1502 stale-price; founder-accepted for 0.1.5, documented not faked) |
+
+## Wave 12 fence-closure proofs (2026-12-13, By SuiZero)
+
+Executed against locally forked Sui mainnet state. Exact state/execution
+— not network, time, randomness, or economics. Only mainnet stamps
+GREEN; manufactured setup caps YELLOW, warp caps RED. Pins age out:
+address enumeration leaves the upstream consistent range after
+~1.0-1.1 h (measured, docs/limitations.md §17), so reruns re-pin fresh
+(replay proofs re-capture a newer liquidation the same way).
+
+| Proof | Pin | Stamp | Result | Fence |
+|---|---|---|---|---|
+| [navi-oracle-prologue](navi-oracle-prologue/) | 355364973 | YELLOW | Control borrow without prologue abort 1502; with replicated oracle_pro prologue borrow 4,300,000 USDC exact; liquidate-healthy abort 1606 | closed (was: frozen oracle) |
+| [navi-liquidation-replay](navi-liquidation-replay/) | 355353188 | YELLOW | Real liquidation PTB replayed one checkpoint before mainnet tx; event type sequence identical 14/14 incl. LiquidationEvent (payloads are source-event values, not fork-captured) | closed via event-capture |
+| [suilend-liquidation-replay](suilend-liquidation-replay/) | 355312040 | YELLOW | Real liquidation PTB replayed; event type sequence identical 22/22 incl. LiquidateEvent; AUSD +435,467 exact vs mainnet (gas differs) | closed via event-capture |
+| [suilend-interest-boundary](suilend-interest-boundary/) | 355365715 | RED (warp) | Boundary lastSafe 2,033,202 / firstAbort 2,039,062; 30d warp interest 4,877 on 1,000,000 USDC vs ~592bps on-chain rate model | closed |
+| [deepbook-market](deepbook-market/) | 355362744 | YELLOW | Market order exact @584200; DEEP fee 12,329 is_deep=true; self-match options 0/1/2 exact (option 1 abort 8); swap vs real book exact | closed |
+| [aftermath-lp](aftermath-lp/) | 355364529 | YELLOW | LP deposit 838,748,952 exact, half withdraw exact; 4-asset swap 57,464 exact; 5-stable swap 291,635 -> 291,619 exact | closed |
+
+Still open (not attempted this wave): Cetus LP fee/reward accrual,
+Haedal claim/ticket redemption, Scallop borrow success, Cetus
+aggregator multi-hop.

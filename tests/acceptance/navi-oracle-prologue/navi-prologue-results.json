@@ -1,0 +1,655 @@
+{
+  "pin": 355364973,
+  "attempts": [
+    {
+      "label": "liquidator swap 5 SUI->USDC",
+      "ok": true,
+      "digest": "9gQZGD5mgd2mdkH9ooBn4zpdboAkqpb6Uok2PSutHKCk",
+      "gas": "2411250",
+      "events": [
+        "SwapEvent"
+      ]
+    },
+    {
+      "label": "user deposit 10 SUI (no oracle needed)",
+      "ok": true,
+      "digest": "4rZeKTsMTP3hNt6DQ5qyMtKJMDFygcg9GMAsvgB4X2ST",
+      "gas": "11395700",
+      "events": [
+        "PoolDeposit",
+        "StateUpdated",
+        "DepositEvent"
+      ],
+      "suiDelta": "-10011395700"
+    },
+    {
+      "label": "CONTROL borrow 1 USDC without prologue",
+      "ok": false,
+      "digest": "BnJM5MkKETfr82Fxgf2GnuuePE7vHYDGEyVDhYR7Uu2Y",
+      "abortCode": "1502",
+      "description": "MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"calculator\") }, function: 5, instruction: 9, function_name: Some(\"calculate_value\") }, 1502) in command 0",
+      "message": "SuiForge: transaction aborted on fork (digest BnJM5MkKETfr82Fxgf2GnuuePE7vHYDGEyVDhYR7Uu2Y) abort code 1502: MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"calculator\") }, function: 5, instruction: 9, function_name: Some(\"calculate_value\") }, 1502) in command 0"
+    },
+    {
+      "label": "borrow USDC 4400000 with prologue",
+      "ok": false,
+      "digest": "AQPqzHTXqL2UcduNTA5ijrE2M79BJzmVvouVDfznYidC",
+      "abortCode": "1600",
+      "description": "MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"logic\") }, function: 2, instruction: 101, function_name: Some(\"execute_borrow\") }, 1600) in command 2",
+      "message": "SuiForge: transaction aborted on fork (digest AQPqzHTXqL2UcduNTA5ijrE2M79BJzmVvouVDfznYidC) abort code 1600: MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"logic\") }, function: 2, instruction: 101, function_name: Some(\"execute_borrow\") }, 1600) in command 2"
+    },
+    {
+      "label": "borrow USDC 4300000 with prologue",
+      "ok": true,
+      "digest": "84CJz6s8xtw7vNdjUbEpEquNk9SKAu8R7Nggn9VoSXEi",
+      "gas": "10660589",
+      "events": [
+        "PriceUpdated",
+        "PriceUpdated",
+        "StateUpdated",
+        "PoolWithdraw",
+        "BorrowEvent",
+        "BorrowFeeDeposited"
+      ],
+      "usdcDelta": "4300000"
+    },
+    {
+      "label": "liquidate healthy position with prologue (expect 1606)",
+      "ok": false,
+      "digest": "5CyGA5RHFgQP513S9eJWkEP6zNAzrk2k9ARPH51T5hCw",
+      "abortCode": "1606",
+      "description": "MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"logic\") }, function: 4, instruction: 60, function_name: Some(\"execute_liquidate\") }, 1606) in command 3",
+      "message": "SuiForge: transaction aborted on fork (digest 5CyGA5RHFgQP513S9eJWkEP6zNAzrk2k9ARPH51T5hCw) abort code 1606: MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"logic\") }, function: 4, instruction: 60, function_name: Some(\"execute_liquidate\") }, 1606) in command 3"
+    },
+    {
+      "label": "withdraw 1 SUI with prologue",
+      "ok": false,
+      "digest": "6DzTdHzJZb3czFZcpVF1nBpVYtwg7azYcMrReHkQJzhG",
+      "abortCode": "1600",
+      "description": "MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"logic\") }, function: 1, instruction: 135, function_name: Some(\"execute_withdraw\") }, 1600) in command 2",
+      "message": "SuiForge: transaction aborted on fork (digest 6DzTdHzJZb3czFZcpVF1nBpVYtwg7azYcMrReHkQJzhG) abort code 1600: MoveAbort(MoveLocation { module: ModuleId { address: b3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089, name: Identifier(\"logic\") }, function: 1, instruction: 135, function_name: Some(\"execute_withdraw\") }, 1600) in command 2"
+    }
+  ],
+  "status": {
+    "epoch": 1340,
+    "checkpoint": 355364973,
+    "timestampMs": 1797130064893,
+    "forkedAtCheckpoint": 355364973,
+    "rpcUrl": "http://127.0.0.1:19315",
+    "pid": 46591
+  },
+  "borrowedUsdc": "4300000",
+  "taint": [
+    {
+      "kind": "deal",
+      "phase": "setup",
+      "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 digest=FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+      "at": "2026-12-13T02:48:08.864Z",
+      "seq": 3,
+      "phaseSeq": -1,
+      "strategy": "whale-transfer"
+    },
+    {
+      "kind": "deal",
+      "phase": "setup",
+      "detail": "deal 15000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 digest=4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+      "at": "2026-12-13T02:48:11.290Z",
+      "seq": 7,
+      "phaseSeq": -1,
+      "strategy": "whale-transfer"
+    },
+    {
+      "kind": "deal",
+      "phase": "setup",
+      "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e963130cbb7d2ca213099564a59706f08940f3140cd0782 digest=5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+      "at": "2026-12-13T02:48:13.458Z",
+      "seq": 10,
+      "phaseSeq": -1,
+      "strategy": "whale-transfer"
+    },
+    {
+      "kind": "deal",
+      "phase": "setup",
+      "detail": "deal 12000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e963130cbb7d2ca213099564a59706f08940f3140cd0782 digest=Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg",
+      "at": "2026-12-13T02:48:15.550Z",
+      "seq": 14,
+      "phaseSeq": -1,
+      "strategy": "whale-transfer"
+    },
+    {
+      "kind": "snapshot",
+      "phase": "exploit",
+      "detail": "snapshot snap-1797130132688-67ee5807",
+      "at": "2026-12-13T02:48:52.773Z",
+      "seq": 21,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "validator-read",
+      "phase": "exploit",
+      "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+      "at": "2026-12-13T02:49:01.059Z",
+      "seq": 24,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "revert",
+      "phase": "exploit",
+      "detail": "revert snap-1797130132688-67ee5807",
+      "at": "2026-12-13T02:49:09.716Z",
+      "seq": 26,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "snapshot",
+      "phase": "exploit",
+      "detail": "snapshot snap-1797130158316-39a54a30",
+      "at": "2026-12-13T02:49:18.357Z",
+      "seq": 28,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "validator-read",
+      "phase": "exploit",
+      "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+      "at": "2026-12-13T02:49:29.504Z",
+      "seq": 31,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "revert",
+      "phase": "exploit",
+      "detail": "revert snap-1797130158316-39a54a30",
+      "at": "2026-12-13T02:49:42.271Z",
+      "seq": 33,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "snapshot",
+      "phase": "exploit",
+      "detail": "snapshot snap-1797130189136-e2c32409",
+      "at": "2026-12-13T02:49:49.195Z",
+      "seq": 35,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "validator-read",
+      "phase": "exploit",
+      "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+      "at": "2026-12-13T02:49:55.899Z",
+      "seq": 38,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "validator-read",
+      "phase": "exploit",
+      "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+      "at": "2026-12-13T02:50:11.598Z",
+      "seq": 41,
+      "phaseSeq": 16
+    },
+    {
+      "kind": "validator-read",
+      "phase": "exploit",
+      "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+      "at": "2026-12-13T02:50:17.918Z",
+      "seq": 44,
+      "phaseSeq": 16
+    }
+  ],
+  "stamp": {
+    "color": "YELLOW",
+    "reasons": [
+      "setup-phase deal — setup deal was a real whale-funded transfer (funds real, sender consent manufactured by impersonation) — amounts may differ from what an attacker can obtain (deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde9d7...) (×4)",
+      "exploit-phase validator-read — validator/system state read inside exploit — canonical protocols pass 0x5 permissionlessly, but fork validator set is fictional so staking rates/rewards/amounts may differ; re-pin + rerun (validator-read: execute touches input object 0x5 (SuiSystemState)) (×5)",
+      "unrecognised setup-phase journal kind \"seed-check\" — starting state may differ from mainnet (seed-check: 1 seeded address(es) enumerated non-empty)",
+      "pin freshness was not supplied — cannot verify the pin is fresh; re-pin + rerun"
+    ],
+    "summary": "mainnet fork — real path, but setup cheatcodes/stale pin/validator-system read — amounts/timing may differ; re-pin + rerun; phase provenance: 1 transition(s), 0 flip-flop(s); setup-dependent evidence: 5 setup cheatcode(s), 4 setup execution(s) (separated from exploit evidence)",
+    "network": "mainnet",
+    "counts": {
+      "setupCheatcodes": 5,
+      "exploitSteps": 12,
+      "exploitDigests": [
+        "9gQZGD5mgd2mdkH9ooBn4zpdboAkqpb6Uok2PSutHKCk",
+        "4rZeKTsMTP3hNt6DQ5qyMtKJMDFygcg9GMAsvgB4X2ST",
+        "BnJM5MkKETfr82Fxgf2GnuuePE7vHYDGEyVDhYR7Uu2Y",
+        "AQPqzHTXqL2UcduNTA5ijrE2M79BJzmVvouVDfznYidC",
+        "84CJz6s8xtw7vNdjUbEpEquNk9SKAu8R7Nggn9VoSXEi",
+        "5CyGA5RHFgQP513S9eJWkEP6zNAzrk2k9ARPH51T5hCw",
+        "6DzTdHzJZb3czFZcpVF1nBpVYtwg7azYcMrReHkQJzhG"
+      ],
+      "phaseTransitions": 1,
+      "phaseFlipFlops": 0,
+      "setupExecutions": 4,
+      "setupDependentActions": 18,
+      "privilegedActions": 24
+    },
+    "phaseProvenance": {
+      "transitions": [
+        {
+          "from": "setup",
+          "to": "exploit",
+          "seq": 16,
+          "at": "2026-12-13T02:48:15.554Z"
+        }
+      ],
+      "transitionCount": 1,
+      "flipFlopCount": 0,
+      "exploitTransitionCorroborated": true,
+      "setupDependent": {
+        "cheatcodes": 5,
+        "executions": 4,
+        "actions": [
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "taint",
+            "seq": 3,
+            "digest": "FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+            "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde9d7...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "taint",
+            "seq": 7,
+            "digest": "4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+            "detail": "deal 15000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "taint",
+            "seq": 10,
+            "digest": "5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+            "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e963130cb...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "taint",
+            "seq": 14,
+            "digest": "Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg",
+            "detail": "deal 12000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e96313...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "impersonate",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 2,
+            "digest": "FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+            "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 4,
+            "digest": "FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+            "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde9d7...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 5,
+            "digest": null,
+            "detail": "ephemeral 0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 funded from whale 0x3da9008becbe94a0e1e2...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "impersonate",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 6,
+            "digest": "4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+            "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 8,
+            "digest": "4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+            "detail": "deal 15000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "impersonate",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 9,
+            "digest": "5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+            "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 11,
+            "digest": "5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+            "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e963130cb...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 12,
+            "digest": null,
+            "detail": "ephemeral 0xfbb1d3bd2db0dea20e963130cbb7d2ca213099564a59706f08940f3140cd0782 funded from whale 0x3da9008becbe94a0e1e2...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "impersonate",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 13,
+            "digest": "Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg",
+            "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+            "grade": "setup-yellow"
+          },
+          {
+            "kind": "deal",
+            "phase": "setup",
+            "timelinePhase": "setup",
+            "source": "journal",
+            "seq": 15,
+            "digest": "Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg",
+            "detail": "deal 12000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e96313...",
+            "grade": "setup-yellow"
+          }
+        ],
+        "executionDigests": [
+          "FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+          "4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+          "5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+          "Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg"
+        ]
+      },
+      "privilegedActions": [
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "taint",
+          "seq": 3,
+          "digest": "FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+          "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde9d7...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "taint",
+          "seq": 7,
+          "digest": "4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+          "detail": "deal 15000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "taint",
+          "seq": 10,
+          "digest": "5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+          "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e963130cb...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "taint",
+          "seq": 14,
+          "digest": "Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg",
+          "detail": "deal 12000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e96313...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "taint",
+          "seq": 24,
+          "digest": null,
+          "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "taint",
+          "seq": 31,
+          "digest": null,
+          "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "taint",
+          "seq": 38,
+          "digest": null,
+          "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "taint",
+          "seq": 41,
+          "digest": null,
+          "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "taint",
+          "seq": 44,
+          "digest": null,
+          "detail": "validator-read: execute touches input object 0x5 (SuiSystemState)",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "impersonate",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 2,
+          "digest": "FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+          "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 4,
+          "digest": "FTh8sH2355cCyWr9HY8PR25xsTvmfGEQQwso91jB6z3x",
+          "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde9d7...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 5,
+          "digest": null,
+          "detail": "ephemeral 0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 funded from whale 0x3da9008becbe94a0e1e2...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "impersonate",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 6,
+          "digest": "4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+          "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 8,
+          "digest": "4p6Y8zBMtutToEPFU59mfC5DMbeEvkW9N1iPDy87pk2M",
+          "detail": "deal 15000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0x31024fe3fe6cd2eb4dd7fde...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "impersonate",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 9,
+          "digest": "5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+          "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 11,
+          "digest": "5f6Ju9VysAjPMdA7L77BngNVsVRNgCExPHv2EA7ozxFd",
+          "detail": "deal 10000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e963130cb...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 12,
+          "digest": null,
+          "detail": "ephemeral 0xfbb1d3bd2db0dea20e963130cbb7d2ca213099564a59706f08940f3140cd0782 funded from whale 0x3da9008becbe94a0e1e2...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "impersonate",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 13,
+          "digest": "Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg",
+          "detail": "sender=0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 impersonated=true tier=asserted-sender-impe...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "deal",
+          "phase": "setup",
+          "timelinePhase": "setup",
+          "source": "journal",
+          "seq": 15,
+          "digest": "Bsm1fcYfVNhbsgJVZGrVMVpSrzMbAZpFxXbiDGAXADpg",
+          "detail": "deal 12000000000 MIST 0x3da9008becbe94a0e1e2971066bbb112c056ae0d48024a6be1f93340d68c0494 -> 0xfbb1d3bd2db0dea20e96313...",
+          "grade": "setup-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "journal",
+          "seq": 25,
+          "digest": "BnJM5MkKETfr82Fxgf2GnuuePE7vHYDGEyVDhYR7Uu2Y",
+          "detail": "sender=0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 impersonated=false tier=permissionless-entr...",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "journal",
+          "seq": 32,
+          "digest": "AQPqzHTXqL2UcduNTA5ijrE2M79BJzmVvouVDfznYidC",
+          "detail": "sender=0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 impersonated=false tier=permissionless-entr...",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "journal",
+          "seq": 39,
+          "digest": "84CJz6s8xtw7vNdjUbEpEquNk9SKAu8R7Nggn9VoSXEi",
+          "detail": "sender=0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 impersonated=false tier=permissionless-entr...",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "journal",
+          "seq": 42,
+          "digest": "5CyGA5RHFgQP513S9eJWkEP6zNAzrk2k9ARPH51T5hCw",
+          "detail": "sender=0xfbb1d3bd2db0dea20e963130cbb7d2ca213099564a59706f08940f3140cd0782 impersonated=false tier=fresh-attacker-cont...",
+          "grade": "exploit-yellow"
+        },
+        {
+          "kind": "validator-read",
+          "phase": "exploit",
+          "timelinePhase": "exploit",
+          "source": "journal",
+          "seq": 45,
+          "digest": "6DzTdHzJZb3czFZcpVF1nBpVYtwg7azYcMrReHkQJzhG",
+          "detail": "sender=0x31024fe3fe6cd2eb4dd7fde9d7fd1610afef3cd5eb129987e05b84389c3b9916 impersonated=false tier=permissionless-entr...",
+          "grade": "exploit-yellow"
+        }
+      ]
+    },
+    "executionTiers": {
+      "exploit": {
+        "asserted-sender-impersonation": 0,
+        "fresh-attacker-controlled": 1,
+        "permissionless-entry": 6,
+        "real-signed-tx": 0,
+        "unrecorded-legacy": 0
+      },
+      "setup": {
+        "asserted-sender-impersonation": 4,
+        "fresh-attacker-controlled": 0,
+        "permissionless-entry": 0,
+        "real-signed-tx": 0,
+        "unrecorded-legacy": 0
+      },
+      "highestExploitTier": "permissionless-entry",
+      "greenEligibleExploitSteps": 7,
+      "assertedExploitSteps": 0
+    }
+  }
+}

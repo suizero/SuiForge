@@ -169,6 +169,22 @@ export {
 };
 export type { BinarySource, ForkStatus, ResolvedBinary } from '../engine/index.js';
 export { EngineTrustError } from '../engine/index.js';
+import {
+  checkPinFreshness,
+  formatPinAge,
+  PinAgedOutError,
+  PIN_AGE_WARN_MS,
+  type PinFreshness,
+} from './pin-freshness.js';
+export {
+  checkPinFreshness,
+  formatPinAge,
+  PinAgedOutError,
+  ADDRESS_ENUMERATION_WINDOW_MS,
+  PIN_AGE_WARN_MS,
+  type PinConsistentRange,
+  type PinFreshness,
+} from './pin-freshness.js';
 
 export type Phase = 'setup' | 'exploit';
 
@@ -328,6 +344,23 @@ export interface CreateForkOptions {
    * fork.checkSeededAddresses(); boot-time state cannot be proven.
    */
   strictSeeds?: boolean;
+  /**
+   * Pin-freshness preflight (owned mode, explicit checkpoint +
+   * seedAddresses): probe upstream address enumeration at the pin
+   * before boot. Address seeding silently seeds EMPTY once the pin
+   * ages out of the upstream consistent range (measured ~1 h on
+   * public mainnet GraphQL, 2026-12-13 — far inside the 24 h
+   * stale-pin stamp budget). A positively aged-out pin refuses the
+   * boot with PinAgedOutError naming the remedy; an unreachable
+   * probe warns and proceeds (freshness unverified). Set false to
+   * skip the probe (offline/archive upstream).
+   */
+  pinPreflight?: boolean;
+  /** Proceed even when the preflight proves the pin aged out of the
+   *  public consistent range (archive upstream covering the pin). */
+  allowAgedPin?: boolean;
+  /** Inject fetch for the pin preflight (tests / archive endpoint). */
+  pinPreflightFetchFn?: typeof fetch;
   binaryPath?: string;
   /**
    * Provenance of binaryPath. Ambient sources are digest-checked before
@@ -1234,7 +1267,11 @@ export async function selectCoinObjects(
   }
   // STATE_COMPLETENESS: owned-object enumeration of an unseeded
   // address is partial (local writes only) even when non-empty.
-  opts?.fork?.noteOwnedObjectsRead?.(owner, coins.length);
+  // Passing the fork itself (the instrumented-read form, since
+  // fork.client is private) must track exactly like opts.fork —
+  // Wave 12 Track E: acceptance proofs migrated to
+  // selectCoinObjects(fork, ...) would otherwise read untracked.
+  (opts?.fork ?? forkOrClient)?.noteOwnedObjectsRead?.(owner, coins.length);
   coins.sort((a, b) =>
     a.balance === b.balance
       ? a.objectId.localeCompare(b.objectId)
@@ -3084,6 +3121,13 @@ export class Fork {
   private lastResolved: ResolvedBinary | null = null;
   private closed = false;
   #seedVerification: SeedAddressCheck[] | null = null;
+  /** Known pin provenance (preflight and/or boot status), for
+   *  seed-check failure wording. Null = pin age unknown. */
+  #pinInfo: {
+    checkpoint: number;
+    checkpointTimestampMs: number | null;
+    consistentRange?: PinFreshness['consistentRange'];
+  } | null = null;
   // STATE_COMPLETENESS tracking (SFR-05/06). #manifestKnown false =
   // attach/unknown: reads are counted as seed-status-unknown, never
   // assumed seeded. Known-seeded sets also collect whale/treasuryCap,
@@ -4262,6 +4306,43 @@ export class Fork {
     }
   }
 
+  /** Known pin provenance (null = unknown): checkpoint, its own
+   *  timestamp, and the preflight consistent-range verdict when run. */
+  get pinInfo(): Readonly<{
+    checkpoint: number;
+    checkpointTimestampMs: number | null;
+    consistentRange?: PinFreshness['consistentRange'];
+  }> | null {
+    return this.#pinInfo ? Object.freeze({ ...this.#pinInfo }) : null;
+  }
+
+  /** Record pin provenance (createFork preflight/boot; attach callers
+   *  who know the running fork's pin). Disclosure only. */
+  notePinInfo(info: {
+    checkpoint: number;
+    checkpointTimestampMs?: number | null;
+    consistentRange?: PinFreshness['consistentRange'];
+  }): void {
+    if (!Number.isSafeInteger(info.checkpoint) || info.checkpoint <= 0) return;
+    this.#pinInfo = {
+      checkpoint: info.checkpoint,
+      checkpointTimestampMs:
+        typeof info.checkpointTimestampMs === 'number' &&
+        Number.isFinite(info.checkpointTimestampMs) &&
+        info.checkpointTimestampMs > 0
+          ? info.checkpointTimestampMs
+          : (this.#pinInfo?.checkpoint === info.checkpoint
+              ? this.#pinInfo.checkpointTimestampMs
+              : null),
+      ...(info.consistentRange !== undefined
+        ? { consistentRange: info.consistentRange }
+        : this.#pinInfo?.checkpoint === info.checkpoint &&
+            this.#pinInfo.consistentRange !== undefined
+          ? { consistentRange: this.#pinInfo.consistentRange }
+          : {}),
+    };
+  }
+
   /** Last seeded-address enumeration outcome (null = never checked). */
   get seedVerification(): readonly SeedAddressCheck[] | null {
     return this.#seedVerification
@@ -4543,13 +4624,34 @@ export class Fork {
     this.#seedVerification = checks;
     for (const c of checks) this.#knownSeededAddresses.add(c.address);
     const bad = checks.filter((c) => c.empty || c.unverifiable);
+    // Name the pin and its age when known: an EMPTY seeded address at
+    // an hours-old pin is the measured pin-ageing failure (address
+    // enumeration consistent range ~1 h on public GraphQL,
+    // 2026-12-13), and the remedy is re-pin / seed object IDs.
+    const pin = this.#pinInfo;
+    const pinAgeMs =
+      pin?.checkpointTimestampMs != null
+        ? Math.max(0, Date.now() - pin.checkpointTimestampMs)
+        : null;
+    const pinNote = pin
+      ? `pin checkpoint ${pin.checkpoint}` +
+        (pinAgeMs !== null ? ` is ${formatPinAge(pinAgeMs)} old` : '') +
+        (pin.consistentRange === 'out'
+          ? ' and preflight proved it outside the address-enumeration consistent range'
+          : '') +
+        '; '
+      : '';
     for (const c of bad) {
       const detail =
         `seed-check: seeded address ${c.address} enumerates ` +
         (c.unverifiable ? `UNVERIFIABLE (${c.error ?? 'no enumeration API'})` : 'EMPTY (no owned objects, no balances)') +
-        ' — the pin may have aged out of the archive consistent range, ' +
-        'the address may be wrong/unseeded, or it may legitimately hold ' +
-        'nothing; seed-bounded reads of it prove nothing';
+        ` — ${pinNote}the pin may have aged out of the upstream ` +
+        'consistent range for address enumeration (measured ~1 h on ' +
+        'public GraphQL 2026-12-13; checkpoint/object-by-id reads ' +
+        'survive far longer), the address may be wrong/unseeded, or ' +
+        'it may legitimately hold nothing; seed-bounded reads of it ' +
+        'prove nothing. Remedy: re-pin to a recent checkpoint or ' +
+        'seed specific object IDs (seedObjects) instead of addresses';
       this.logJournal('seed-check', detail);
       process.stderr.write(`WARNING: ${detail}\n`);
     }
@@ -5263,6 +5365,46 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     return fork;
   }
 
+  // Pin-freshness preflight (Wave 12 Track E): with an explicit pin
+  // and address seeds, probe the exact surface that expires —
+  // address enumeration at the pin — before booting. A positively
+  // aged-out pin refuses here with the remedy instead of booting a
+  // fork whose seeded addresses silently enumerate empty. An
+  // unreachable/inconclusive probe warns and proceeds.
+  let pinFreshness: PinFreshness | null = null;
+  if (
+    opts.checkpoint !== undefined &&
+    (opts.seedAddresses?.length ?? 0) > 0 &&
+    opts.pinPreflight !== false &&
+    opts.start !== false
+  ) {
+    pinFreshness = await checkPinFreshness(opts.checkpoint, {
+      network,
+      probeAddress: (opts.seedAddresses as string[])[0],
+      fetchFn: opts.pinPreflightFetchFn,
+    });
+    if (pinFreshness.consistentRange === 'out' && opts.allowAgedPin !== true) {
+      throw new PinAgedOutError(pinFreshness);
+    }
+    if (
+      pinFreshness.consistentRange === 'unknown' ||
+      (pinFreshness.ageMs !== null && pinFreshness.ageMs > PIN_AGE_WARN_MS)
+    ) {
+      process.stderr.write(
+        `WARNING: pin-freshness: checkpoint ${pinFreshness.checkpoint}` +
+          (pinFreshness.ageMs !== null
+            ? ` is ${formatPinAge(pinFreshness.ageMs)} old`
+            : '') +
+          `; address-enumeration consistent range: ${pinFreshness.consistentRange}` +
+          (pinFreshness.detail ? ` (${pinFreshness.detail})` : '') +
+          ' — address seeding expires ~1 h after the pin on public ' +
+          'infrastructure (measured 2026-12-13); if seeded addresses ' +
+          'enumerate EMPTY, re-pin to a recent checkpoint or seed ' +
+          'object IDs (seedObjects)\n',
+      );
+    }
+  }
+
   const engine = new Engine({
     network,
     checkpoint: opts.checkpoint,
@@ -5291,8 +5433,19 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
     binarySource: opts.binarySource,
     binarySha256: opts.binarySha256,
   });
+  if (pinFreshness) {
+    fork.notePinInfo({
+      checkpoint: pinFreshness.checkpoint,
+      checkpointTimestampMs: pinFreshness.checkpointTimestampMs,
+      consistentRange: pinFreshness.consistentRange,
+    });
+  }
   if (opts.start !== false) {
     const status = await engine.start();
+    fork.notePinInfo({
+      checkpoint: status.forkedAtCheckpoint,
+      checkpointTimestampMs: status.timestampMs > 0 ? status.timestampMs : null,
+    });
     if (status.resumed === true) fork.markSeedManifestUnknown();
     // Seed integrity (Wave 9): the manifest is a claim, not proof.
     // Every seeded object must actually be present in fork state with

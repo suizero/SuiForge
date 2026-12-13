@@ -1,0 +1,87 @@
+{
+ "note": "Trimmed extract of live lending-market object read (full 452KB dump not committed). By SuiZero.",
+ "reserves": [
+  {
+   "id": "0x321d5e28d3a570882331b5f76b3bc9fd2650414d2264b8115606482e1fb76e97",
+   "array_index": "0",
+   "coin_type": "0000000000000000000000000000000000000000000000000000000000000002::sui::SUI",
+   "available_amount": "20976258298220441",
+   "ctoken_supply": "46102187079232860",
+   "borrowed_amount": {
+    "value": "27565696410820044690265245389952589"
+   },
+   "config": {
+    "element": {
+     "open_ltv_pct": 70,
+     "close_ltv_pct": 75,
+     "max_close_ltv_pct": 75,
+     "borrow_weight_bps": "10000",
+     "deposit_limit": "100000000000000000",
+     "borrow_limit": "80000000000000000",
+     "liquidation_bonus_bps": "300",
+     "max_liquidation_bonus_bps": "300",
+     "deposit_limit_usd": "600000000",
+     "borrow_limit_usd": "190000000",
+     "interest_rate_utils": "AEtVZA==",
+     "interest_rate_aprs": [
+      "100",
+      "300",
+      "1800",
+      "30000"
+     ],
+     "borrow_fee_bps": "1",
+     "spread_fee_bps": "2000",
+     "protocol_liquidation_fee_bps": "399",
+     "isolated": false,
+     "open_attributed_borrow_limit_usd": "1000000000",
+     "close_attributed_borrow_limit_usd": "1000000000",
+     "additional_fields": {
+      "id": "0x168aac9ca1b31249cf57529fdbf4f7e4e28d34f12fcc7bed91e0f33b6c0c1533",
+      "size": "0"
+     }
+    }
+   }
+  },
+  {
+   "id": "0xd388bc079ea1f647f519fce10bcf72f028fad967b440371ebe0a554eae1c2c15",
+   "array_index": "7",
+   "coin_type": "dba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC",
+   "available_amount": "12438638867561",
+   "ctoken_supply": "27203934344469",
+   "borrowed_amount": {
+    "value": "18247970693340162701163641054709"
+   },
+   "config": {
+    "element": {
+     "open_ltv_pct": 77,
+     "close_ltv_pct": 80,
+     "max_close_ltv_pct": 80,
+     "borrow_weight_bps": "10000",
+     "deposit_limit": "110000000000000",
+     "borrow_limit": "85000000000000",
+     "liquidation_bonus_bps": "300",
+     "max_liquidation_bonus_bps": "300",
+     "deposit_limit_usd": "111000000",
+     "borrow_limit_usd": "86000000",
+     "interest_rate_utils": "AF1hZA==",
+     "interest_rate_aprs": [
+      "400",
+      "700",
+      "1500",
+      "15000"
+     ],
+     "borrow_fee_bps": "0",
+     "spread_fee_bps": "2000",
+     "protocol_liquidation_fee_bps": "299",
+     "isolated": false,
+     "open_attributed_borrow_limit_usd": "0",
+     "close_attributed_borrow_limit_usd": "0",
+     "additional_fields": {
+      "id": "0x4f9ae73ea6bad4326784e6032d6acf498899dd2539b930deee3ce553993ecf59",
+      "size": "0"
+     }
+    }
+   }
+  }
+ ]
+}

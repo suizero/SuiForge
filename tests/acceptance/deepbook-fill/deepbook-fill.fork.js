@@ -94,7 +94,7 @@ async function createBm(actor, deposits) {
 // Split `amount` from the actor's largest coin object of coinType (via fork client).
 let forkRef;
 async function pickCoin(actor, coinType, amount, tx) {
-  const coins = await selectCoinObjects(forkRef.client, actor.address, coinType);
+  const coins = await selectCoinObjects(forkRef, actor.address, coinType);  // instrumented read (fork.client is private)
   console.log('wallet coins', coinType, J(coins.map((c) => ({ id: c.objectId ?? c.id, balance: c.balance }))));
   const big = coins[0];
   const [coin] = tx.splitCoins(tx.object(big.objectId ?? big.id), [amount]);

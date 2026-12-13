@@ -63,7 +63,7 @@ export default async (fork, t) => {
       console.log(`verify ${name} FAILED:`, String(e).slice(0, 400));
     }
   }
-  const poolFetch = await fetchObjects(fork.client, [POOL_SUI]).catch((e) => String(e));
+  const poolFetch = await fetchObjects(fork, [POOL_SUI]).catch((e) => String(e));  // instrumented read (fork.client is private)
   console.log('pool fetchObjects:', JSON.stringify(poolFetch, (k, v) =>
     v instanceof Map ? `Map(${v.size})` : typeof v === 'bigint' ? String(v) : v).slice(0, 600));
 

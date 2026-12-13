@@ -110,7 +110,7 @@ export default async (fork, t) => {
   t.assert(sui1 === sui0 + suiDepDelta, 'SUI balance exact after deposit');
 
   // ---- 2. Withdraw all sSUI: burn_s_coin -> MarketCoin, redeem -> SUI ----
-  const sCoins = await selectCoinObjects(fork.client, user.address, SSUI);
+  const sCoins = await selectCoinObjects(fork, user.address, SSUI);  // instrumented read (fork.client is private)
   console.log('sSUI coin objects', JSON.stringify(sCoins, (k, v) => (typeof v === 'bigint' ? String(v) : v)).slice(0, 500));
   t.assert(sCoins.length >= 1, 'sSUI coin object enumerable');
   const wd = new Transaction();

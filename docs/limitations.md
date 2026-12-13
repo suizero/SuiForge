@@ -404,13 +404,20 @@ and must never be quoted as mainnet identifiers.
 
 ## 17. Retention window; no archive knob
 
-Reproducibility depends on upstream checkpoint retention — roughly
-2–5 epochs on standard infrastructure. There is **no archive or
-custom upstream endpoint configuration knob** today: once a pin ages
-out of retention it is unforkable, and that is currently unactionable
-from SuiForge. Pin recently, re-pin before filing; a stale pin
-(> 24 h) stamps YELLOW at both CLI and report sites. Address seeding
-at old pins can silently return empty for the same reason (measured).
+Reproducibility depends on upstream retention, and the binding
+constraint is address enumeration, not the checkpoint itself:
+measured 2026-12-13 on public mainnet GraphQL, checkpoint/object-by-id
+reads at a ~20 h-old pin still worked while address balance/objects
+at the pin failed "outside consistent range", with the boundary
+~1.0–1.1 h old — not 2–5 epochs. Address seeding at a pin only hours
+old therefore seeds EMPTY (measured 2026-12-12 at 6.67 h pin age,
+same epoch). There is **no archive or custom upstream endpoint
+configuration knob** today. `createFork` preflights an explicit pin
++ `seedAddresses` and refuses an aged-out pin with the remedy
+(re-pin recent, or seed object IDs); a stale pin (> 24 h) still
+stamps YELLOW at both CLI and report sites — that budget is a
+freshness rule, not a seeding guarantee. Pin recently, re-pin
+before filing.
 
 ## 18. Protocol-version ceiling
 

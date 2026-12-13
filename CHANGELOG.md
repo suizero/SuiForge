@@ -4,6 +4,45 @@ All notable changes to SuiForge are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+By SuiZero.
+
+### Fixed
+- Pin-ageing fence: address seeding silently seeded EMPTY at pins
+  only hours old. Root cause measured 2026-12-13: upstream address
+  enumeration/balance at a checkpoint leaves the consistent range
+  after ~1.0–1.1 h on public mainnet GraphQL (checkpoint and
+  object-by-id reads survive far longer) — not 2–5 epochs.
+  `createFork` now preflights an explicit pin + `seedAddresses`
+  (`checkPinFreshness`) and refuses an aged-out pin with
+  `PinAgedOutError` naming the remedy (re-pin recent or seed object
+  IDs; `allowAgedPin` / `pinPreflight: false` for archive
+  upstreams); seed-check failures name pin checkpoint + age.
+- Stamp: `seed-check` / `unseeded-read` / `dynamic-field-limit`
+  journal kinds are recognised — a successful seed-check is neutral
+  (no more "unrecognised setup-phase journal kind seed-check" on
+  clean runs), EMPTY/UNVERIFIABLE seed-checks and completeness
+  disclosures cap YELLOW in any phase instead of grading as unknown
+  kinds (exploit RED for a mere read).
+- Acceptance proofs migrated off the private `fork.client` to
+  instrumented reads (`selectCoinObjects(fork, …)`,
+  `fetchObjects(fork, …)`); `selectCoinObjects(fork, …)` now tracks
+  unseeded enumeration like `opts.fork` always did.
+
+- Wave 12 acceptance proofs (By SuiZero, locally forked mainnet state,
+  manufactured setup caps YELLOW / warp RED, only mainnet GREEN):
+  Navi oracle prologue + liquidation event-capture replay, Suilend
+  liquidation replay + interest/boundary, DeepBook market/DEEP-fee/
+  self-match, Aftermath LP/multi-asset/stable — see
+  tests/acceptance/README.md. Liquidation replay event identity is
+  type-sequence + balanceChanges; payload amounts quoted are mainnet
+  source-event values.
+- Known gap (documented, not fixed): SDK `createFork` does not expose
+  engine `startTimeoutMs` (180s default, engine ForkConfig only) or an
+  execute-timeout option; seeding a large bot address can time out
+  boot — seed specific object IDs (`seedObjects`) instead.
+
 ## [0.1.5] - 2026-12-12
 
 By SuiZero. Advanced exploit reproduction + security evidence,

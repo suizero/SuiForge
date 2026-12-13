@@ -41,13 +41,13 @@
  * economics. A package published here exists only on the fork; its ID,
  * versions and digests are fork-local artifacts.
  */
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { Transaction } from '@mysten/sui/transactions';
+import { runChildProcess } from '../child-process.js';
 import {
   SUI_COIN_TYPE,
   fetchBalance,
@@ -361,42 +361,42 @@ export interface SuiCompilerInfo {
  */
 export async function probeSuiCompiler(
   explicit?: string,
-  opts: FindSuiBinaryOptions & { timeoutMs?: number } = {},
+  opts: FindSuiBinaryOptions & { timeoutMs?: number; killGraceMs?: number } = {},
 ): Promise<SuiCompilerInfo | null> {
   const found = findSuiBinaryWithSource(explicit, opts);
   if (!found) return null;
   const timeoutMs = opts.timeoutMs ?? 5_000;
-  const run = await new Promise<{
-    ok: boolean;
-    output: string;
-    error?: string;
-  }>((resolvePromise) => {
-    const child = execFile(
-      found.path,
-      ['--version'],
-      { timeout: timeoutMs, maxBuffer: 1024 * 1024 },
-      (err, stdout, stderr) => {
-        const output = `${stdout ?? ''}${stderr ? `\n${stderr}` : ''}`.trim();
-        if (err) {
-          const e = err as NodeJS.ErrnoException & {
-            killed?: boolean;
-            signal?: string;
-          };
-          const why = e.killed
-            ? `timed out after ${timeoutMs}ms`
-            : e.signal
-              ? `killed by signal ${e.signal}`
-              : typeof e.code === 'number'
-                ? `exited with code ${e.code}`
-                : (e.code ?? e.message);
-          resolvePromise({ ok: false, output, error: String(why) });
-        } else {
-          resolvePromise({ ok: true, output });
-        }
-      },
-    );
-    child.stdin?.end(); // EOF: never block on an interactive prompt
-  });
+  // Escalating kill on timeout (SIGTERM -> SIGKILL -> await close):
+  // a SIGTERM-ignoring compiler must not keep running after the probe
+  // reports it timed out.
+  const run = await runChildProcess(found.path, ['--version'], {
+    timeoutMs,
+    maxBuffer: 1024 * 1024,
+    killGraceMs: opts.killGraceMs,
+  }).then(
+    ({ stdout, stderr }) => ({
+      ok: true,
+      output: `${stdout ?? ''}${stderr ? `\n${stderr}` : ''}`.trim(),
+      error: undefined as string | undefined,
+    }),
+    (err: unknown) => {
+      const e = err as NodeJS.ErrnoException & {
+        killed?: boolean;
+        signal?: string;
+        stdout?: string;
+        stderr?: string;
+      };
+      const output = `${e.stdout ?? ''}${e.stderr ? `\n${e.stderr}` : ''}`.trim();
+      const why = e.killed
+        ? `timed out after ${timeoutMs}ms`
+        : e.signal
+          ? `killed by signal ${e.signal}`
+          : typeof e.code === 'number'
+            ? `exited with code ${e.code}`
+            : (e.code ?? e.message);
+      return { ok: false, output, error: String(why) };
+    },
+  );
   const first = run.output.split('\n')[0]?.trim() ?? '';
   const raw = first ? (first.length > 200 ? `${first.slice(0, 200)}…` : first) : null;
   if (!run.ok) {
@@ -437,24 +437,12 @@ function runCompiler(
   args: string[],
   timeoutMs: number,
 ): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolvePromise, reject) => {
-    const child = execFile(
-      suiBin,
-      args,
-{ timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 },
-      (err: any, stdout: string, stderr: string) => {
-        if (err) {
-          err.stdout = stdout;
-          err.stderr = stderr;
-          reject(err);
-        } else {
-          resolvePromise({ stdout, stderr });
-        }
-      },
-    );
-    // Stdin EOF: the CLI must never block on an interactive prompt
-    // (first run asks to create a sui config/keypair).
-    child.stdin?.end();
+  // argv-only; timeout escalates SIGTERM -> SIGKILL and awaits close
+  // before rejecting, so a timed-out compiler is not still writing
+  // build artifacts when the caller retries.
+  return runChildProcess(suiBin, args, {
+    timeoutMs,
+    maxBuffer: 64 * 1024 * 1024,
   });
 }
 

@@ -45,6 +45,7 @@ export interface ForkStatus {
   timestampMs: number;
   forkedAtCheckpoint: number;
   rpcUrl: string;
+  network?: string;
   pid?: number;
   resumed?: boolean;
 }
@@ -172,7 +173,10 @@ export interface StateCompleteness {
   seedObjects: string[] | null;
   seededAddressesEnumeratedNonEmpty: boolean | null;
   seededObjectsVerified: boolean | null;
-  seedVerification: { address: string; empty: boolean; unverifiable: boolean }[] | null;
+  seedVerification: { address: string; empty: boolean; unverifiable: boolean; countVerified?: boolean }[] | null;
+  enumerationCountVerified?: boolean;
+  dynamicFieldEmptySeededParents?: string[];
+  caveats?: string[];
   unseededReads: { kind: string; address?: string; objectId?: string; seedStatus: 'unseeded' | 'unknown'; detail: string; at: string; count: number }[];
   dynamicFieldLimits: { kind: string; parentId?: string; detail: string; at: string; count: number }[];
   unknownSeedStatusReads: { kind: string; address?: string; objectId?: string; count: number }[];
@@ -187,12 +191,16 @@ export interface ForkHandle {
   journal: readonly JournalEntry[];
   /** Latched true if a custom RPC client was injected/assigned. */
   customClientUsed?: boolean;
-  seedVerification?: readonly { address: string; empty: boolean; unverifiable: boolean }[] | null;
+  seedVerification?: readonly { address: string; empty: boolean; unverifiable: boolean; objects?: number | null; balances?: number | null; error?: string; countVerified?: boolean }[] | null;
   /** STATE_COMPLETENESS snapshot (SFR-05/06); see report RunRecord. */
   stateCompleteness?: StateCompleteness;
   declareSeedManifest?(manifest: { seedAddresses?: readonly string[]; seedObjects?: readonly string[] }): void;
+  noteSeedVerification?(checks: readonly { address: string; empty: boolean; unverifiable: boolean; objects?: number | null; balances?: number | null; error?: string; countVerified?: boolean }[]): void;
+  notePinInfo?(info: { checkpoint: number; checkpointTimestampMs?: number | null; consistentRange?: 'in' | 'out' | 'unknown'; allowAgedPin?: boolean }): void;
+  pinInfo?: { checkpoint: number; consistentRange?: string; allowAgedPin?: boolean } | null;
   status(): Promise<ForkStatus>;
   verifySeedObjects(seedObjects: readonly string[]): Promise<unknown>;
+  checkSeededAddresses?(seedAddresses: readonly string[], opts?: { strict?: boolean }): Promise<readonly { address: string; empty: boolean; unverifiable: boolean }[]>;
   close(): Promise<void>;
   [key: string]: unknown;
 }
@@ -209,11 +217,23 @@ export interface SdkModule {
     binarySource?: BinarySource;
     binarySha256?: string;
     rpcUrl?: string;
+    attachIdentityVerified?: boolean;
     whale?: string;
     start?: boolean;
     startTimeoutMs?: number;
     executeTimeoutMs?: number;
   }): Promise<ForkHandle>;
+  checkPinFreshness?(checkpoint: number, opts?: {
+    network?: string;
+    probeAddresses?: readonly string[];
+    graphqlUrl?: string;
+  }): Promise<{
+    consistentRange: 'in' | 'out' | 'unknown';
+    detail: string | null;
+    checkpointTimestampMs: number | null;
+    ageMs: number | null;
+    endpointAsserted?: boolean;
+  }>;
 }
 
 export interface TestProvenance {

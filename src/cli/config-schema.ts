@@ -264,7 +264,9 @@ export function validateConfig(cfg: unknown): ValidationResult {
   const raw = cfg as Record<string, unknown>;
   const fields = new Map<keyof SuiForgeConfig, unknown>();
   for (const key of Object.keys(raw)) {
-    const configKey = ALIASES[key];
+    // hasOwn: '__proto__'/'constructor'/'toString' must be unknown keys,
+    // not Object.prototype lookups that silently defeat strictness.
+    const configKey = Object.hasOwn(ALIASES, key) ? ALIASES[key] : undefined;
     if (configKey === undefined) {
       errors.push(
         `unknown key "${key}" (known: network, checkpoint, port, ` +
@@ -419,6 +421,22 @@ export function validateConfig(cfg: unknown): ValidationResult {
         `${id} is in both seed_addresses and seed_objects; one listing is enough`,
       );
     }
+  }
+  // Seed-guard thresholds (engine/seed-guard.ts), enforced here so
+  // doctor/boot refuse an oversized manifest as a config error instead
+  // of an opaque engine argv/spawn failure minutes later.
+  const totalSeeds = seedAddresses.size + seedObjects.size;
+  if (totalSeeds > 10_000) {
+    errors.push(
+      `too many seeds: ${totalSeeds} total (${seedAddresses.size} addresses + ` +
+        `${seedObjects.size} objects) exceeds the 10000 limit; seed narrower ` +
+        'or split the run',
+    );
+  } else if (totalSeeds > 1_000) {
+    warnings.push(
+      `large seed manifest: ${totalSeeds} total seeds exceeds 1000; ` +
+        'expect a slow fork start',
+    );
   }
   if (seedAddresses.size === 0 && seedObjects.size === 0) {
     warnings.push(

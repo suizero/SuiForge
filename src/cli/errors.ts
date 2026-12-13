@@ -505,6 +505,26 @@ export function classifyError(err: unknown, opts: ClassifyOptions = {}): Classif
       ].join('\n'),
     );
   }
+  // Ambiguous execution: the tx may have executed. Infra (3), never
+  // seed/test, and the fix must say do-not-retry — a seed-a-whale or
+  // test-fail classification invites a double-execute/double-fund.
+  if (
+    hasName('ExecuteTimeoutError') ||
+    (hasName('DealError') && f.codes.includes('execution-failed')) ||
+    safeGet(f.raw, 'executedMaybe') === true
+  ) {
+    return make(
+      'infra',
+      msg,
+      [
+        'AMBIGUOUS: the transaction may have executed — only the response',
+        'is missing. Do NOT blindly retry (double-execute / double-fund risk).',
+        'Check fork state and the run journal first (digest/effects may',
+        'already be recorded), then decide whether a retry is safe.',
+        'suiforge status',
+      ].join('\n'),
+    );
+  }
   if (hasName('DealError')) {
     // Remaining DealError code is no-viable-strategy: funding/seed scope.
     return make(
@@ -520,6 +540,14 @@ export function classifyError(err: unknown, opts: ClassifyOptions = {}): Classif
   }
   if (hasName('BalanceProxyUnavailableError')) {
     return make('infra', msg, defaultFix('infra'));
+  }
+  if (hasName('SeedGuardError')) {
+    return make(
+      'seed',
+      msg,
+      'Seed narrower — the specific addresses/objects under test — or split ' +
+        'the run, then restart with a fresh data dir.',
+    );
   }
   if (hasName('PinAgedOutError')) {
     // Pin aged out of the address-enumeration consistent range

@@ -159,6 +159,7 @@ import {
 } from '../engine/index.js';
 
 import {
+  assertGraphqlUrl,
   assertNetwork,
   FAUCET_URLS,
   defaultGasPriceForNetwork,
@@ -186,6 +187,10 @@ export {
 };
 export type { BinarySource, ForkStatus, ResolvedBinary } from '../engine/index.js';
 export { EngineTrustError } from '../engine/index.js';
+import {
+  revertFailureMessage,
+  snapshotFailureMessage,
+} from './lifecycle-messages.js';
 import {
   checkPinFreshness,
   formatPinAge,
@@ -345,6 +350,9 @@ export interface SeedAddressCheck {
   objects: number | null;
   balances: number | null;
   error?: string;
+  /** False for presence/non-empty checks: enumeration completeness
+   *  (count vs upstream at the pin) was not verified. */
+  countVerified: boolean;
 }
 
 export interface CreateForkOptions {
@@ -407,6 +415,16 @@ export interface CreateForkOptions {
   binarySha256?: string;
   /** Attach to an already-running fork. Must be loopback; refused otherwise. */
   rpcUrl?: string;
+  /**
+   * Attach only: the caller (CLI) already verified the running fork's
+   * checkpoint/network/manifest out-of-band (state.json identity).
+   * Without it, an explicitly requested checkpoint is probed against
+   * the running fork and a mismatch (or unprovable pin) refuses; an
+   * explicitly requested network is probed when status reports one
+   * and otherwise journalled as declared-unverified. Either way the
+   * journal 'attach' entry caps the stamp at YELLOW.
+   */
+  attachIdentityVerified?: boolean;
   /** Funded (seeded) address deal()/ephemeral() draw SUI coin objects from. */
   whale?: string;
   /**
@@ -1594,6 +1612,8 @@ export async function verifyObjectAtCheckpoint(
      * never be mistaken for verification of the fork's initial state.
      */
     allowArbitraryCheckpoint?: boolean;
+    /** GraphQL fetch timeout. Default 10_000. */
+    timeoutMs?: number;
   },
 ): Promise<{
   objectId: string;
@@ -1605,6 +1625,13 @@ export async function verifyObjectAtCheckpoint(
   graphqlUrl: string;
   forkVersion: string;
   forkDigest: string;
+  forkType: string | null;
+  forkOwner: string | null;
+  upstreamType: string | null;
+  upstreamOwner: string | null;
+  /** True when a non-default GraphQL endpoint supplied the upstream
+   *  answer: endpoint-asserted, not public-endpoint verified. */
+  endpointAsserted: boolean;
   /** Upstream (fork-network) object version/digest at the pin. */
   upstreamVersion: string;
   upstreamDigest: string;
@@ -1638,7 +1665,17 @@ export async function verifyObjectAtCheckpoint(
       );
     }
   }
-  const graphqlUrl = opts?.graphqlUrl ?? graphqlUrlForNetwork(network);
+  const endpoint =
+    opts?.graphqlUrl !== undefined
+      ? assertGraphqlUrl(opts.graphqlUrl, network)
+      : { url: graphqlUrlForNetwork(network), isDefaultEndpoint: true };
+  const graphqlUrl = endpoint.url;
+  const timeoutMs = opts?.timeoutMs ?? 10_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86_400_000) {
+    throw new Error(
+      `SuiForge verify: timeoutMs must be an integer 1-86400000, got ${JSON.stringify(opts?.timeoutMs)}`,
+    );
+  }
   let forkedAtCheckpoint: number | null = null;
   try {
     const status = await fork.status();
@@ -1680,11 +1717,31 @@ export async function verifyObjectAtCheckpoint(
   const res = await fetchFn(graphqlUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
-      query: `query { object(address: "${id}", atCheckpoint: ${checkpoint}) { version digest } }`,
+      query:
+        `query { object(address: "${id}", atCheckpoint: ${checkpoint}) ` +
+        '{ version digest owner { address } type { repr } } }',
     }),
   });
+  if (res && typeof res === 'object' && 'ok' in res && res.ok === false) {
+    throw new Error(
+      `SuiForge verify: ${network} GraphQL (${graphqlUrl}) HTTP ` +
+        `${typeof res.status === 'number' ? res.status : 'error'} for object ` +
+        `${id} at checkpoint ${checkpoint}; refusing to treat an error ` +
+        'response as verification',
+    );
+  }
   const body: any = await res.json();
+  const gqlErrors: unknown[] = Array.isArray(body?.errors) ? body.errors : [];
+  if (gqlErrors.length > 0) {
+    throw new Error(
+      `SuiForge verify: ${network} GraphQL (${graphqlUrl}) returned errors ` +
+        `for object ${id} at checkpoint ${checkpoint}: ` +
+        JSON.stringify(gqlErrors).slice(0, 300),
+    );
+  }
   const upstream = body?.data?.object;
   if (!upstream) {
     throw new Error(
@@ -1693,9 +1750,79 @@ export async function verifyObjectAtCheckpoint(
         JSON.stringify(body?.errors ?? body).slice(0, 300),
     );
   }
+  // Malformed upstream fields fail closed: String(undefined) matching
+  // nothing is not a verification result.
+  const upstreamVersionRaw = upstream.version;
+  const upstreamVersion =
+    typeof upstreamVersionRaw === 'number' &&
+    Number.isSafeInteger(upstreamVersionRaw) &&
+    upstreamVersionRaw >= 0
+      ? String(upstreamVersionRaw)
+      : typeof upstreamVersionRaw === 'string' &&
+          /^\d+$/.test(upstreamVersionRaw)
+        ? upstreamVersionRaw
+        : null;
+  const upstreamDigest =
+    typeof upstream.digest === 'string' &&
+    /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(upstream.digest)
+      ? upstream.digest
+      : null;
+  if (upstreamVersion === null || upstreamDigest === null) {
+    throw new Error(
+      `SuiForge verify: malformed upstream object ref from ${graphqlUrl} ` +
+        `for ${id} at checkpoint ${checkpoint}: ` +
+        `version=${JSON.stringify(upstream.version)} ` +
+        `digest=${JSON.stringify(upstream.digest)}; refusing to grade ` +
+        'a malformed response as verification',
+    );
+  }
+  const upstreamTypeRaw =
+    typeof upstream.type?.repr === 'string'
+      ? upstream.type.repr
+      : typeof upstream.type === 'string'
+        ? upstream.type
+        : null;
+  const upstreamOwnerRaw =
+    typeof upstream.owner?.address === 'string'
+      ? upstream.owner.address
+      : typeof upstream.owner === 'string'
+        ? upstream.owner
+        : upstream.owner === null
+          ? null
+          : undefined;
+  if (upstreamTypeRaw === null || upstreamOwnerRaw === undefined) {
+    throw new Error(
+      `SuiForge verify: upstream response from ${graphqlUrl} for ${id} ` +
+        'lacks owner/type; version+digest alone do not verify object ' +
+        'identity — refusing a partial verification',
+    );
+  }
+  const normAddr = (v: string | null): string | null => {
+    if (v === null) return null;
+    try {
+      return normalizeAddress(v);
+    } catch {
+      return `invalid:${v}`;
+    }
+  };
+  const forkOwner =
+    obj.owner.kind === 'address' ||
+    obj.owner.kind === 'object' ||
+    obj.owner.kind === 'consensus'
+      ? normAddr(obj.owner.address ?? null)
+      : null;
+  const upstreamOwner = normAddr(upstreamOwnerRaw);
+  const normType = (v: string | null): string | null => {
+    if (v === null) return null;
+    try {
+      return normalizeCoinType(v);
+    } catch {
+      return `invalid:${v}`;
+    }
+  };
+  const forkType = normType(obj.type ?? null);
+  const upstreamType = normType(upstreamTypeRaw);
   const forkVersion = String(obj.version);
-  const upstreamVersion = String(upstream.version);
-  const upstreamDigest = String(upstream.digest);
   return {
     objectId: id,
     checkpoint,
@@ -1704,11 +1831,21 @@ export async function verifyObjectAtCheckpoint(
     graphqlUrl,
     forkVersion,
     forkDigest: obj.digest,
+    forkType,
+    forkOwner,
+    upstreamType,
+    upstreamOwner,
+    endpointAsserted: !endpoint.isDefaultEndpoint,
     upstreamVersion,
     upstreamDigest,
     mainnetVersion: upstreamVersion,
     mainnetDigest: upstreamDigest,
-    matches: forkVersion === upstreamVersion && obj.digest === upstreamDigest,
+    matches:
+      forkVersion === upstreamVersion &&
+      obj.digest === upstreamDigest &&
+      forkType !== null &&
+      forkType === upstreamType &&
+      forkOwner === upstreamOwner,
   };
 }
 
@@ -3342,6 +3479,9 @@ export class Fork {
   private readonly binarySha256?: string;
   private lastResolved: ResolvedBinary | null = null;
   private closed = false;
+  /** Failed close() stop: close stays retryable, never latched success. */
+  #closeError: Error | null = null;
+  #closing: Promise<void> | null = null;
   #seedVerification: SeedAddressCheck[] | null = null;
   /** Known pin provenance (preflight and/or boot status), for
    *  seed-check failure wording. Null = pin age unknown. */
@@ -3349,6 +3489,7 @@ export class Fork {
     checkpoint: number;
     checkpointTimestampMs: number | null;
     consistentRange?: PinFreshness['consistentRange'];
+    allowAgedPin?: boolean;
   } | null = null;
   // STATE_COMPLETENESS tracking (SFR-05/06). #manifestKnown false =
   // attach/unknown: reads are counted as seed-status-unknown, never
@@ -3367,6 +3508,7 @@ export class Fork {
   #unknownSeedStatusReads = new Map<string, UnknownSeedStatusRead>();
   /** 08L6 latch: a provenance tracking hook failed; never clears. */
   #trackingFailures: string[] = [];
+  #dynamicFieldEmptySeededParents = new Set<string>();
 
   constructor(opts: ForkOptions) {
     // Hard safety rail first: never hold a client pointed at non-loopback.
@@ -4576,6 +4718,7 @@ export class Fork {
     checkpoint: number;
     checkpointTimestampMs: number | null;
     consistentRange?: PinFreshness['consistentRange'];
+    allowAgedPin?: boolean;
   }> | null {
     return this.#pinInfo ? Object.freeze({ ...this.#pinInfo }) : null;
   }
@@ -4586,6 +4729,7 @@ export class Fork {
     checkpoint: number;
     checkpointTimestampMs?: number | null;
     consistentRange?: PinFreshness['consistentRange'];
+    allowAgedPin?: boolean;
   }): void {
     if (!Number.isSafeInteger(info.checkpoint) || info.checkpoint <= 0) return;
     this.#pinInfo = {
@@ -4604,6 +4748,12 @@ export class Fork {
             this.#pinInfo.consistentRange !== undefined
           ? { consistentRange: this.#pinInfo.consistentRange }
           : {}),
+      ...(info.allowAgedPin !== undefined
+        ? { allowAgedPin: info.allowAgedPin }
+        : this.#pinInfo?.checkpoint === info.checkpoint &&
+            this.#pinInfo.allowAgedPin !== undefined
+          ? { allowAgedPin: this.#pinInfo.allowAgedPin }
+          : {}),
     };
   }
 
@@ -4612,6 +4762,43 @@ export class Fork {
     return this.#seedVerification
       ? Object.freeze(this.#seedVerification.map((c) => Object.freeze({ ...c })))
       : null;
+  }
+
+  /**
+   * Record a seeded-address verification performed at fresh boot by
+   * another process (CLI `start` persists it in state.json; attach
+   * carries it into the run record). Shape-validated; malformed
+   * entries are dropped, never laundered into a clean check.
+   */
+  noteSeedVerification(
+    checks: readonly {
+      address: string;
+      empty: boolean;
+      unverifiable: boolean;
+      objects?: number | null;
+      balances?: number | null;
+      error?: string;
+      countVerified?: boolean;
+    }[],
+  ): void {
+    const clean: SeedAddressCheck[] = [];
+    for (const c of checks ?? []) {
+      try {
+        clean.push({
+          address: normalizeAddress(c.address),
+          empty: c.empty === true,
+          unverifiable: c.unverifiable === true,
+          objects: typeof c.objects === 'number' ? c.objects : null,
+          balances: typeof c.balances === 'number' ? c.balances : null,
+          ...(typeof c.error === 'string' ? { error: c.error } : {}),
+          countVerified: c.countVerified === true,
+        });
+      } catch {
+        /* malformed entry dropped */
+      }
+    }
+    this.#seedVerification = clean;
+    for (const c of clean) this.#knownSeededAddresses.add(c.address);
   }
 
   /** True when strict-seeds mode is on (opts/env): balance assertions
@@ -4689,6 +4876,7 @@ export class Fork {
       dynamicFieldLimits: [...this.#dynamicFieldLimits.values()].map((w) => ({ ...w })),
       unknownSeedStatusReads: [...this.#unknownSeedStatusReads.values()].map((w) => ({ ...w })),
       trackingFailures: [...this.#trackingFailures],
+      dynamicFieldEmptySeededParents: [...this.#dynamicFieldEmptySeededParents],
     });
     return Object.freeze({
       ...snap,
@@ -4700,6 +4888,8 @@ export class Fork {
       unseededReads: Object.freeze(snap.unseededReads.map((w) => Object.freeze({ ...w }))) as UnseededReadWarning[],
       dynamicFieldLimits: Object.freeze(snap.dynamicFieldLimits.map((w) => Object.freeze({ ...w }))) as DynamicFieldLimitHit[],
       unknownSeedStatusReads: Object.freeze(snap.unknownSeedStatusReads.map((w) => Object.freeze({ ...w }))) as UnknownSeedStatusRead[],
+      dynamicFieldEmptySeededParents: Object.freeze([...snap.dynamicFieldEmptySeededParents]) as string[],
+      caveats: Object.freeze([...snap.caveats]) as string[],
       warnings: Object.freeze([...snap.warnings]) as string[],
     });
   }
@@ -4842,7 +5032,26 @@ export class Fork {
     let n: string;
     try { n = normalizeAddress(parentId); } catch { return; }
     const seeded = this.isSeededObject(n);
-    if (seeded === true) return;
+    if (seeded === true) {
+      // Seeded parent, empty list: dynamic-field enumeration is
+      // local-writes-only, so this does NOT prove no mainnet children.
+      // Track + journal once per parent (stamp caps YELLOW).
+      if (!this.#dynamicFieldEmptySeededParents.has(n)) {
+        this.#dynamicFieldEmptySeededParents.add(n);
+        this.logJournal(
+          'dynamic-field-empty-seeded',
+          `dynamic-field-empty-seeded parent=${n} — seeded parent ` +
+            'enumerates no dynamic fields; enumeration is ' +
+            'local-writes-only, so empty does not prove no mainnet children',
+        );
+        process.stderr.write(
+          `WARNING: STATE_COMPLETENESS dynamic-field enumeration of seeded ` +
+            `parent ${n} returned empty (local-writes-only; does not prove ` +
+            'no mainnet children)\n',
+        );
+      }
+      return;
+    }
     if (seeded === null) return this.#recordUnknownRead('dynamic-fields', { objectId: n });
     this.#recordUnseededRead(
       'dynamic-fields', { objectId: n }, 'unseeded',
@@ -4913,7 +5122,7 @@ export class Fork {
       const empty = error === undefined && (objects ?? 0) === 0 && (balances ?? 0) === 0 &&
         (objects !== null || balances !== null);
       const unverifiable = error !== undefined || (objects === null && balances === null);
-      checks.push({ address, empty, unverifiable, objects, balances, ...(error ? { error } : {}) });
+      checks.push({ address, empty, unverifiable, objects, balances, countVerified: false, ...(error ? { error } : {}) });
     }
     this.#seedVerification = checks;
     for (const c of checks) this.#knownSeededAddresses.add(c.address);
@@ -5224,11 +5433,16 @@ export class Fork {
       await rename(staging, dest);
     } catch (err) {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
-      await this.restartEngine().catch(() => undefined);
+      const restarted = await this.restartEngine()
+        .then(() => true)
+        .catch(() => false);
       throw new Error(
-        `SuiForge: snapshot copy ${dataDir} -> ${dest} failed: ` +
-          `${err instanceof Error ? err.message : String(err)} ` +
-          '(engine restart attempted)',
+        snapshotFailureMessage({
+          dataDir,
+          dest,
+          cause: err instanceof Error ? err.message : String(err),
+          restarted,
+        }),
       );
     }
     // Taint before restart: the snapshot exists on disk even if the
@@ -5348,9 +5562,21 @@ export class Fork {
       try {
         await rename(staging, dataDir);
       } catch (err) {
-        // Put the original dataDir back before reporting failure.
-        if (movedAside) await rename(oldDir, dataDir).catch(() => undefined);
-        throw err;
+        // Put the original dataDir back before reporting failure —
+        // and record whether that restore actually worked. The old
+        // message claimed "original dataDir preserved" even when the
+        // restore failed and the tree was stranded at oldDir.
+        let restored: boolean | null = null;
+        if (movedAside) {
+          restored = await rename(oldDir, dataDir)
+            .then(() => true)
+            .catch(() => false);
+        }
+        const wrapped = new Error(
+          err instanceof Error ? err.message : String(err),
+        ) as Error & { revertState?: unknown };
+        wrapped.revertState = { movedAside, restored, oldDir };
+        throw wrapped;
       }
       if (movedAside) {
         // The swap already landed; a leftover old tree is clutter,
@@ -5364,11 +5590,20 @@ export class Fork {
       const restarted = await this.restartEngine()
         .then(() => true)
         .catch(() => false);
+      const rs = (
+        err as { revertState?: { movedAside: boolean; restored: boolean | null; oldDir: string } }
+      )?.revertState;
       throw new Error(
-        `SuiForge: revert to snapshot ${id} failed while replacing ` +
-          `${dataDir}: ${err instanceof Error ? err.message : String(err)}. ` +
-          `Snapshot preserved at ${src}; original dataDir preserved; ` +
-          (restarted ? 'engine restarted.' : 'engine restart also failed.'),
+        revertFailureMessage({
+          id,
+          dataDir,
+          src,
+          cause: err instanceof Error ? err.message : String(err),
+          movedAside: rs?.movedAside ?? false,
+          restored: rs?.restored ?? null,
+          oldDir: rs?.oldDir ?? oldDir,
+          restarted,
+        }),
       );
     }
     // Taint before restart: state already reverted even if the engine
@@ -5384,16 +5619,40 @@ export class Fork {
    * (SuiForge never kills a fork it did not start). Idempotent.
    */
   async close(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed && !this.#closeError) return;
+    if (this.#closing) return this.#closing;
     this.closed = true;
-    this.logJournal(
-      'close',
-      this.engine ? 'close (stopping owned engine)' : 'close (attach mode, fork left running)',
-      undefined,
-      undefined,
-      { _internal: INTERNAL },
-    );
-    if (this.engine) await this.engine.stop();
+    this.#closing = (async () => {
+      this.logJournal(
+        'close',
+        this.engine ? 'close (stopping owned engine)' : 'close (attach mode, fork left running)',
+        undefined,
+        undefined,
+        { _internal: INTERNAL },
+      );
+      try {
+        if (this.engine) await this.engine.stop();
+        this.#closeError = null;
+      } catch (err) {
+        // Latch the FAILURE, not success: a second close() retries the
+        // stop instead of returning success while the owned engine
+        // may still be running.
+        this.#closeError =
+          err instanceof Error ? err : new Error(String(err));
+        this.logJournal(
+          'close',
+          `close FAILED (owned engine may still be running; close() is ` +
+            `retryable): ${this.#closeError.message}`,
+          undefined,
+          undefined,
+          { _internal: INTERNAL },
+        );
+        throw this.#closeError;
+      } finally {
+        this.#closing = null;
+      }
+    })();
+    return this.#closing;
   }
 
   // -- internals ------------------------------------------------------------
@@ -5580,6 +5839,9 @@ function parseStatus(stdout: string, rpcUrl: string): ForkStatus {
     timestampMs: num('timestamp_ms', 'timestampMs'),
     forkedAtCheckpoint: num('forked_at_checkpoint', 'forkedAtCheckpoint'),
     rpcUrl,
+    ...((raw.network === 'mainnet' || raw.network === 'testnet' || raw.network === 'devnet')
+      ? { network: raw.network as Network }
+      : {}),
   };
   if (
     !Number.isSafeInteger(status.epoch) ||
@@ -5681,8 +5943,58 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       binarySource: opts.binarySource,
       binarySha256: opts.binarySha256,
     });
-    fork.logJournal('attach', `attach rpcUrl=${opts.rpcUrl} network=${network}`, undefined, undefined, { _internal: INTERNAL });
-    fork.logJournal('attach', `attach rpcUrl=${fork.rpcUrl}`, undefined, undefined, { _internal: INTERNAL });
+    // Asserted checkpoint/network verified, not journalled as fact.
+    let identityNote = 'identity not asserted';
+    if (opts.attachIdentityVerified === true) {
+      identityNote = 'checkpoint/network/manifest verified by caller (state identity)';
+    } else if (opts.checkpoint !== undefined || opts.network !== undefined) {
+      const status = await fork.status().catch(() => null);
+      if (opts.checkpoint !== undefined) {
+        if (!status) {
+          throw new Error(
+            `SuiForge: attach checkpoint ${opts.checkpoint} cannot be ` +
+              `verified: fork at ${fork.rpcUrl} did not answer status. ` +
+              'Refusing to assert the pin — start the fork or attach ' +
+              'without checkpoint.',
+          );
+        }
+        if (status.forkedAtCheckpoint !== opts.checkpoint) {
+          throw new Error(
+            `SuiForge: attach checkpoint mismatch: requested ` +
+              `${opts.checkpoint}, running fork is pinned at ` +
+              `${status.forkedAtCheckpoint}.`,
+          );
+        }
+        identityNote = `checkpoint ${opts.checkpoint} verified against running fork`;
+        fork.notePinInfo({ checkpoint: opts.checkpoint });
+      }
+      if (opts.network !== undefined) {
+        if (status?.network !== undefined) {
+          if (status.network !== network) {
+            throw new Error(
+              `SuiForge: attach network mismatch: requested ${network}, ` +
+                `running fork reports ${status.network}.`,
+            );
+          }
+          identityNote += '; network verified against running fork';
+        } else {
+          identityNote += '; network declared-unverified (status reports no network)';
+          process.stderr.write(
+            `WARNING: attach network ${network} is declared, not verified ` +
+              '(engine status reports no network identity)\n',
+          );
+        }
+      }
+    }
+    fork.logJournal(
+      'attach',
+      `attach rpcUrl=${opts.rpcUrl} network=${network}` +
+        (opts.checkpoint !== undefined ? ` checkpoint=${opts.checkpoint}` : '') +
+        ` (${identityNote})`,
+      undefined,
+      undefined,
+      { _internal: INTERNAL },
+    );
     return fork;
   }
 
@@ -5701,7 +6013,7 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
   ) {
     pinFreshness = await checkPinFreshness(opts.checkpoint, {
       network,
-      probeAddress: (opts.seedAddresses as string[])[0],
+      probeAddresses: opts.seedAddresses ?? [],
       fetchFn: opts.pinPreflightFetchFn,
     });
     if (pinFreshness.consistentRange === 'out' && opts.allowAgedPin !== true) {
@@ -5761,7 +6073,18 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
       checkpoint: pinFreshness.checkpoint,
       checkpointTimestampMs: pinFreshness.checkpointTimestampMs,
       consistentRange: pinFreshness.consistentRange,
+      allowAgedPin: opts.allowAgedPin === true,
     });
+    fork.logJournal(
+      'pin-freshness',
+      `pin-freshness checkpoint=${pinFreshness.checkpoint} ` +
+        `consistentRange=${pinFreshness.consistentRange}` +
+        (opts.allowAgedPin === true ? ' allowAgedPin=true' : '') +
+        (pinFreshness.endpointAsserted
+          ? ` endpointAsserted=${pinFreshness.graphqlUrl}`
+          : '') +
+        (pinFreshness.detail ? ` — ${pinFreshness.detail}` : ''),
+    );
   }
   if (opts.start !== false) {
     const status = await engine.start();
@@ -5786,7 +6109,14 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
           opts.expectedSeedObjects,
         );
       } catch (err) {
-        await engine.stop().catch(() => undefined);
+        const stopped = await engine.stop().then(() => true).catch(() => false);
+        if (!stopped) {
+          const base = err instanceof Error ? err : new Error(String(err));
+          base.message +=
+            ' (WARNING: stopping the fork after this failure also failed — ' +
+            'it may still be running; state.json is the handle, run `suiforge stop`)';
+          throw base;
+        }
         throw err;
       }
     }
@@ -5796,7 +6126,14 @@ export async function createFork(opts: CreateForkOptions = {}): Promise<Fork> {
           strict: opts.strictSeeds === true || process.env.SUIFORGE_STRICT_SEEDS === '1',
         });
       } catch (err) {
-        await engine.stop().catch(() => undefined);
+        const stopped = await engine.stop().then(() => true).catch(() => false);
+        if (!stopped) {
+          const base = err instanceof Error ? err : new Error(String(err));
+          base.message +=
+            ' (WARNING: stopping the fork after this failure also failed — ' +
+            'it may still be running; state.json is the handle, run `suiforge stop`)';
+          throw base;
+        }
         throw err;
       }
     }

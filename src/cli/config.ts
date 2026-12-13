@@ -16,8 +16,14 @@
  * strings. Unknown keys are an error (typos must not silently unseed a
  * fork). A `[section]` header is an error: the file is flat by design.
  */
-import { lstatSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+
+import { readCappedRegularFileSync } from '../fs/safe-write.js';
+
+/** suiforge.toml cap: 10k seeds (the seed-guard error threshold) fit
+ *  comfortably; anything larger is a crafted file, not a config. */
+export const MAX_CONFIG_BYTES = 4 * 1024 * 1024;
 
 export interface SuiForgeConfig {
   network: string;
@@ -166,22 +172,33 @@ function parseStringArray(raw: string, key: string, lineNo: number): string[] {
       `suiforge.toml:${lineNo}: ${key} must be an array of strings, got: ${v}`,
     );
   }
-  const inner = v.slice(1, -1).trim();
-  if (inner === '') return [];
+  const inner = v.slice(1, -1);
   const items: string[] = [];
-  let rest = inner;
-  while (rest.length > 0) {
-    const m = /^\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(,|$)/.exec(rest);
+  // Index-based scan (the old rest-slicing loop was O(n^2) on a crafted
+  // multi-thousand-entry seed array).
+  let i = 0;
+  const skipWs = () => { while (i < inner.length && /\s/.test(inner[i] as string)) i++; };
+  skipWs();
+  if (i >= inner.length) return items;
+  for (;;) {
+    const m = /^("(?:[^"\\]|\\.)*"|'[^']*')/.exec(inner.slice(i));
     if (!m) {
       throw new ConfigError(
-        `suiforge.toml:${lineNo}: ${key} entries must be quoted strings, near: ${rest.slice(0, 40)}`,
+        `suiforge.toml:${lineNo}: ${key} entries must be quoted strings, near: ${inner.slice(i, i + 40)}`,
       );
     }
     items.push(parseString(m[1], key, lineNo));
-    rest = rest.slice(m[0].length);
-    // A trailing comma leaves rest empty; a bare trailing comma was
-    // consumed as the separator above, which is what TOML allows.
-    if (rest.trim() === '') break;
+    i += m[0].length;
+    skipWs();
+    if (i >= inner.length) break;
+    if (inner[i] !== ',') {
+      throw new ConfigError(
+        `suiforge.toml:${lineNo}: ${key} entries must be quoted strings, near: ${inner.slice(i, i + 40)}`,
+      );
+    }
+    i++;
+    skipWs();
+    if (i >= inner.length) break; // trailing comma
   }
   return items;
 }
@@ -212,18 +229,27 @@ export function parseConfig(text: string): SuiForgeConfig {
   const logical: { text: string; lineNo: number }[] = [];
   let buf = '';
   let bufLine = 0;
+  // Incremental bracket depth: recomputing over the accumulated buffer
+  // per physical line was O(n^2) on a crafted multi-line seed array.
+  // Depth is tracked per line; a quote left open at end-of-line keeps
+  // the array open (strings cannot span lines in this subset, so the
+  // joined line then fails string parsing loudly, as before).
+  let depth = 0;
   for (let i = 0; i < physical.length; i++) {
-    const stripped = stripComment(physical[i]);
+    const stripped = stripComment(physical[i] as string);
     if (buf === '') {
       if (stripped.trim() === '') continue;
       buf = stripped;
       bufLine = i + 1;
+      depth = bracketDepth(stripped);
     } else {
       buf += '\n' + stripped;
+      depth += bracketDepth(stripped);
     }
-    if (bracketDepth(buf) <= 0) {
+    if (depth <= 0) {
       logical.push({ text: buf, lineNo: bufLine });
       buf = '';
+      depth = 0;
     }
   }
   if (buf !== '') {
@@ -419,7 +445,9 @@ export function loadConfig(cwd: string): LoadedConfig {
   }
   let text: string;
   try {
-    text = readFileSync(configPath, 'utf8');
+    text = readCappedRegularFileSync(configPath, MAX_CONFIG_BYTES, {
+      label: 'suiforge.toml',
+    });
   } catch (err) {
     throw new ConfigError(
       `suiforge.toml is unreadable (${configPath}): ${(err as Error).message}`,

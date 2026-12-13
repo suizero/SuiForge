@@ -2261,7 +2261,9 @@ function computeStampInner(
       e.kind === 'seed-check' ||
       e.kind === 'unseeded-read' ||
       e.kind === 'dynamic-field-limit' ||
-      e.kind === 'tracking-failed'
+      e.kind === 'tracking-failed' ||
+      e.kind === 'dynamic-field-empty-seeded' ||
+      e.kind === 'pin-freshness'
     ) {
       const seedCheckOk =
         e.kind === 'seed-check' &&
@@ -2269,7 +2271,15 @@ function computeStampInner(
         /^seed-check: [1-9]\d* seeded address\(es\) enumerated non-empty$/.test(
           e.detailRaw.trim(),
         );
-      if (!seedCheckOk) {
+      // pin-freshness is neutral only on a positively in-range verdict;
+      // unknown (probe unreachable/inconclusive) or out-but-allowed
+      // (allowAgedPin) caps YELLOW: address seeding may have seeded
+      // EMPTY and nothing in the journal proves otherwise.
+      const pinFreshnessOk =
+        e.kind === 'pin-freshness' &&
+        !e.authorAsserted &&
+        /consistentRange=in\b/.test(e.detailRaw);
+      if (!seedCheckOk && !pinFreshnessOk) {
         add(
           e.kind === 'seed-check'
             ? 'yellow:seed-check-empty'
@@ -2281,7 +2291,11 @@ function computeStampInner(
               ? `provenance tracking failed — state completeness may be under-reported, stamp capped at YELLOW${e.detailSuffix}`
               : e.kind === 'unseeded-read'
               ? `unseeded read recorded — that read is seed-bounded (0/empty does not prove the account/object holds nothing at the pin, false-zero risk); stamp capped at YELLOW — seed the address/object and rerun${e.detailSuffix}`
-              : `dynamic-field walk hit a limit — enumeration is truncated/partial, so completeness is unproven; stamp capped at YELLOW — narrow the walk or seed the children and rerun${e.detailSuffix}`,
+              : e.kind === 'pin-freshness'
+                ? `pin-freshness verdict is not positively in-range (unknown probe or aged pin allowed) — address seeding may have silently seeded EMPTY; stamp capped at YELLOW — re-pin to a recent checkpoint or seed object IDs and rerun${e.detailSuffix}`
+                : e.kind === 'dynamic-field-empty-seeded'
+                  ? `dynamic-field enumeration returned empty for a seeded parent — enumeration is local-writes-only, so empty does not prove no mainnet children; stamp capped at YELLOW${e.detailSuffix}`
+                  : `dynamic-field walk hit a limit — enumeration is truncated/partial, so completeness is unproven; stamp capped at YELLOW — narrow the walk or seed the children and rerun${e.detailSuffix}`,
         );
       }
       if (e.phaseSeqInvalid) {
@@ -2750,7 +2764,15 @@ function computeStampInner(
     add('yellow:engine-unpinned', 'YELLOW',
       'engine binary pin status is unknown/malformed — treated as untrusted-by-pin; stamp capped at YELLOW, rerun with the pinned engine for GREEN');
   }
-  if (optsObj.attached === true) {
+  // Journal attach evidence caps YELLOW even when opts.attached was
+  // omitted (SDK-only grading): an 'attach' entry with no preceding
+  // owned 'create' in the same journal means pre-attach state and
+  // cheatcodes are unproven. The cap is not opt-in.
+  const firstAttachIdx = journalEntries.findIndex((e) => e.kind === 'attach');
+  const journalAttached =
+    firstAttachIdx >= 0 &&
+    !journalEntries.slice(0, firstAttachIdx).some((e) => e.kind === 'create');
+  if (optsObj.attached === true || journalAttached) {
     add('yellow:attached', 'YELLOW',
       'attached to a fork this process did not boot — pre-attach state and any pre-attach cheatcodes are not in this run\'s journal, so the starting state is unproven; rerun on an owned fork for a GREEN-eligible stamp');
   } else if (optsObj.attached !== undefined && optsObj.attached !== false) {
@@ -3005,8 +3027,22 @@ export function computePerTestStamps(
     const carriedPhase = isIndexRange(jRange, journalArr.length)
       ? timelinePhaseBeforeIndex(journalArr, jRange[0])
       : 'setup';
+    const journalAttachCap = (() => {
+      const idx = journalArr.findIndex(
+        (e) => e !== null && typeof e === 'object' &&
+          (e as Record<string, unknown>).kind === 'attach',
+      );
+      return idx >= 0 &&
+        !journalArr.slice(0, idx).some(
+          (e) => e !== null && typeof e === 'object' &&
+            (e as Record<string, unknown>).kind === 'create',
+        );
+    })();
     const stamp = computeStampInner(sliceTaint, {
       ...opts,
+      ...(journalAttachCap || prov.attached === true
+        ? { attached: true }
+        : {}),
       journal: sliceJournal,
       provenance: undefined,
       requireContinuousState: true,

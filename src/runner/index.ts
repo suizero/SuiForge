@@ -29,7 +29,7 @@
 // reported as a failed test with that explanation, never swallowed.
 
 import { deepStrictEqual } from 'node:assert/strict';
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { normalizeCoinType as normalizeCoinTypeStrict } from '../proxy/index.js';
@@ -739,23 +739,83 @@ export async function discoverForkTests(
   const found: string[] = [];
   const rootIsAcceptance = basename(dir.replace(/[/\\]+$/, '')) === 'acceptance';
   const includeAcceptance = opts?.includeAcceptance === true || rootIsAcceptance;
-  async function walk(current: string): Promise<void> {
+  // Symlinks are followed (a symlinked shared test/dir must not be
+  // silently omitted — false green), with realpath cycle detection and
+  // hard caps so a crafted tree cannot recurse or enumerate forever.
+  const MAX_DEPTH = 32;
+  const MAX_TEST_FILES = 10_000;
+  const MAX_ENTRIES = 100_000;
+  let entriesSeen = 0;
+  const visitedDirs = new Set<string>();
+  async function walk(
+    current: string,
+    depth: number,
+    ancestors: ReadonlySet<string>,
+  ): Promise<void> {
+    if (depth > MAX_DEPTH) {
+      throw new Error(
+        `discoverForkTests: directory nesting under ${dir} exceeds ` +
+          `${MAX_DEPTH} levels at ${current}; refusing unbounded recursion`,
+      );
+    }
+    const real = await realpath(current).catch(() => current);
+    if (ancestors.has(real)) {
+      throw new Error(
+        `discoverForkTests: symlink cycle detected at ${current} ` +
+          `(resolves to ${real}, already an ancestor); refusing to recurse`,
+      );
+    }
+    if (visitedDirs.has(real)) return; // same real dir via another link: once
+    visitedDirs.add(real);
+    const nextAncestors = new Set(ancestors).add(real);
     const entries = await readdir(current, { withFileTypes: true });
     entries.sort((a: { name: string }, b: { name: string }) =>
       a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
+      entriesSeen += 1;
+      if (entriesSeen > MAX_ENTRIES) {
+        throw new Error(
+          `discoverForkTests: more than ${MAX_ENTRIES} entries under ${dir}; ` +
+            'refusing unbounded discovery — point suiforge test at a narrower directory',
+        );
+      }
       const path = join(current, entry.name);
-      if (entry.isDirectory()) {
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
+        let target;
+        try {
+          target = await stat(path);
+        } catch (err) {
+          // A dangling symlinked test is a loud error, never a silent skip.
+          if (FORK_FILE.test(entry.name)) {
+            throw new Error(
+              `discoverForkTests: symlinked test ${path} cannot be resolved ` +
+                `(${(err as Error).message}); refusing to silently skip it`,
+            );
+          }
+          continue;
+        }
+        isDir = target.isDirectory();
+        isFile = target.isFile();
+      }
+      if (isDir) {
         if (SKIP_DIRS.has(entry.name)) continue;
         if (entry.name === 'acceptance' && !includeAcceptance) continue;
-        await walk(path);
-      } else if (entry.isFile() && FORK_FILE.test(entry.name)) {
+        await walk(path, depth + 1, nextAncestors);
+      } else if (isFile && FORK_FILE.test(entry.name)) {
         found.push(path);
+        if (found.length > MAX_TEST_FILES) {
+          throw new Error(
+            `discoverForkTests: more than ${MAX_TEST_FILES} fork test files ` +
+              `under ${dir}; refusing unbounded discovery`,
+          );
+        }
       }
     }
   }
-  await walk(dir);
+  await walk(dir, 0, new Set());
   return found.sort();
 }
 

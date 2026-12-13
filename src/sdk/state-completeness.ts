@@ -44,6 +44,10 @@ export interface SeedVerificationEntry {
   objects?: number | null;
   balances?: number | null;
   error?: string;
+  /** True only when the seeded enumeration count was compared against
+   *  upstream at the pin. Presence/non-empty checks set this false:
+   *  1-of-5000 objects seeded still enumerates non-empty. */
+  countVerified?: boolean;
 }
 
 /** A read/assertion against state not proven seeded. Deduped by
@@ -95,6 +99,15 @@ export interface StateCompleteness {
    *  null = manifest unknown. */
   seededObjectsVerified: boolean | null;
   seedVerification: SeedVerificationEntry[] | null;
+  /** True only when every seeded address's enumeration count was
+   *  verified against upstream at the pin. 'seeded-enumerated' alone
+   *  proves presence/non-emptiness, NOT completeness. */
+  enumerationCountVerified: boolean;
+  /** Seeded parents whose dynamic-field enumeration returned empty:
+   *  local-writes-only, so empty does not prove no children (N8). */
+  dynamicFieldEmptySeededParents: string[];
+  /** Standing caveats that apply even at 'seeded-enumerated'. */
+  caveats: string[];
   unseededReads: UnseededReadWarning[];
   dynamicFieldLimits: DynamicFieldLimitHit[];
   unknownSeedStatusReads: UnknownSeedStatusRead[];
@@ -112,6 +125,7 @@ export interface StateCompletenessInput {
   manifestKnown?: boolean;
   seedVerification?: readonly SeedVerificationEntry[] | null;
   seededObjectsVerified?: boolean | null;
+  dynamicFieldEmptySeededParents?: readonly string[];
   unseededReads?: readonly UnseededReadWarning[];
   dynamicFieldLimits?: readonly DynamicFieldLimitHit[];
   unknownSeedStatusReads?: readonly UnknownSeedStatusRead[];
@@ -228,6 +242,9 @@ export function deriveStateCompleteness(
           ...(c.objects !== undefined ? { objects: c.objects } : {}),
           ...(c.balances !== undefined ? { balances: c.balances } : {}),
           ...(typeof c.error === 'string' ? { error: c.error } : {}),
+          ...(c.countVerified !== undefined
+            ? { countVerified: c.countVerified === true }
+            : {}),
         }))
     : null;
   const unseededReads = dedupeWarnings(input.unseededReads);
@@ -316,6 +333,42 @@ export function deriveStateCompleteness(
   for (const f of trackingFailures) {
     warnings.push(`provenance tracking failed (${f}) — state completeness may be under-reported`);
   }
+  const dynamicFieldEmptySeededParents = [
+    ...new Set(
+      (input.dynamicFieldEmptySeededParents ?? [])
+        .map(normId)
+        .filter((x): x is string => x !== null),
+    ),
+  ];
+  const enumerationCountVerified =
+    manifestKnown &&
+    seedAddresses !== null &&
+    seedAddresses.length > 0 &&
+    seedVerification !== null &&
+    seedAddresses.every((a) => {
+      const c = seedVerification.find((e) => e.address === a);
+      return c?.countVerified === true && !c.empty && !c.unverifiable;
+    });
+  const caveats: string[] = [];
+  if (manifestKnown && seedAddresses !== null && seedAddresses.length > 0) {
+    caveats.push(
+      enumerationCountVerified
+        ? 'seeded-address enumeration counts verified against upstream at the pin'
+        : 'seeded-address checks prove presence/non-emptiness only, NOT ' +
+            'enumeration completeness: a partially-seeded address (e.g. 1 of ' +
+            '5000 objects) still enumerates non-empty; enumeration counts ' +
+            'were not compared against upstream at the pin',
+    );
+  }
+  if (dynamicFieldEmptySeededParents.length > 0) {
+    caveats.push(
+      `dynamic-field enumeration returned empty for seeded parent(s) ` +
+        `${dynamicFieldEmptySeededParents.join(', ')}: enumeration is ` +
+        'local-writes-only, so empty does not prove the parent holds no ' +
+        'mainnet children (N8)',
+    );
+  }
+
   const concreteIncomplete =
     trackingFailures.length > 0 ||
     seededAddressesEnumeratedNonEmpty === false ||
@@ -338,6 +391,9 @@ export function deriveStateCompleteness(
     seededAddressesEnumeratedNonEmpty,
     seededObjectsVerified,
     seedVerification,
+    enumerationCountVerified,
+    dynamicFieldEmptySeededParents,
+    caveats,
     unseededReads,
     dynamicFieldLimits,
     unknownSeedStatusReads,
@@ -364,6 +420,7 @@ export function stateCompletenessFromRecord(rec: unknown): StateCompleteness {
   const journalReads: UnseededReadWarning[] = [];
   const journalLimits: DynamicFieldLimitHit[] = [];
   const journalTrackingFailures: string[] = [];
+  const journalEmptySeededParents: string[] = [];
   for (const raw of journal) {
     if (!raw || typeof raw !== 'object') continue;
     const e = raw as Record<string, unknown>;
@@ -382,6 +439,9 @@ export function stateCompletenessFromRecord(rec: unknown): StateCompleteness {
         at,
         count: 1,
       });
+    } else if (kind === 'dynamic-field-empty-seeded') {
+      const m = /(?:^|\s)parent=(\S+)/.exec(detail);
+      if (m) journalEmptySeededParents.push(m[1] as string);
     } else if (kind === 'dynamic-field-limit') {
       const get = (k: string) =>
         new RegExp(`(?:^|\\s)${k}=([^\\s]+)`).exec(detail)?.[1];
@@ -433,6 +493,10 @@ export function stateCompletenessFromRecord(rec: unknown): StateCompleteness {
     trackingFailures: [
       ...((stored.trackingFailures as string[]) ?? []),
       ...journalTrackingFailures,
+    ],
+    dynamicFieldEmptySeededParents: [
+      ...((stored.dynamicFieldEmptySeededParents as string[]) ?? []),
+      ...journalEmptySeededParents,
     ],
   });
 }
@@ -487,5 +551,15 @@ export function validateStateCompleteness(v: unknown, where: string): void {
   if (v.seedVerification !== null && v.seedVerification !== undefined &&
       !Array.isArray(v.seedVerification)) {
     throw new Error(`${where}: "stateCompleteness.seedVerification" must be an array or null`);
+  }
+  if (v.enumerationCountVerified !== undefined &&
+      typeof v.enumerationCountVerified !== 'boolean') {
+    throw new Error(`${where}: "stateCompleteness.enumerationCountVerified" must be a boolean`);
+  }
+  for (const f of ['dynamicFieldEmptySeededParents', 'caveats'] as const) {
+    if (v[f] !== undefined &&
+        (!Array.isArray(v[f]) || (v[f] as unknown[]).some((x) => typeof x !== 'string'))) {
+      throw new Error(`${where}: "stateCompleteness.${f}" must be an array of strings`);
+    }
   }
 }

@@ -176,3 +176,47 @@ export const DEFAULT_GAS_PRICES: Record<Network, number> = {
 export function defaultGasPriceForNetwork(network: Network): number {
   return DEFAULT_GAS_PRICES[assertNetwork(network)];
 }
+
+/**
+ * Validate a caller-supplied GraphQL endpoint override (archive
+ * provider for the same network). https anywhere, http only on
+ * loopback, no embedded credentials. A non-default endpoint's answer
+ * is endpoint-asserted — callers must disclose it, never present it
+ * as the named network's public endpoint agreeing.
+ */
+export function assertGraphqlUrl(
+  url: unknown,
+  network: Network,
+): { url: string; isDefaultEndpoint: boolean } {
+  const shown = typeof url === 'string' ? JSON.stringify(url) : `<${typeof url}>`;
+  let parsed: URL;
+  try {
+    parsed = new URL(url as string);
+  } catch {
+    throw new Error(
+      `SuiForge: invalid GraphQL endpoint ${shown} (expected an https URL, ` +
+        'or http on loopback for a local archive)',
+    );
+  }
+  const loopback =
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '[::1]' ||
+    parsed.hostname === '::1';
+  if (
+    (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) ||
+    parsed.username !== '' ||
+    parsed.password !== ''
+  ) {
+    throw new Error(
+      `SuiForge: refusing GraphQL endpoint ${shown}: verification ` +
+        'endpoints must be https (http only on loopback) with no ' +
+        'embedded credentials',
+    );
+  }
+  const normalized = parsed.toString();
+  return {
+    url: normalized,
+    isDefaultEndpoint: normalized === graphqlUrlForNetwork(network),
+  };
+}

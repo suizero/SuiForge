@@ -38,6 +38,8 @@ import {
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { killChildEscalating } from '../child-process.js';
+import { assertSeedManifest } from './seed-guard.js';
 import {
   assertTimeoutMs,
   DEFAULT_START_TIMEOUT_MS,
@@ -268,6 +270,8 @@ export interface ForkStatus {
   timestampMs: number;
   forkedAtCheckpoint: number;
   rpcUrl: string;
+  /** Network reported by the engine status, when it reports one. */
+  network?: Network;
   pid?: number;
   /**
    * True when start() adopted an already-running fork or resumed
@@ -797,6 +801,8 @@ export function engineEnv(
 export interface ExecVerifiedBinaryOptions {
   timeoutMs?: number;
   maxBuffer?: number;
+  /** SIGTERM grace before SIGKILL on timeout/maxBuffer. Default 1000. */
+  killGraceMs?: number;
   env?: Record<string, string | undefined>;
 }
 
@@ -1069,19 +1075,33 @@ export async function execVerifiedBinary(
       err.stderr = Buffer.concat(errChunks).toString('utf8');
       reject(err);
     };
+    // Timeout/maxBuffer: SIGTERM -> grace -> SIGKILL, await close
+    // before rejecting. A SIGTERM-ignoring status/warp child must not
+    // keep running (warp may still apply) after the caller was told
+    // it timed out; unconfirmed exit is disclosed, never claimed.
+    let killing = false;
+    const failKilling = (err: Error & Record<string, unknown>) => {
+      if (settled || killing) return;
+      killing = true;
+      if (timer !== undefined) clearTimeout(timer);
+      void killChildEscalating(child, opts.killGraceMs).then((kill) => {
+        err.killed = true;
+        err.signal = kill.closeSignal ?? kill.signalSent;
+        if (!kill.closed) {
+          err.killUnconfirmed = true;
+          err.message +=
+            ' (SIGTERM+SIGKILL sent but child exit is UNCONFIRMED — ' +
+            'it may still be running; state may still change)';
+        }
+        fail(err);
+      });
+    };
     if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
       timer = setTimeout(() => {
         const err = new Error(
           `Command timed out after ${opts.timeoutMs}ms: ${binary.path} ${args.join(' ')}`,
         ) as Error & Record<string, unknown>;
-        err.killed = true;
-        err.signal = 'SIGTERM';
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
-        }
-        fail(err);
+        failKilling(err);
       }, opts.timeoutMs);
     }
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -1091,12 +1111,7 @@ export async function execVerifiedBinary(
           `stdout maxBuffer length exceeded (${maxBuffer} bytes)`,
         ) as Error & Record<string, unknown>;
         err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
-        }
-        fail(err);
+        failKilling(err);
         return;
       }
       outChunks.push(chunk);
@@ -1108,19 +1123,14 @@ export async function execVerifiedBinary(
           `stderr maxBuffer length exceeded (${maxBuffer} bytes)`,
         ) as Error & Record<string, unknown>;
         err.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* already gone */
-        }
-        fail(err);
+        failKilling(err);
         return;
       }
       errChunks.push(chunk);
     });
     child.once('error', (err) => fail(err as Error & Record<string, unknown>));
     child.once('close', (code, signal) => {
-      if (settled) return;
+      if (settled || killing) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       const stdout = Buffer.concat(outChunks).toString('utf8');
@@ -1698,6 +1708,9 @@ export class Engine {
       timestampMs: num('timestamp_ms', 'timestampMs'),
       forkedAtCheckpoint: num('forked_at_checkpoint', 'forkedAtCheckpoint'),
       rpcUrl: this.rpcUrl,
+      ...((raw.network === 'mainnet' || raw.network === 'testnet' || raw.network === 'devnet')
+        ? { network: raw.network as Network }
+        : {}),
     };
     if (
       !Number.isSafeInteger(status.epoch) ||
@@ -1845,6 +1858,23 @@ export class Engine {
       binaryPinned: this.lastResolved?.pinned,
       seedAddresses: seeds.seedAddresses,
       seedObjects: seeds.seedObjects,
+      // Seed verification + pin-freshness verdict recorded at fresh
+      // boot (CLI start) survive warp/advance/adopt rewrites for the
+      // same fork instance, so attach can carry them into the record
+      // instead of completeness-by-absence.
+      seedVerification:
+        prevBelongs && prev && Array.isArray(prev.seedVerification)
+          ? prev.seedVerification
+          : null,
+      pinConsistentRange:
+        prevBelongs && prev &&
+        (prev.pinConsistentRange === 'in' ||
+          prev.pinConsistentRange === 'out' ||
+          prev.pinConsistentRange === 'unknown')
+          ? prev.pinConsistentRange
+          : null,
+      allowAgedPin:
+        prevBelongs && prev && prev.allowAgedPin === true ? true : null,
       // Original fork start, preserved across rewrites for the same
       // fork instance (not the rewrite time, not a previous fork's).
       startedAt:
@@ -2133,6 +2163,18 @@ export class Engine {
   }
 
   private async startOnce(): Promise<ForkStatus> {
+    // Seed guardrails on the boot path (09 P7): an oversized manifest
+    // refuses here as a named config/seed error, not as an opaque argv
+    // spawn failure or a boot-timeout minutes later. Warnings (large
+    // manifest) are loud on stderr. Constructor stays guard-free so
+    // stop/status on an edited config are never trapped.
+    const guard = assertSeedManifest(
+      { seedAddresses: this.cfg.seedAddresses, seedObjects: this.cfg.seedObjects },
+      { allowEmpty: true },
+    );
+    for (const w of guard.warnings) {
+      process.stderr.write(`WARNING: seed guard: ${w}\n`);
+    }
     this.assertStatePathSafe();
     // A planted symlink *inside* the dataDir (cloned repo / tarball:
     // e.g. data/seed_manifest.json -> ../../Published.toml) must

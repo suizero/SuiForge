@@ -2477,7 +2477,7 @@ export function generateReport(
   out.push('');
   out.push(
     completeness.status === 'seeded-enumerated'
-      ? '**STATE_COMPLETENESS: seeded-enumerated** — seed manifest known, every seeded address enumerated non-empty, seeded objects verified present, and no unseeded-read or dynamic-field-limit warnings were recorded during the run. This does NOT prove protocol completeness: dynamic-field children of seeded parents do not enumerate (N8), and unseeded state was simply never read.'
+      ? '**STATE_COMPLETENESS: seeded-enumerated** — seed manifest known, every seeded address enumerated non-empty, seeded objects verified present, and no unseeded-read or dynamic-field-limit warnings were recorded during the run. Enumeration counts were NOT compared against upstream (presence/non-emptiness only — partial enumeration is not excluded). This does NOT prove protocol completeness: dynamic-field children of seeded parents do not enumerate (N8), and unseeded state was simply never read.'
       : completeness.status === 'incomplete'
         ? '**⚠️ STATE_COMPLETENESS: incomplete** — seeded state is missing, unverified, or was read seed-bounded during this run (see warnings). Empty/zero results below may be false-zero/false-empty for unseeded state, not proof of drained/absent.'
         : '**⚠️ STATE_COMPLETENESS: unknown** — the seed manifest is unknown for this run, so seed-bounded empty/zero reads cannot be distinguished from true empty/zero. Do not file drain/absence claims from this record without re-running with a verified manifest.',
@@ -2491,6 +2491,10 @@ export function generateReport(
   out.push(`| Seed verification | ${completeness.seedVerification ? completeness.seedVerification.map((c) => `${code(c.address)} ${c.unverifiable ? 'UNVERIFIABLE' : c.empty ? 'EMPTY' : 'non-empty'}`).join(', ') || '_none checked_' : '_not recorded_'} |`);
   out.push(`| Unseeded-read warnings tracked | ${completeness.unseededReads.length === 0 ? 'none recorded' : completeness.unseededReads.map((w) => `${cell(w.kind)} ${code(w.address ?? w.objectId ?? '?')} (${w.seedStatus}) x${w.count}`).join('; ')} |`);
   out.push(`| Dynamic-field limits hit | ${completeness.dynamicFieldLimits.length === 0 ? 'none recorded' : completeness.dynamicFieldLimits.map((l) => `${cell(l.kind)}${l.parentId ? ` parent=${code(l.parentId)}` : ''} x${l.count}`).join('; ')} |`);
+  out.push(`| Seeded enumeration count verified | ${completeness.enumerationCountVerified === true ? 'yes' : 'no (presence/non-emptiness only)'} |`);
+  for (const caveat of completeness.caveats ?? []) {
+    out.push(`| Caveat | ${cell(caveat)} |`);
+  }
   out.push(`| Unknown-seed-status reads | ${completeness.unknownSeedStatusReads.length === 0 ? 'none' : completeness.unknownSeedStatusReads.map((w) => `${cell(w.kind)} ${code(w.address ?? w.objectId ?? '?')} x${w.count}`).join('; ')} |`);
   out.push('');
   if (completeness.warnings.length > 0) {

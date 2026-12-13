@@ -95,4 +95,4 @@ jobs:
       # publishing supplies the credential via OIDC; --provenance
       # attaches the attestation. No NODE_AUTH_TOKEN is configured.
       - name: Publish verified tarball with provenance
-        run: npm publish ./suiforge-*.tgz --access public --provenance
+        run: npx --yes npm@latest publish ./suiforge-*.tgz --access public

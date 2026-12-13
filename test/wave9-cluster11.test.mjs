@@ -22,7 +22,7 @@ const freshOpts = {
   pinnedAt: NOW - 60_000,
   now: NOW,
   forkedAtCheckpoint: 100,
-  seedManifestVerified: true,
+  seedManifestVerified: true, network: 'mainnet', engineBinaryPinned: true, attached: false, customClientUsed: false,
 };
 
 function writeTests(files) {
@@ -312,7 +312,7 @@ test('F1+F2: run record + report disclose attached, isolation, per-test stamps',
   assert.ok(!md.includes('🟢 GREEN'), 'attached aggregate must not render GREEN');
 });
 
-test('backward compat: legacy record renders, labelled unknown, stamp unchanged', () => {
+test('backward compat: legacy record renders, labelled unknown, stamp capped YELLOW (04L1)', () => {
   const at = new Date(NOW).toISOString();
   const rec = recordWith({
     journal: [
@@ -329,6 +329,7 @@ test('backward compat: legacy record renders, labelled unknown, stamp unchanged'
   assert.ok(md.includes('| Attached fork | unknown (legacy record'));
   assert.ok(md.includes('| Isolation requested | unknown (legacy record'));
   assert.ok(!md.includes('### Per-test stamps'));
-  // Legacy grading preserved (documented compat, not silent upgrade):
-  assert.ok(md.includes('🟢 GREEN'), md.slice(0, 1500));
+  // Legacy records never grade GREEN by default (04L1):
+  assert.ok(md.includes('🟡 YELLOW'), md.slice(0, 1500));
+  assert.ok(!md.includes('🟢 GREEN'), md.slice(0, 1500));
 });

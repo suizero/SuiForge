@@ -29,7 +29,8 @@ const base = (o = {}) => ({
   pinTimestampMs: Date.parse(at) - 60_000,
   seedAddresses: [],
   seedObjects: [],
-  seedManifestVerified: true,
+  seedManifestVerified: true, attached: false, customClientUsed: false,
+  engineBinaryPinned: true, engineBinarySha256: 'sha256:f80b43e8938405899d3faaf4f4d442c2e2581dc16c80381cdc6fc28aa2bf7a3f',
   journal: [
     { kind: 'phase', phase: 'exploit', detail: 'phase setup->exploit', phaseFrom: 'setup', phaseTo: 'exploit', at, seq: 0 },
     { kind: 'execute', phase: 'exploit', digest: 'D1', detail: 'drain', at, seq: 2, impersonated: false },
@@ -164,7 +165,7 @@ test('covered fields: pin, seed manifest, tests, stamp, command edits detected',
   }
 });
 
-test('legacy: pre-v2 record without chain reads, stamps as before, marked unverified', () => {
+test('legacy: pre-v2 record without chain reads, caps YELLOW, marked unverified (04L1)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'w9c5-legacy-'));
   for (const schemaVersion of [undefined, 0, 1]) {
     const legacy = base(schemaVersion === undefined ? {} : { schemaVersion });
@@ -173,7 +174,7 @@ test('legacy: pre-v2 record without chain reads, stamps as before, marked unveri
     assert.equal(v.legacy, true);
     assert.equal(v.ok, false);
     const md = generateReport(legacy);
-    assert.equal(color(md), '🟢 GREEN', 'legacy stamp graded as before');
+    assert.equal(color(md), '🟡 YELLOW', 'legacy never grades GREEN by default');
     assert.match(md, /Record integrity: \*\*unverified-legacy\*\*/);
     assert.match(md, /unverified-legacy \(pre-v2 record, no hash-chain\)/);
     const p = join(dir, `legacy-${schemaVersion}.json`);

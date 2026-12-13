@@ -448,7 +448,7 @@ test('stamp: move-build journal entry is neutral (no downgrade)', async () => {
     {
       pinnedAt: Date.parse('2026-12-11T11:00:00.000Z'),
       now: Date.parse('2026-12-11T12:00:00.000Z'),
-      forkedAtCheckpoint: 354846261,
+      forkedAtCheckpoint: 354846261, network: 'mainnet', seedManifestVerified: true, engineBinaryPinned: true, attached: false, customClientUsed: false,
       journal: [
         { kind: 'phase', phase: 'exploit', detail: 'phase setup->exploit', phaseFrom: 'setup', phaseTo: 'exploit', at: '2026-12-11T00:00:00.000Z', seq: 0 },
         {

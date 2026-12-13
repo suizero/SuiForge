@@ -20,6 +20,7 @@ const computeStamp = (taint, opts = {}) =>
     pinnedAt: NOW,
     now: NOW,
     forkedAtCheckpoint: 354846261,
+    allowUnknownProvenance: true,
     ...opts,
   });
 const at = '2026-12-11T00:00:00.000Z';

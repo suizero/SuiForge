@@ -29,7 +29,8 @@ const journal = [
 ];
 const stampOpts = {
   pinnedAt: pin, now: Date.parse(at), forkedAtCheckpoint: 1000,
-  journal, network: 'mainnet',
+  journal, network: 'mainnet', seedManifestVerified: true,
+  attached: false, customClientUsed: false,
 };
 const base = (o = {}) => ({
   schemaVersion: 1, id: 'run-w10', startedAt: at, network: 'mainnet',
@@ -37,20 +38,21 @@ const base = (o = {}) => ({
   pinTimestampMs: pin, seedAddresses: [], seedObjects: [],
   seedManifestVerified: true, journal, taint,
   tests: [{ name: 't', ok: true }], command: 'suiforge test',
-  attached: false, ...o,
+  attached: false, customClientUsed: false, ...o,
 });
 const color = (md) => md.match(/🟢 GREEN|🟡 YELLOW|🔴 RED/)?.[0];
 const dead = `sha256:${'0'.repeat(64)}`;
 
-test('wave10: untrusted-by-pin stamp cap — false/null/malformed YELLOW, legacy undefined unchanged', () => {
+test('wave10: untrusted-by-pin stamp cap — false/null/malformed/omitted YELLOW (03F4)', () => {
   assert.equal(computeStamp(taint, { ...stampOpts, engineBinaryPinned: true }).color, 'GREEN');
   for (const v of [false, null, 'false', 0, 1]) {
     const s = computeStamp(taint, { ...stampOpts, engineBinaryPinned: v });
     assert.equal(s.color, 'YELLOW', String(v));
     assert.match(s.reasons.join(' '), /untrusted-by-pin/, String(v));
   }
-  // Legacy caller omitting the flag grades as before (documented).
-  assert.equal(computeStamp(taint, stampOpts).color, 'GREEN');
+  // Omitting the flag is unknown provenance: caps, never GREEN.
+  assert.equal(computeStamp(taint, stampOpts).color, 'YELLOW');
+  assert.equal(computeStamp(taint, { ...stampOpts, allowUnknownProvenance: true }).color, 'GREEN');
 });
 
 test('wave10: report derives trust — user-named/forged/absent pin never GREEN, always labelled', () => {
@@ -74,13 +76,14 @@ test('wave10: report derives trust — user-named/forged/absent pin never GREEN,
     engineBinarySha256: ENGINE_PINS['linux-x64'].binarySha256,
     engineBinaryPinned: true,
     engineBinaryTrust: 'pinned',
-  }));
+  }), { legacyStampPolicy: 'as-recorded' });
   assert.equal(color(pinned), '🟢 GREEN');
   assert.match(pinned, /trust=pinned .*matches compile-time pin/);
   assert.doesNotMatch(pinned, /UNTRUSTED-BY-PIN/);
-  // Legacy record, no engine provenance: graded as before, labelled unknown.
+  // Legacy record, no engine provenance: unknown provenance caps
+  // YELLOW by default (03F4/04L1), labelled unknown.
   const legacy = generateReport(base());
-  assert.equal(color(legacy), '🟢 GREEN');
+  assert.equal(color(legacy), '🟡 YELLOW');
   assert.match(legacy, /trust=unknown \(legacy record\)/);
 });
 

@@ -29,6 +29,8 @@ function baseRecord(overrides = {}) {
     checkpoint: 123_456_789,
     forkedAtCheckpoint: 123_456_789,
     engineVersion: 'sui-fork 1.85.3',
+    attached: false, customClientUsed: false, seedManifestVerified: true,
+    engineBinaryPinned: true, engineBinarySha256: 'sha256:f80b43e8938405899d3faaf4f4d442c2e2581dc16c80381cdc6fc28aa2bf7a3f',
     seedAddresses: ['0xabc'],
     seedObjects: ['0xdef'],
     journal: [
@@ -307,7 +309,7 @@ test('GAP 4: report stamp judges pin age at startedAt — fresh GREEN, stale YEL
   ];
   const fresh = generateReport(baseRecord({
     startedAt, taint: cleanTaint, pinTimestampMs: startedMs - 60 * 60 * 1000,
-  }));
+  }), { legacyStampPolicy: 'as-recorded' });
   assert.match(fresh, /🟢 GREEN/);
   assert.match(fresh, /\| Pin timestamp \| 2026-12-11T18:00:00\.000Z \|/);
 
@@ -340,8 +342,8 @@ test('GAP 4: report regeneration is deterministic regardless of wall clock', () 
     taint: [{ kind: 'execute', phase: 'exploit', detail: 'drain', at: '2026-12-11T19:00:01.000Z', seq: 2 }],
     pinTimestampMs: Date.parse(startedAt) - 1000,
   });
-  const a = generateReport(rec);
-  const b = generateReport(rec);
+  const a = generateReport(rec, { legacyStampPolicy: 'as-recorded' });
+  const b = generateReport(rec, { legacyStampPolicy: 'as-recorded' });
   assert.equal(a, b);
   assert.match(a, /🟢 GREEN/, 'judged at startedAt, not regeneration time');
 });

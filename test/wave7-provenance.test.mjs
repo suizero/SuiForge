@@ -25,14 +25,14 @@ const journal = [
   { kind: 'execute', phase: 'exploit', sender: '0xrecipient', impersonated: false, status: 'success', digest: 'ExploitDigest222222222222222222222222222', detail: 'sender=0xrecipient', at, seq: 7 },
   { kind: 'execute', phase: 'exploit', sender: '0xattacker', impersonated: false, status: 'abort', digest: 'ExploitDigest333333333333333333333333333', detail: 'sender=0xattacker status=abort', at, seq: 8 },
 ];
-const fresh = { pinnedAt: Date.parse(at) - 60_000, now: Date.parse(at), forkedAtCheckpoint: 354846261 };
+const fresh = { pinnedAt: Date.parse(at) - 60_000, now: Date.parse(at), forkedAtCheckpoint: 354846261, network: 'mainnet', seedManifestVerified: true, engineBinaryPinned: true, attached: false, customClientUsed: false };
 
 test('real-mainnet shape: YELLOW, exploit steps counted, no false nothing-proven', () => {
   const stamp = computeStamp(taint, { ...fresh, journal });
   assert.equal(stamp.color, 'YELLOW');
   assert.ok(!stamp.reasons.some((r) => /nothing is proven/.test(r)), stamp.reasons.join('\n'));
-  assert.equal(stamp.counts.exploitSteps, 3);
-  assert.equal(stamp.counts.exploitDigests.length, 3);
+  assert.equal(stamp.counts.exploitSteps, 2); // abort step does not count (03F2)
+  assert.equal(stamp.counts.exploitDigests.length, 2);
   assert.ok(stamp.reasons.some((r) => /whale-funded transfer.*consent manufactured/.test(r)));
   assert.ok(!stamp.reasons.some((r) => /balances were manufactured/.test(r)));
 });
@@ -94,7 +94,7 @@ test('report: unique digests, provenance table, determinism, v0 record renders',
   const md1 = generateReport(rec);
   const md2 = generateReport(rec);
   assert.equal(md1, md2);
-  assert.match(md1, /3 exploit-phase execution\(s\)/);
+  assert.match(md1, /2 exploit-phase execution\(s\)/);
   assert.ok(!/nothing is proven yet/.test(md1));
   assert.match(md1, /0x2::clock::timestamp_ms/);
   assert.match(md1, /Record schema \| v0/);
@@ -115,7 +115,7 @@ test('validator-read exploit + journal steps: YELLOW, counted, no false nothing-
     { ...fresh, journal },
   );
   assert.equal(stamp.color, 'YELLOW');
-  assert.equal(stamp.counts.exploitSteps, 4); // 1 taint step + 3 journal executions
+  assert.equal(stamp.counts.exploitSteps, 3); // 1 taint step + 2 successful journal executions (abort excluded)
   assert.ok(!stamp.reasons.some((r) => /nothing is proven/.test(r)), stamp.reasons.join('\n'));
   assert.match(stamp.reasons.join(' '), /canonical protocols pass 0x5 permissionlessly/);
 });

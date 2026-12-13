@@ -28,7 +28,7 @@ import { generateReport } from '../dist/report/index.js';
 const NOW = Date.parse('2026-12-12T00:00:00.000Z');
 const fresh = {
   pinnedAt: NOW - 60_000, now: NOW, forkedAtCheckpoint: 100,
-  seedManifestVerified: true, network: 'mainnet', attached: false,
+  seedManifestVerified: true, network: 'mainnet', attached: false, engineBinaryPinned: true, customClientUsed: false,
 };
 let seq = 0;
 const at = () => new Date(NOW + seq * 1000).toISOString();
@@ -150,6 +150,7 @@ test('SFR-04 classifyExecutionTier: four tiers + fail-closed contradictions', ()
   assert.equal(classifyExecutionTier({
     impersonated: false, executionTier: 'real-signed-tx', signed: true,
     signatureScheme: 'ed25519', signer: '0xabc', sender: '0xabc',
+    signature: 'A'.repeat(88), txBytesHash: 'sha256:' + 'a'.repeat(64),
   }).greenEligible, true);
   // Impersonation can never be relabelled permissionless/signed.
   const relabelled = classifyExecutionTier({ impersonated: true, executionTier: 'permissionless-entry' });
@@ -167,7 +168,7 @@ test('SFR-04 stamp: GREEN only fresh/permissionless/signed; asserted and contrad
   for (const [tier, extra, expected] of [
     ['fresh-attacker-controlled', {}, 'GREEN'],
     ['permissionless-entry', {}, 'GREEN'],
-    ['real-signed-tx', { signed: true, signatureScheme: 'ed25519', signer: '0xabc', sender: '0xabc' }, 'GREEN'],
+    ['real-signed-tx', { signed: true, signatureScheme: 'ed25519', signer: '0xabc', sender: '0xabc', signature: 'A'.repeat(88), txBytesHash: 'sha256:' + 'a'.repeat(64) }, 'GREEN'],
     ['real-signed-tx', {}, 'YELLOW'], // unverified signed claim caps
     ['asserted-sender-impersonation', {}, 'RED'], // even with impersonated=false
     ['permissionless-entry', { impersonated: true }, 'RED'],
@@ -186,6 +187,7 @@ test('SFR-04 stamp: GREEN only fresh/permissionless/signed; asserted and contrad
     journal: [jPhase(), jExec('exploit', {
       impersonated: false, executionTier: 'real-signed-tx', signed: true,
       signatureScheme: 'ed25519', signer: '0xabc', sender: '0xabc',
+      signature: 'A'.repeat(88), txBytesHash: 'sha256:' + 'a'.repeat(64),
     })],
   });
   assert.equal(signed.executionTiers.highestExploitTier, 'real-signed-tx');

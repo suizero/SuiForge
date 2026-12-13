@@ -7,6 +7,7 @@ import { computeStamp as computeStampRaw } from '../dist/stamp/index.js';
 const computeStamp = (taint, opts = {}) =>
   computeStampRaw(taint, {
     pinnedAt: Date.now() - 3_600_000,
+    allowUnknownProvenance: true,
     forkedAtCheckpoint: 354846261,
     ...opts,
   });

@@ -20,7 +20,7 @@ import { Fork, planDeal, recordStrategy } from '../dist/sdk/index.js';
 import { Transaction } from '@mysten/sui/transactions';
 
 const AT = '2026-12-11T00:00:00.000Z';
-const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 100 };
+const FRESH = { checkpointAgeMs: 0, forkedAtCheckpoint: 100, network: 'mainnet', seedManifestVerified: true, engineBinaryPinned: true, attached: false, customClientUsed: false };
 const t = (kind, phase, detail = 'x', seq, at = AT) => ({
   kind, phase, detail, at, ...(seq !== undefined ? { seq } : {}),
 });

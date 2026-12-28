@@ -11,7 +11,7 @@
     "url": "https://github.com/suizero/SuiForge/issues"
   },
   "dependencies": {
-    "@mysten/sui": "3.1.2"
+    "@mysten/sui": "3.2.0"
   },
   "description": "SuiForge — Sui mainnet/testnet fork testing framework: fork at a pinned checkpoint, execute, simulate, verify, with stamped PoC reports. ESM-only, Node >=22.",
   "devDependencies": {
